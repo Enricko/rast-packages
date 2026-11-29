@@ -259,6 +259,13 @@ def smoke(app: dict, web: Path, scripts: Path, shot: Path | None = None) -> dict
     return result
 
 
+def broke(result: dict) -> bool:
+    """Whether the smoke test itself failed (Chrome, the harness), not the app."""
+    return any(str(p).startswith("smoke test broke") for p in result.get("problems") or []) or not result.get(
+        "problems"
+    )
+
+
 def build(config: dict, package: str, out_dir: Path, scripts: Path | None = None) -> None:
     check(config)
     app = find(config, package)
@@ -272,6 +279,9 @@ def build(config: dict, package: str, out_dir: Path, scripts: Path | None = None
         stage, digest = fetch(config, app, Path(scratch))
         if scripts is not None:
             result = smoke(app, stage / "web", scripts)
+            if not result["ok"] and broke(result):
+                print(result["log"])
+                result = smoke(app, stage / "web", scripts)
             print(result["log"])
             if not result["ok"]:
                 fail(f"{package} {version} failed its smoke test: {'; '.join(result['problems'])}")
@@ -359,6 +369,10 @@ def update(config: dict, scripts: Path, report: Path) -> None:
                 held.append({**item, "reason": f"its download or signature check failed ({error})", "log": ""})
                 continue
             result = smoke(app, stage / "web", scripts)
+            if not result["ok"] and broke(result):
+                # The test itself failed (Chrome), not the app: once more.
+                print(result["log"], flush=True)
+                result = smoke(app, stage / "web", scripts)
         print(result["log"], flush=True)
         if result["ok"]:
             released.append(item)

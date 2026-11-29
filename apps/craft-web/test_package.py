@@ -48,6 +48,13 @@ class WithVersions(unittest.TestCase):
         self.assertEqual(len(changed.splitlines()), len(text.splitlines()), "same layout")
 
 
+class Broke(unittest.TestCase):
+    def test_the_harness_failing_is_told_from_the_app_failing(self):
+        self.assertTrue(package.broke({"ok": False, "problems": ["smoke test broke: Chrome did not start within 60 s"]}))
+        self.assertTrue(package.broke({"ok": False, "problems": []}), "a test that reported nothing")
+        self.assertFalse(package.broke({"ok": False, "problems": ["it did not start (no Trunk start event)"]}))
+
+
 class Summary(unittest.TestCase):
     def test_released_and_held(self):
         text = package.summary(

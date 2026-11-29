@@ -212,8 +212,12 @@ const finish = async (code) => {
 };
 
 try {
+  // Chrome's first start on a fresh machine can take a while.
   const portFile = join(profile, "DevToolsActivePort");
-  for (let i = 0; i < 100 && !existsSync(portFile); i += 1) await sleep(100);
+  let exited = null;
+  chrome.on("exit", (code, signal) => (exited = signal || code));
+  for (let i = 0; i < 600 && !existsSync(portFile) && exited === null; i += 1) await sleep(100);
+  if (!existsSync(portFile)) throw new Error(exited === null ? "Chrome did not start within 60 s" : `Chrome exited (${exited})`);
   const [port, path] = readFileSync(portFile, "utf8").trim().split("\n");
   ws = new WebSocket(`ws://127.0.0.1:${port}${path}`);
   await new Promise((ok, fail) => {
