@@ -7,6 +7,35 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+### Added
+
+- **Files of any kind and size in a message.** Images, PDFs and text up
+  to 10 MiB still go to the model as they are; every other file (a zip, a
+  video, a build) and larger ones go to the person's RAST files, in
+  `/AI Agent/Uploads`, through File Station's chunked uploads (so they
+  pass Cloudflare's 100 MB a request), and the message names each path
+  (`paths` on `POST …/messages`): the model works with them through its
+  file tools and commands. Administrators set the largest file in
+  Settings → Tools (`PUT /api/ai/file-limit`, default 500 MiB, 1 MiB to
+  100 GiB; RAST's own upload limit applies too).
+- **Commands in the chat box.** Typing `/` lists AI Agent's commands
+  (`/new`, `/goal`, `/plan`, `/interview`, `/browser`, `/search`) and the
+  skills administrators wrote, narrowed as the name is typed (arrow keys,
+  Enter or Tab, Escape). A message that starts with one carries it as a
+  `command` block with its instructions, which the model follows for that
+  message; the sent message shows the command as a chip.
+- **Questions before the work.** A new tool, `ask`, every agent has: when a
+  request leaves a choice open ("Build a profile site and deploy it":
+  which domain?), the model asks up to 4 questions, answered in words, by
+  one choice or by several (choice questions also take an answer of the
+  person's own). The chat shows them as a form; the answers (or skipping
+  them) are the call's result and the reply goes on.
+- **What to ask next.** After each finished reply the same model is asked,
+  in a short request of its own, for three follow-up prompts; they show as
+  buttons under the latest reply, and a click sends one. Counted in usage
+  like a chat's title; administrators turn it off in Settings → Tools
+  (`PUT /api/ai/suggest-next`).
+
 ## [1.11.0] - 2026-11-29
 
 ### Added

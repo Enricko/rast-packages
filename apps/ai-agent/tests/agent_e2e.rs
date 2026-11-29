@@ -316,6 +316,19 @@ fn serve_fake(mut stream: std::net::TcpStream, log: &FakeLog) {
         );
         return;
     }
+    // What to ask next (src/next.rs): three prompts, kept out of the log.
+    if body["messages"][0]["content"]
+        .as_str()
+        .is_some_and(|system| system.starts_with("You suggest what the person could send next"))
+    {
+        let reply = json!({"choices": [{"delta": {"content": "```json\n[\"Deploy it\", \"Add a contact form\", \"Make it dark\"]\n```"}}]});
+        let usage = json!({"choices": [], "usage": {"prompt_tokens": 4, "completion_tokens": 6}});
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {reply}\n\ndata: {usage}\n\ndata: [DONE]\n\n"
+        );
+        return;
+    }
     log.lock()
         .unwrap()
         .push((request_line.clone(), auth.clone(), body.clone()));
@@ -462,6 +475,15 @@ fn fake_tool_reply(body: &Value) -> String {
         if text.contains("shell") {
             calls.push(("run_command", json!({"command": "id"})));
         }
+        if text.contains("ask me") {
+            calls.push((
+                "ask",
+                json!({"questions": [
+                    {"question": "Which domain?", "kind": "text", "placeholder": "myname.dev"},
+                    {"question": "Which sections?", "kind": "multi", "options": ["About", "Projects", "Contact"]}
+                ]}),
+            ));
+        }
         if text.contains("artifact") {
             calls.push((
                 "artifact",
@@ -522,6 +544,45 @@ async fn ai_named(server: &TestServer, session: &Session, id: &str) -> Value {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     panic!("the chat was not named");
+}
+
+/// Finished replies suggest nothing (their requests would join the counts).
+async fn suggestions_off(server: &TestServer, admin: &Session) {
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/ai/suggest-next",
+            Some(json!({"enabled": false})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["suggestNext"], false);
+}
+
+/// Wait for the suggestions under a chat's last reply.
+async fn ai_next(server: &TestServer, session: &Session, id: &str) -> Value {
+    for _ in 0..200 {
+        let (status, _, body) = server
+            .request(
+                "GET",
+                &format!("/api/ai/conversations/{id}"),
+                None,
+                session.headers(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let last = body["messages"].as_array().unwrap().last().cloned();
+        if let Some(next) = last.and_then(|m| {
+            m["content"]
+                .as_array()
+                .and_then(|blocks| blocks.iter().find(|b| b["type"] == "next").cloned())
+        }) {
+            return next;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the reply got no suggestions");
 }
 
 async fn ai_finished(server: &TestServer, session: &Session, id: &str) -> Value {
@@ -810,10 +871,25 @@ async fn ai_agent_chat_limits_and_admin_view() {
     let done = ai_finished(&server, &alice, &conversation).await;
     let reply = done["messages"][1].clone();
     assert_eq!(reply["status"], "done", "{reply}");
+    let words: Vec<Value> = reply["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["type"] != "next")
+        .cloned()
+        .collect();
     assert_eq!(
-        reply["content"],
+        Value::Array(words),
         json!([{"type": "reasoning", "text": "The user greets me."}, {"type": "text", "text": "Ahoy there!"}])
     );
+    // Then what to ask next, from a short request of its own.
+    let next = ai_next(&server, &alice, &conversation).await;
+    assert_eq!(
+        next,
+        json!({"type": "next", "items": ["Deploy it", "Add a contact form", "Make it dark"]})
+    );
+    // Off from here, so the counts below are the replies' alone.
+    suggestions_off(&server, &admin).await;
     assert_eq!(
         (
             reply["inputTokens"].as_i64(),
@@ -892,14 +968,15 @@ async fn ai_agent_chat_limits_and_admin_view() {
         assert_eq!(roles, ["system", "user", "assistant", "user"]);
         assert_eq!(sent["messages"][2]["content"], "Ahoy there!");
     }
-    // The first answer named the chat, in a request of its own (5 tokens).
+    // The first answer named the chat, in a request of its own (5 tokens),
+    // and suggested what to ask next in another (10 tokens).
     let named = ai_named(&server, &alice, &conversation).await;
     assert_eq!(named["conversation"]["title"], "Greeting a pirate");
     let (_, _, body) = server
         .request("GET", "/api/ai/usage", None, alice.headers())
         .await;
-    assert_eq!(body["allowance"]["usedToday"], 39);
-    assert_eq!(body["allowance"]["usedWeek"], 39);
+    assert_eq!(body["allowance"]["usedToday"], 49);
+    assert_eq!(body["allowance"]["usedWeek"], 49);
     // Each reply's cost is kept as it was priced (micro-dollars).
     let (input, output, cost): (i64, i64, i64) = sqlx::query_as(
         "SELECT SUM(input_tokens), SUM(output_tokens), SUM(cost) FROM ai_usage WHERE user_id = ?",
@@ -931,7 +1008,7 @@ async fn ai_agent_chat_limits_and_admin_view() {
         .request("GET", "/api/ai/admin/usage?days=7", None, admin.headers())
         .await;
     assert_eq!(status, StatusCode::OK, "{history}");
-    assert_eq!(history["totals"]["today"]["tokens"], 39);
+    assert_eq!(history["totals"]["today"]["tokens"], 49);
     assert_eq!(
         history["totals"]["month"]["estimate"],
         json!(cost as f64 / 1e6)
@@ -1266,6 +1343,7 @@ async fn ai_provider_accounts_take_over_at_their_limits() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    suggestions_off(&server, &admin).await;
     let (addr, log) = fake_provider();
     let base_url = format!("http://{addr}/v1");
     // The provider's own key has used up its plan; a second account has not.
@@ -2283,6 +2361,7 @@ async fn ai_agent_tools_ask_before_acting() {
             "read_server_file",
             "fetch_url",
             "artifact",
+            "ask",
             "open_app"
         ],
         "server reads (read-only), no shell or browser without Terminal, no web search without a service; apps to open"
@@ -2572,7 +2651,8 @@ async fn ai_agent_tools_ask_before_acting() {
         .iter()
         .filter_map(|t| t["function"]["name"].as_str())
         .collect();
-    assert_eq!(offered, vec!["list_files", "read_file"]);
+    // Questions for the person go with every agent.
+    assert_eq!(offered, vec!["list_files", "read_file", "ask"]);
     assert!(sent["messages"][0]["content"]
         .as_str()
         .unwrap()
@@ -2697,6 +2777,311 @@ async fn ai_agent_tools_ask_before_acting() {
         .request("GET", &artifact("call_0_artifact"), None, HeaderMap::new())
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn ai_chat_commands_questions_and_files_of_any_kind() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let alice_id = server.user_id("alice").await;
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            &format!("/api/users/{alice_id}/access-rules"),
+            Some(json!({"folderRules": [], "appRules": [
+                {"appId": "agent", "rule": "allow"},
+                {"appId": "files", "rule": "allow"}
+            ]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/packages/apps/agent/install",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (addr, log) = fake_provider();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/ai/providers",
+            Some(json!({
+                "kind": "custom",
+                "name": "Local",
+                "baseUrl": format!("http://{addr}/v1"),
+                "apiKey": "sk-test-secret-1234",
+                "models": ["tools"],
+            })),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let provider_id = body["provider"]["id"].as_str().unwrap().to_string();
+
+    // The chat box's commands and the largest file, for everyone.
+    let (status, _, options) = server
+        .request("GET", "/api/ai/options", None, alice.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    assert_eq!(options["fileLimit"], 500 * 1024 * 1024);
+    let names: Vec<&str> = options["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["new", "goal", "plan", "interview", "browser", "search"]
+    );
+    assert_eq!(options["commands"][0]["kind"], "action");
+    assert!(options["commands"][2].get("instructions").is_none());
+
+    // Administrators set the largest file.
+    let limit = |bytes: u64| json!({ "maxBytes": bytes });
+    let (status, _, _) = server
+        .request(
+            "PUT",
+            "/api/ai/file-limit",
+            Some(limit(1024 * 1024)),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = server
+        .request(
+            "PUT",
+            "/api/ai/file-limit",
+            Some(limit(0)),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/ai/file-limit",
+            Some(limit(1024 * 1024)),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, options) = server
+        .request("GET", "/api/ai/options", None, alice.headers())
+        .await;
+    assert_eq!(options["fileLimit"], 1024 * 1024);
+
+    // A file of any kind goes to Alice's files in chunks, as the window
+    // sends it.
+    for path in ["/AI Agent", "/AI Agent/Uploads"] {
+        let (status, _, body) = server
+            .request(
+                "POST",
+                "/api/files/mkdir",
+                Some(json!({ "path": path })),
+                alice.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let zip: Vec<u8> = (0..3000u32).map(|n| (n % 251) as u8).collect();
+    let (status, _, init) = server
+        .request(
+            "POST",
+            "/api/files/upload/init",
+            Some(json!({"dir": "/AI Agent/Uploads", "name": "site.zip", "size": zip.len()})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{init}");
+    let upload_id = init["uploadId"].as_str().unwrap().to_string();
+    let (status, _) = server
+        .request_raw(
+            "POST",
+            &format!("/api/files/upload/chunk?uploadId={upload_id}&offset=0"),
+            zip.clone(),
+            "application/octet-stream",
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert!(status.is_success(), "{status}");
+    let (status, _, entry) = server
+        .request(
+            "POST",
+            &format!("/api/files/upload/complete?uploadId={upload_id}"),
+            None,
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{entry}");
+    assert_eq!(entry["path"], "/AI Agent/Uploads/site.zip");
+    let (status, _) = server
+        .request_raw(
+            "POST",
+            "/api/files/upload?dir=%2FAI%20Agent%2FUploads&name=big.bin",
+            vec![7u8; 1024 * 1024 + 1],
+            "application/octet-stream",
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert!(status.is_success(), "{status}");
+
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/ai/conversations",
+            Some(json!({"providerId": provider_id, "model": "tools"})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["conversation"]["id"].as_str().unwrap().to_string();
+    let say = |text: &str, paths: Value| {
+        (
+            format!("/api/ai/conversations/{id}/messages"),
+            json!({ "text": text, "paths": paths }),
+        )
+    };
+
+    // Only Alice's own files, within the limit.
+    for (paths, status_wanted) in [
+        (
+            json!(["/AI Agent/Uploads/missing.zip"]),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!(["/AI Agent/Uploads/big.bin"]),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            json!(["AI Agent/Uploads/site.zip"]),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (path, body) = say("look", paths);
+        let (status, _, body) = server
+            .request("POST", &path, Some(body), alice.headers_with_csrf())
+            .await;
+        assert_eq!(status, status_wanted, "{body}");
+    }
+
+    // A command and a file: the model reads the command's instructions and
+    // where the file is; it asks before going on.
+    let (path, body) = say(
+        "/search ask me about the site",
+        json!(["/AI Agent/Uploads/site.zip"]),
+    );
+    let (status, _, body) = server
+        .request("POST", &path, Some(body), alice.headers_with_csrf())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let done = ai_finished(&server, &alice, &id).await;
+    let sent = done["messages"][0]["content"].as_array().unwrap().clone();
+    assert_eq!(sent[0]["type"], "command", "{sent:?}");
+    assert_eq!(sent[0]["name"], "search");
+    assert_eq!(sent[1]["source"], "rast");
+    assert_eq!(sent[1]["path"], "/AI Agent/Uploads/site.zip");
+    assert_eq!(sent[1]["size"], 3000);
+    {
+        let requests = log.lock().unwrap();
+        let asked = requests.last().unwrap().2["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "user")
+            .cloned()
+            .unwrap();
+        let text = asked["content"].as_str().unwrap_or_default();
+        assert!(text.contains("[The person started this message with /search. Follow these instructions for it: Search the web first"), "{text}");
+        assert!(
+            text.contains("is attached: it is in the person's files at /AI Agent/Uploads/site.zip"),
+            "{text}"
+        );
+        assert!(text.ends_with("/search ask me about the site"), "{text}");
+    }
+    let reply = done["messages"][1].clone();
+    assert_eq!(reply["status"], "waiting", "{reply}");
+    let calls = ai_tools(&reply);
+    assert_eq!(calls[0]["name"], "ask");
+    assert_eq!(calls[0]["status"], "pending");
+    let call = format!(
+        "/api/ai/conversations/{id}/tools/{}",
+        calls[0]["id"].as_str().unwrap()
+    );
+
+    // Questions are answered, not allowed.
+    let (status, _, _) = server
+        .request(
+            "POST",
+            &call,
+            Some(json!({"decision": "allow"})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, body) = server
+        .request(
+            "POST",
+            &call,
+            Some(json!({"decision": "answer", "answers": ["lufria.tech", ["About", "Contact"]]})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let done = ai_finished(&server, &alice, &id).await;
+    let reply = done["messages"][1].clone();
+    assert_eq!(reply["status"], "done", "{reply}");
+    assert_eq!(
+        ai_tools(&reply)[0]["answers"],
+        json!(["lufria.tech", ["About", "Contact"]])
+    );
+    assert!(
+        ai_text(&reply).contains("Tool said: The person answered:\n1. Which domain?\n   lufria.tech\n2. Which sections?\n   About, Contact"),
+        "{reply}"
+    );
+    // The finished reply suggests what to ask next.
+    let next = ai_next(&server, &alice, &id).await;
+    assert_eq!(next["items"][0], "Deploy it");
+
+    // Skipped questions: the model goes on as it thinks best.
+    let reply = ai_say(&server, &alice, &id, "ask me again").await;
+    let calls = ai_tools(&reply);
+    let call = format!(
+        "/api/ai/conversations/{id}/tools/{}",
+        calls[0]["id"].as_str().unwrap()
+    );
+    let (status, _, body) = server
+        .request(
+            "POST",
+            &call,
+            Some(json!({"decision": "deny"})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let done = ai_finished(&server, &alice, &id).await;
+    let reply = done["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
+    assert_eq!(ai_tools(&reply)[0]["skipped"], true);
+    assert!(
+        ai_text(&reply).contains("Tool said: The person skipped these questions."),
+        "{reply}"
+    );
 }
 
 fn ai_text(message: &Value) -> String {

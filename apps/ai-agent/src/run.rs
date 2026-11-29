@@ -487,6 +487,14 @@ async fn reply(state: &Agent, runs: &Runs, run: &Arc<Active>, mut job: ReplyJob)
     // (before pages hear the reply ended and send one).
     runs.finish(&job.conversation_id, run);
     publish_message(state, run, &job, false, 0, None).await;
+    if status == "done" {
+        super::next::start(
+            state,
+            &job,
+            &history,
+            content.as_array().map(Vec::as_slice).unwrap_or(&[]),
+        );
+    }
     if let Ok(Some(conversation)) = super::conversation(&state.db, &job.conversation_id).await {
         state.host.publish_user_and_admin(
             "ai.conversation",

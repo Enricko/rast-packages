@@ -25,23 +25,59 @@ export interface ToolBlock {
   server?: boolean;
   /** The file that window has open (the person opens it from the card). */
   document?: string;
+  /** `ask`: the person's answers (one per question), or that they skipped. */
+  answers?: unknown[];
+  skipped?: boolean;
+}
+
+/** The command a message started with (`/plan …`, see src/commands.rs). */
+export interface CommandBlock {
+  type: "command";
+  name: string;
+  kind?: string;
+}
+
+/** What the person might send next, under a finished reply. */
+export interface NextBlock {
+  type: "next";
+  items: string[];
+}
+
+/** A command the chat box offers after `/`. */
+export interface CommandInfo {
+  name: string;
+  description: string;
+  icon: string;
+  /** `action`: the window's own (`/new`); `builtin` or `skill`: sent. */
+  kind: "action" | "builtin" | "skill";
 }
 
 /** A file sent with a message (see src/ai/files.rs). */
 export interface FileBlock {
   type: "file";
+  /** AI Agent's own copy (images, PDFs and text the model reads); empty for
+   * a file in the person's RAST files. */
   id: string;
   name: string;
   mime: string;
-  kind: "image" | "pdf" | "text";
+  kind: "image" | "pdf" | "text" | "file";
   size: number;
+  /** Set for any other file: it went to the person's RAST files. */
+  source?: "rast";
+  path?: string;
 }
 
-export type ContentBlock = WordsBlock | ToolBlock | FileBlock;
+export type ContentBlock = WordsBlock | ToolBlock | FileBlock | CommandBlock | NextBlock;
 
-/** The largest file and how many files go with one message. */
+/** The largest file the model reads itself, and how many files go with
+ * one message. Larger files and every other kind go to the person's RAST
+ * files, up to `Options.fileLimit`. */
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_FILES = 10;
+/** The largest file when the server says nothing (500 MiB). */
+export const DEFAULT_FILE_LIMIT = 500 * 1024 * 1024;
+/** Where files the model works with through its tools go. */
+export const UPLOAD_FOLDER = "/AI Agent/Uploads";
 
 export function messageFiles(message: Pick<Message, "content">): FileBlock[] {
   return message.content.filter((block): block is FileBlock => block.type === "file");
@@ -277,6 +313,10 @@ export interface Options {
   providers: PublicProvider[];
   agents: PublicAgent[];
   allowance: Allowance;
+  /** The largest file a message takes (absent from older servers). */
+  fileLimit?: number;
+  /** What the chat box offers after `/`. */
+  commands?: CommandInfo[];
 }
 
 export interface DeltaEvent {
@@ -639,6 +679,10 @@ export interface Overview {
   search: SearchSettings;
   /** Accounts that are not administrators may read the server (read-only). */
   serverAccess: boolean;
+  /** The largest file a message takes. */
+  fileLimit?: number;
+  /** Finished replies suggest what to ask next. */
+  suggestNext?: boolean;
   /** Whether Chrome is installed for the agents' browser. */
   browser?: { chrome: boolean };
   /** The turn order for all providers (and new ones). */
@@ -805,6 +849,7 @@ export const TOOL_INFO: Record<string, { label: string; doing: string; arg: stri
   artifact: { label: "Artifact", doing: "Writing", arg: "title", icon: "compose" },
   open_app: { label: "Open an app", doing: "Opening", arg: "app", icon: "apps" },
   use_app: { label: "Work in an app", doing: "Working in", arg: "app", icon: "apps" },
+  ask: { label: "Questions for you", doing: "Asking", arg: "questions", icon: "info" },
 };
 
 /** One control method of a `use_app` call and its parameters. */
@@ -1030,7 +1075,13 @@ export function permissionMode(allowed: readonly string[]): PermissionMode | nul
 
 /** Whether "Allow for this chat" is offered: for every tool. */
 export function maySkipAsking(name: string): boolean {
-  return name in TOOL_INFO;
+  return name in TOOL_INFO && name !== "ask";
+}
+
+/** The suggestions under a reply. */
+export function nextPrompts(message: Pick<Message, "content">): string[] {
+  const block = message.content.find((b): b is NextBlock => b.type === "next");
+  return block ? block.items.filter((item) => typeof item === "string" && item.trim()).slice(0, 3) : [];
 }
 
 /** Insert or replace a message, keeping id order. */

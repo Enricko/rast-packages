@@ -1,11 +1,17 @@
 //! Files people add to their AI Agent messages.
 //!
-//! Images (PNG, JPEG, GIF, WebP) and PDFs go to the model as they are;
-//! text files (any UTF-8 text: notes, code, CSV, JSON, logs) go as their
-//! text. The bytes live under `<data_dir>/ai-files/<user id>/<id>` and
-//! `ai_files` lists them: a file belongs to its account until it is sent,
-//! then to the chat it was sent in, and goes with that chat. Files never
-//! sent are removed after a day.
+//! Images (PNG, JPEG, GIF, WebP) and PDFs up to [`MAX_FILE_BYTES`] go to
+//! the model as they are; text files (any UTF-8 text: notes, code, CSV,
+//! JSON, logs) go as their text. The bytes live under
+//! `<data_dir>/ai-files/<user id>/<id>` and `ai_files` lists them: a file
+//! belongs to its account until it is sent, then to the chat it was sent
+//! in, and goes with that chat. Files never sent are removed after a day.
+//!
+//! Every other file, and any larger one (up to [`max_upload`], an
+//! administrator's setting), goes to the person's own RAST files (the
+//! window uploads it to `/AI Agent/Uploads` in File Station's chunks) and
+//! the message names its path ([`from_rast`]): the model works with it
+//! through its file tools and commands, and it stays the person's.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -21,8 +27,15 @@ use crate::{
     error::{AppError, AppResult},
 };
 
-/// The largest file (10 MiB).
+/// The largest file the model reads itself (10 MiB).
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// The setting with the largest file a message takes from the person's RAST
+/// files ([`max_upload`]).
+const SETTING_MAX_UPLOAD: &str = "files.maxUploadBytes";
+/// Its default (500 MiB) and its bounds (1 MiB to 100 GiB; RAST's own
+/// upload limit applies too).
+pub const DEFAULT_MAX_UPLOAD: u64 = 500 * 1024 * 1024;
+pub const MAX_UPLOAD_RANGE: std::ops::RangeInclusive<u64> = 1024 * 1024..=100 * 1024 * 1024 * 1024;
 /// How many files one message takes.
 pub const MAX_FILES_PER_MESSAGE: usize = 10;
 /// What an account's files may take in all (500 MiB).
@@ -406,6 +419,99 @@ pub async fn sweep(pool: &SqlitePool, data_dir: &Path) {
     }
 }
 
+/// The largest file a message takes from the person's RAST files.
+pub async fn max_upload(pool: &SqlitePool) -> u64 {
+    crate::db::get_setting(pool, SETTING_MAX_UPLOAD)
+        .await
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| MAX_UPLOAD_RANGE.contains(value))
+        .unwrap_or(DEFAULT_MAX_UPLOAD)
+}
+
+pub async fn set_max_upload(pool: &SqlitePool, bytes: u64) -> AppResult<()> {
+    if !MAX_UPLOAD_RANGE.contains(&bytes) {
+        return Err(AppError::bad_request(
+            "the largest file is between 1 MiB and 100 GiB",
+        ));
+    }
+    crate::db::set_setting(pool, SETTING_MAX_UPLOAD, &bytes.to_string()).await
+}
+
+/// The block for a file in the person's RAST files that goes with their
+/// message: it must be a file of theirs, at most `max` bytes.
+pub async fn from_rast(
+    host: &crate::host::Host,
+    user: &crate::auth::AuthUser,
+    path: &str,
+    max: u64,
+) -> AppResult<Value> {
+    let path = path.trim();
+    let (parent, name) = match path.rsplit_once('/') {
+        Some((parent, name)) if path.starts_with('/') && !name.is_empty() => {
+            (if parent.is_empty() { "/" } else { parent }, name)
+        }
+        _ => return Err(AppError::bad_request("a file's path starts with /")),
+    };
+    let found = host
+        .files_search(user, parent, name)
+        .await
+        .map_err(|e| AppError::bad_request(format!("{path}: {e}")))?;
+    let entry = found
+        .items
+        .into_iter()
+        .find(|entry| entry.path == path && entry.kind == "file")
+        .ok_or_else(|| {
+            AppError::bad_request(format!(
+                "{path} is not in your files; add it to the message again"
+            ))
+        })?;
+    if entry.size as u64 > max {
+        return Err(AppError::PayloadTooLarge(
+            "that file is larger than AI Agent takes (see its settings)",
+        ));
+    }
+    Ok(json!({
+        "type": "file",
+        "source": "rast",
+        "path": entry.path,
+        "name": entry.name,
+        "mime": entry.mime,
+        "kind": "file",
+        "size": entry.size,
+    }))
+}
+
+/// How the model hears of a file in the person's RAST files.
+pub fn rast_note(block: &Value) -> Option<String> {
+    let path = block.get("path")?.as_str()?;
+    let name = block.get("name").and_then(Value::as_str).unwrap_or(path);
+    let mime = block
+        .get("mime")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("unknown type");
+    let size = block.get("size").and_then(Value::as_u64).unwrap_or(0);
+    Some(format!(
+        "[{name} ({mime}, {}) is attached: it is in the person's files at {path}. Work with it through \
+         your file tools and commands (read it, unpack it, convert it, open it in an app).]",
+        human_size(size)
+    ))
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
 /// What the person wrote in a message, with the files they added (not read
 /// yet: see [`load`]).
 pub fn user_turn(content: &Value) -> UserTurn {
@@ -432,10 +538,31 @@ pub fn user_turn(content: &Value) -> UserTurn {
                 .collect()
         })
         .unwrap_or_default();
-    UserTurn {
-        text: super::text_of(content),
-        files,
+    let mut text = super::text_of(content);
+    let notes: Vec<String> = content
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|b| match b.get("type").and_then(Value::as_str) {
+                    Some("command") => crate::commands::note(b),
+                    Some("file") if b.get("source").and_then(Value::as_str) == Some("rast") => {
+                        rast_note(b)
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !notes.is_empty() {
+        let notes = notes.join("\n");
+        text = if text.trim().is_empty() {
+            notes
+        } else {
+            format!("{notes}\n\n{text}")
+        };
     }
+    UserTurn { text, files }
 }
 
 /// Read the files of `turns` (the account `user_id`'s): text files join

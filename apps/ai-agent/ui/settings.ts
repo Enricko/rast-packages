@@ -5,7 +5,7 @@
 import type { AppContext } from "../../core/app";
 import { appendChildren, h } from "../../core/dom";
 import { switchControl } from "../../core/components";
-import { relativeTime } from "../../core/format";
+import { formatBytes, relativeTime } from "../../core/format";
 import { iconSvg } from "../../core/icons";
 import { confirmDialog, copyText, errorMessage, modal } from "../../core/ui";
 import { agentAvatar, providerMark } from "./marks";
@@ -49,6 +49,8 @@ import {
   type Overview,
   type SearchSettings,
   type Skill,
+  DEFAULT_FILE_LIMIT,
+  UPLOAD_FOLDER,
 } from "./model";
 
 export interface SettingsView {
@@ -1812,6 +1814,69 @@ export function mountSettings(options: {
       },
     });
     body.append(h("div", { class: "ai-set-switch" }, serverAccess.el));
+
+    // The largest file a message takes: images, PDFs and text up to 10 MiB
+    // go to the model; the rest go to the person's RAST files.
+    const MIB = 1024 * 1024;
+    const largest = h("input", {
+      class: "input input-sm ai-file-limit",
+      type: "number",
+      min: "1",
+      max: String(100 * 1024),
+      step: "1",
+      value: String(Math.round((data.fileLimit ?? DEFAULT_FILE_LIMIT) / MIB)),
+      ariaLabel: "Largest file in a message, in MiB",
+    }) as HTMLInputElement;
+    const saveLargest = h("button", { class: "btn btn-sm", type: "button" }, "Save") as HTMLButtonElement;
+    saveLargest.addEventListener("click", async () => {
+      const mib = Math.round(Number(largest.value));
+      if (!Number.isFinite(mib) || mib < 1 || mib > 100 * 1024) {
+        ctx.toast.warning("Pick between 1 MiB and 100 GiB.");
+        return;
+      }
+      saveLargest.disabled = true;
+      try {
+        await ctx.api.put("/api/ai/file-limit", { maxBytes: mib * MIB });
+        data.fileLimit = mib * MIB;
+        ctx.toast.success(`Messages take files up to ${formatBytes(mib * MIB)}.`);
+      } catch (error) {
+        ctx.toast.error(errorMessage(error));
+      } finally {
+        saveLargest.disabled = false;
+      }
+    });
+    const suggest = switchControl({
+      label: "Suggest what to ask next",
+      hint: "After each finished reply, a short request to the same model offers three follow-up prompts (it counts in usage).",
+      checked: data.suggestNext ?? true,
+      onChange: async (enabled) => {
+        suggest.input.disabled = true;
+        try {
+          await ctx.api.put("/api/ai/suggest-next", { enabled });
+          data.suggestNext = enabled;
+        } catch (error) {
+          suggest.input.checked = !enabled;
+          ctx.toast.error(errorMessage(error));
+        } finally {
+          suggest.input.disabled = false;
+        }
+      },
+    });
+    body.append(h("div", { class: "ai-set-switch" }, suggest.el));
+    body.append(
+      h("h3", { class: "ai-set-subtitle" }, "Files in chats"),
+      h(
+        "div",
+        { class: "ai-set-row-actions ai-file-limit-row" },
+        h("label", { class: "small" }, "Largest file", largest, h("span", { class: "muted" }, "MiB")),
+        saveLargest,
+      ),
+      h(
+        "p",
+        { class: "ai-set-note small muted" },
+        `Any kind of file. Images, PDFs and text up to 10 MiB go to the model as they are; other and larger files go to the person's files in ${UPLOAD_FOLDER} and the agent works with them through its tools. RAST's own upload limit applies too.`,
+      ),
+    );
     const detail = search.configured
       ? search.kind === "searxng"
         ? `${SEARCH_LABELS[search.kind]} · ${search.url}`

@@ -16,6 +16,8 @@ import { confirmDialog, contextMenu, copyText, dialogOpen, errorMessage, promptD
 import { agentAvatar, providerMark } from "./marks";
 import { artifactCard, artifactKey, createArtifactView, type ArtifactView } from "./artifact";
 import { createAttachments, picture, sentFiles } from "./attachments";
+import { askCard } from "./ask";
+import { createSlashMenu } from "./slash";
 import { createSidePanel, type TabSpec } from "./panel";
 import { badgeOf, folderOf, isWebUrl, kindLabel, looksLikePath, viewOfChatFile, viewOfLink, viewOfPath, viewOfUrl, type ViewTarget } from "./view";
 import { createFileView } from "./viewer";
@@ -61,6 +63,9 @@ import {
   type Options,
   type Retry,
   type ToolBlock,
+  DEFAULT_FILE_LIMIT,
+  nextPrompts,
+  type CommandBlock,
 } from "./model";
 import { mountSettings, type SettingsView } from "./settings";
 
@@ -322,9 +327,17 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   const input = h("textarea", {
     class: "ai-input",
     rows: 1,
-    placeholder: "Message",
+    placeholder: "Message, or / for commands",
     ariaLabel: "Message",
     spellcheck: true,
+  }) as HTMLTextAreaElement;
+  // `/` at the start: AI Agent's commands and the skills.
+  const slash = createSlashMenu({
+    input,
+    commands: () => options?.commands ?? [],
+    onAction: (name) => {
+      if (name === "new") openNew();
+    },
   });
   const sendButton = h(
     "button",
@@ -361,7 +374,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   );
   // Files for the next message: the attach button, a drop on the chat or a
   // paste; they upload at once and wait above the text.
-  const attachments = createAttachments(ctx, () => updateComposer());
+  const attachments = createAttachments(ctx, () => updateComposer(), () => options?.fileLimit ?? DEFAULT_FILE_LIMIT);
   // The model and how hard it thinks: one chip with a menu.
   const modelMenu = createModelMenu({
     root: ctx.root,
@@ -389,6 +402,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     h(
       "div",
       { class: "ai-input-wrap" },
+      slash.el,
       attachments.tray,
       input,
       h("div", { class: "ai-composer-bar" }, attachments.button, wsChip, modelMenu.button, guard, sendButton),
@@ -746,6 +760,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   input.addEventListener("input", () => {
     autoGrow();
     updateComposer();
+    slash.update();
   });
   // A pasted picture or file joins the message (text pastes as text).
   input.addEventListener("paste", (event) => {
@@ -784,6 +799,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     input.focus();
   });
   input.addEventListener("keydown", (event) => {
+    if (slash.keydown(event)) return;
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       void send();
@@ -944,6 +960,12 @@ function mountAgentApp(ctx: AppContext): AppInstance {
 
   async function send(): Promise<void> {
     const text = input.value.trim();
+    if (text === "/new") {
+      input.value = "";
+      autoGrow();
+      openNew();
+      return;
+    }
     const files = attachments.ready();
     if ((!text && !files.length) || current?.readOnly || current?.conversation.running) return;
     if (attachments.busy()) {
@@ -973,7 +995,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       markStarted(id);
       const sent = await ctx.api.post<{ conversation: Conversation; message: Message; reply: Message }>(
         `/api/ai/conversations/${encodeURIComponent(id)}/messages`,
-        { text, files: files.map((file) => file.id) },
+        { text, files: files.filter((file) => file.source !== "rast").map((file) => file.id), paths: files.flatMap((file) => (file.source === "rast" && file.path ? [file.path] : [])) },
       );
       input.value = "";
       attachments.sent();
@@ -1021,7 +1043,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   }
 
   /** The owner's answer to a tool request. */
-  async function decide(call: ToolBlock, decision: "allow" | "deny", always = false): Promise<void> {
+  async function decide(call: ToolBlock, decision: "allow" | "deny" | "answer", always = false, answers?: Array<string | string[]>): Promise<void> {
     if (!current || current.readOnly) return;
     const id = current.conversation.id;
     const owner = current.messages.find((m) => m.content.some((b) => b.type === "tool" && b.id === call.id));
@@ -1030,7 +1052,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     try {
       const body = await ctx.api.post<{ message: Message; conversation: Conversation }>(
         `/api/ai/conversations/${encodeURIComponent(id)}/tools/${encodeURIComponent(call.id)}`,
-        { decision, always },
+        answers ? { decision, answers } : { decision, always },
       );
       if (current?.conversation.id !== id) return;
       // The tool and the next step may have run (and said so) before this answer came.
@@ -1425,7 +1447,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     drawWorkspace();
     const allowance = options?.allowance;
     const waiting = !running && current?.messages[current.messages.length - 1]?.status === "waiting";
-    input.placeholder = waiting ? "Or write something else" : "Message";
+    input.placeholder = waiting ? "Or write something else" : "Message, or / for commands";
     composerNote.textContent =
       allowance && allowanceUsed(allowance) === 1
         ? "You have used your AI allowance for now."
@@ -1554,13 +1576,21 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     );
   }
 
+  /** A sent message's words; the command it started with as a chip. */
+  function userBubble(message: Message, text: string): HTMLElement {
+    const command = message.content.find((b): b is CommandBlock => b.type === "command");
+    const lead = command ? `/${command.name}` : "";
+    if (!lead || !text.toLowerCase().startsWith(lead)) return h("div", { class: "ai-bubble" }, text);
+    return h("div", { class: "ai-bubble" }, h("span", { class: "ai-cmd" }, lead), text.slice(lead.length));
+  }
+
   function messageEl(message: Message): HTMLElement {
     if (message.role === "user") {
       const text = messageText(message);
       return h(
         "div",
         { class: "ai-msg ai-msg-user", dataset: { id: String(message.id) } },
-        h("div", { class: "ai-user-stack" }, sentFiles(messageFiles(message)), text ? h("div", { class: "ai-bubble" }, text) : null),
+        h("div", { class: "ai-user-stack" }, sentFiles(messageFiles(message)), text ? userBubble(message, text) : null),
         h(
           "div",
           { class: text ? "ai-msg-tools" : "ai-msg-tools hidden" },
@@ -1658,6 +1688,18 @@ function mountAgentApp(ctx: AppContext): AppInstance {
             artifactCard(block, current ? (chatArtifacts(current.messages).find((a) => a.callId === block.id) ?? null) : null, (callId) => openArtifact(callId)),
           ),
         );
+      } else if (block.type === "tool" && block.name === "ask") {
+        parts.push(
+          reuse(index, sig, () => {
+            const waiting = message.status === "waiting" && block.status === "pending";
+            return askCard(block, {
+              canAnswer: waiting && !current?.readOnly,
+              waitingFor: waiting && current?.readOnly ? (current.conversation.owner ?? "the owner") : null,
+              onAnswer: (answers) => void decide(block, "answer", false, answers),
+              onSkip: () => void decide(block, "deny"),
+            });
+          }),
+        );
       } else if (block.type === "tool") {
         parts.push(reuse(index, sig, () => toolCard(message, block, opened)));
       }
@@ -1719,10 +1761,44 @@ function mountAgentApp(ctx: AppContext): AppInstance {
         ),
       );
     }
+    // What to send next: under the latest finished reply (CSS hides it
+    // once another message follows).
+    const next = message.status === "done" && !current?.readOnly ? nextPrompts(message) : [];
+    if (next.length) parts.push(reuse(-5, `next|${next.join("\n")}`, () => nextEl(next)));
     shownParts.set(body, now);
     // Only what changed is put in again.
     const same = parts.length === body.children.length && parts.every((part, i) => body.children[i] === part);
     if (!same) body.replaceChildren(...parts);
+  }
+
+  /** Suggested prompts: a click sends one (or, with a draft in the box,
+   * adds it there). */
+  function nextEl(items: string[]): HTMLElement {
+    return h(
+      "div",
+      { class: "ai-next", role: "group", ariaLabel: "Ask next" },
+      ...items.map((item) =>
+        h(
+          "button",
+          {
+            class: "ai-next-item",
+            type: "button",
+            title: item,
+            onClick: () => {
+              if (current?.conversation.running) return;
+              const draft = input.value.trim();
+              input.value = draft ? `${draft}\n${item}` : item;
+              autoGrow();
+              updateComposer();
+              if (draft) input.focus();
+              else void send();
+            },
+          },
+          iconSvg("arrowRight", 13),
+          h("span", {}, item),
+        ),
+      ),
+    );
   }
 
   function toolCard(message: Message, block: ToolBlock, opened: Map<string, boolean>): HTMLElement {

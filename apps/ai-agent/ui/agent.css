@@ -4858,3 +4858,159 @@ button.ai-artifact-card:hover {
 .ai-ws-hint {
   margin: -4px 0 0;
 }
+
+/* Settings → Files in chats */
+.ai-file-limit-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.ai-file-limit {
+  width: 96px;
+}
+
+/* The commands menu over the chat box (`/`) */
+.ai-input-wrap {
+  position: relative;
+}
+.ai-slash {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 25;
+  max-height: min(340px, 46vh);
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface-solid, var(--surface));
+  box-shadow: var(--shadow-popover, 0 18px 40px -12px rgb(0 0 0 / 0.45));
+  animation: ai-pop-in 0.12s ease-out;
+}
+.ai-slash-item {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.ai-slash-item.is-active {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+.ai-slash-icon {
+  align-self: center;
+  display: inline-flex;
+  color: var(--text-muted);
+}
+.ai-slash-name {
+  font-weight: 600;
+  color: var(--text);
+}
+.ai-slash-desc {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+/* A message's command */
+.ai-cmd {
+  display: inline-block;
+  margin-right: 2px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  font-weight: 600;
+}
+
+/* Questions for the person (`ask`) */
+.ai-ask-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ai-ask-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.ai-ask-question {
+  padding: 0;
+  font-weight: 600;
+  color: var(--text);
+}
+.ai-ask-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  cursor: pointer;
+}
+.ai-ask-choice:has(input:checked) {
+  border-color: color-mix(in srgb, var(--accent) 70%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.ai-ask-choice.is-other .ai-ask-other {
+  flex: 1;
+  min-width: 0;
+}
+.ai-ask-done {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ai-ask-answer {
+  padding-left: 10px;
+  border-left: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
+}
+
+/* What to ask next, under the latest reply */
+.ai-next {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 4px;
+}
+.ai-msg:has(~ .ai-msg) .ai-next {
+  display: none;
+}
+.ai-next-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--ai-tint);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+.ai-next-item:hover {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+}
+.ai-next-item > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-next-item svg {
+  flex: none;
+  color: var(--text-muted);
+}

@@ -57,6 +57,9 @@ pub const BROWSER: &str = "browser";
 pub const ARTIFACT: &str = "artifact";
 pub const OPEN_APP: &str = "open_app";
 pub const USE_APP: &str = "use_app";
+/// Questions for the person ([`super::ask`]): every account has it, and it
+/// always waits for their answers.
+pub const ASK: &str = "ask";
 
 /// Every tool, in the order agents' settings list them.
 pub const ALL: [&str; 14] = [
@@ -118,12 +121,13 @@ pub fn label(name: &str) -> &'static str {
         BROWSER => "Use the browser",
         ARTIFACT => "Show an artifact",
         OPEN_APP => "Open an app",
+        ASK => "Ask you",
         _ => "Unknown tool",
     }
 }
 
 pub fn is_tool(name: &str) -> bool {
-    ALL.contains(&name)
+    ALL.contains(&name) || name == ASK
 }
 
 /// Whether a call waits for its owner first: every tool that reads or
@@ -142,7 +146,7 @@ pub fn asks_first(name: &str, input: &Value) -> bool {
 /// tool, commands included ("Allow everything"). Commands still run where
 /// the account's commands run (administrators: root; others: read-only).
 pub fn may_skip_asking(name: &str) -> bool {
-    is_tool(name)
+    ALL.contains(&name)
 }
 
 /// Where commands run for an account.
@@ -213,7 +217,8 @@ impl Available {
     /// Keep only `allowed` (an agent's tool list; `None`: all).
     pub fn restrict(mut self, allowed: Option<&[String]>) -> Self {
         if let Some(list) = allowed {
-            self.names.retain(|name| list.iter().any(|a| a == name));
+            self.names
+                .retain(|name| *name == ASK || list.iter().any(|a| a == name));
             if !self.has(RUN_COMMAND) {
                 self.shell = None;
             }
@@ -305,6 +310,7 @@ pub async fn available(state: &Agent, user: &AuthUser) -> Available {
         out.names.push(BROWSER);
     }
     out.names.push(ARTIFACT);
+    out.names.push(ASK);
     out.apps = state.host.apps(user).await;
     if !out.apps.is_empty() {
         out.names.push(OPEN_APP);
@@ -490,6 +496,7 @@ pub fn spec(name: &str, shell: Option<Shell>, guarded: bool) -> Option<ToolSpec>
                 &["id", "title", "kind", "content"],
             ),
         ),
+        ASK => (super::ask::description(), super::ask::parameters()),
         _ => return None,
     };
     Some(ToolSpec {
@@ -735,6 +742,9 @@ pub async fn execute_kept(
 ) -> Result<Output, String> {
     if !available.has(name) {
         return Err(format!("the tool {name} is not available to this account"));
+    }
+    if name == ASK {
+        return Err("the person answers these questions in the chat".into());
     }
     if name == BROWSER {
         return browser::act(state, user, conversation, input).await;

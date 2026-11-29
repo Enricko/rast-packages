@@ -84,6 +84,8 @@ pub fn routes() -> Router<Agent> {
         .route("/api/ai/search", get(get_search).put(put_search))
         .route("/api/ai/search/test", post(test_search))
         .route("/api/ai/server-access", put(put_server_access))
+        .route("/api/ai/file-limit", put(put_file_limit))
+        .route("/api/ai/suggest-next", put(put_suggest_next))
         .route("/api/ai/admin/overview", get(admin_overview))
         .route("/api/ai/admin/conversations", get(admin_conversations))
         .route("/api/ai/admin/usage", get(admin_usage_all))
@@ -344,6 +346,8 @@ async fn options(State(state): State<Agent>, user: AuthUser) -> AppResult<Json<V
         "providers": providers.iter().map(ai::Provider::public_json).collect::<Vec<_>>(),
         "agents": agents,
         "allowance": ai::allowance(&state.db, user.id, &limits).await?,
+        "fileLimit": ai::files::max_upload(&state.db).await,
+        "commands": ai::commands::list(&state.db).await,
     })))
 }
 
@@ -917,6 +921,10 @@ struct NewMessage {
     /// Files added with `POST /api/ai/files`, in the order shown.
     #[serde(default)]
     files: Vec<String>,
+    /// Files in the person's RAST files (uploaded there by the window:
+    /// any kind, up to the largest file the settings allow).
+    #[serde(default)]
+    paths: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1607,8 +1615,19 @@ async fn send_message(
     let _deciding = state.ai.decide.lock().await;
     let mut conversation = owned(&state, &user, &id, true).await?;
     let text = body.text.trim_end().to_string();
-    if text.trim().is_empty() && body.files.is_empty() {
+    if text.trim().is_empty() && body.files.is_empty() && body.paths.is_empty() {
         return Err(AppError::bad_request("write a message first"));
+    }
+    if body.files.len() + body.paths.len() > ai::files::MAX_FILES_PER_MESSAGE {
+        return Err(AppError::bad_request(format!(
+            "a message takes up to {} files",
+            ai::files::MAX_FILES_PER_MESSAGE
+        )));
+    }
+    let largest = ai::files::max_upload(&state.db).await;
+    let mut rast_files = Vec::with_capacity(body.paths.len());
+    for path in &body.paths {
+        rast_files.push(ai::files::from_rast(&state.host, &user, path, largest).await?);
     }
     if text.len() > ai::MAX_MESSAGE {
         return Err(AppError::bad_request(format!(
@@ -1629,7 +1648,12 @@ async fn send_message(
 
     let files = ai::files::attach(&state.db, user.id, &conversation.id, &body.files).await?;
     let now = now_ms();
-    let mut blocks: Vec<Value> = files.iter().map(ai::files::StoredFile::block).collect();
+    let mut blocks: Vec<Value> = ai::commands::block_for(&state.db, &text)
+        .await
+        .into_iter()
+        .collect();
+    blocks.extend(files.iter().map(ai::files::StoredFile::block));
+    blocks.extend(rast_files.iter().cloned());
     blocks.push(json!({ "type": "text", "text": text }));
     let user_content = Value::Array(blocks);
     let user_id: i64 = sqlx::query_scalar(
@@ -1654,8 +1678,14 @@ async fn send_message(
     .await?;
     let first = conversation.title.is_empty();
     if first {
-        conversation.title = match files.first() {
-            Some(file) if text.trim().is_empty() => ai::title_from(&file.name),
+        let first_file = files.first().map(|file| file.name.clone()).or_else(|| {
+            rast_files
+                .first()
+                .and_then(|b| b["name"].as_str())
+                .map(str::to_string)
+        });
+        conversation.title = match first_file {
+            Some(name) if text.trim().is_empty() => ai::title_from(&name),
             _ => ai::title_from(&text),
         };
     }
@@ -1747,12 +1777,16 @@ async fn retry_now(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ToolDecision {
-    /// `allow` or `deny`.
+    /// `allow` or `deny`; for questions (`ask`), `answer` or `deny`
+    /// (skipped).
     decision: String,
     /// With `allow`: let this tool run without asking for the rest of the
     /// chat (not the shell).
     #[serde(default)]
     always: bool,
+    /// With `answer`: one per question, text or a list of texts.
+    #[serde(default)]
+    answers: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -1793,11 +1827,12 @@ async fn decide_tool(
     Path((id, call_id)): Path<(String, String)>,
     Json(body): Json<ToolDecision>,
 ) -> AppResult<Json<Value>> {
-    let allow = match body.decision.as_str() {
-        "allow" => true,
-        "deny" => false,
-        _ => return Err(AppError::bad_request("the decision is allow or deny")),
-    };
+    if !matches!(body.decision.as_str(), "allow" | "deny" | "answer") {
+        return Err(AppError::bad_request(
+            "the decision is allow, deny or answer",
+        ));
+    }
+    let allow = body.decision == "allow";
     let _deciding = state.ai.decide.lock().await;
     let mut conversation = owned(&state, &user, &id, true).await?;
     if state.ai.running(&conversation.id) {
@@ -1816,7 +1851,24 @@ async fn decide_tool(
         .ok_or_else(|| AppError::conflict("that request was already answered"))?;
     let name = blocks[at]["name"].as_str().unwrap_or("").to_string();
     let mut allowed_tools = conversation.allowed_tools.clone();
-    if allow {
+    if name == tools::ASK {
+        // Questions: their answers (or that they were skipped) are the result.
+        let output = match body.decision.as_str() {
+            "answer" => ai::ask::answered(&blocks[at]["input"], &body.answers)
+                .map_err(AppError::bad_request)?,
+            "deny" => ai::ask::SKIPPED.to_string(),
+            _ => return Err(AppError::bad_request("answer the questions or skip them")),
+        };
+        blocks[at]["status"] = json!("done");
+        blocks[at]["output"] = json!(output);
+        if body.decision == "answer" {
+            blocks[at]["answers"] = json!(body.answers);
+        } else {
+            blocks[at]["skipped"] = json!(true);
+        }
+    } else if body.decision == "answer" {
+        return Err(AppError::bad_request("the decision is allow or deny"));
+    } else if allow {
         blocks[at]["status"] = json!("allowed");
         if body.always && tools::may_skip_asking(&name) {
             for block in blocks.iter_mut().filter(|b| ai::is_tool_block(b)) {
@@ -1963,7 +2015,7 @@ pub(crate) async fn told_again(
 }
 
 /// Tell pages about a message with all its blocks.
-fn publish_whole(state: &Agent, owner_id: i64, message: &ai::Message, running: bool) {
+pub(crate) fn publish_whole(state: &Agent, owner_id: i64, message: &ai::Message, running: bool) {
     let live = ai::live_message(message.json(), 0);
     state.host.publish_user_and_admin(
         "ai.message",
@@ -2064,6 +2116,8 @@ async fn admin_overview(State(state): State<Agent>, admin: AdminUser) -> AppResu
         "tools": tools::ALL.iter().map(|name| json!({"name": name, "label": tools::label(name)})).collect::<Vec<_>>(),
         "search": tools::search_config(&state.db).await.public_json(&state.secrets),
         "serverAccess": tools::server_access(&state.db).await,
+        "fileLimit": ai::files::max_upload(&state.db).await,
+        "suggestNext": ai::next::enabled(&state.db).await,
         "browser": {"chrome": ai::browser::chrome().is_some()},
     })))
 }
@@ -2142,6 +2196,58 @@ async fn put_server_access(
     .await;
     config_changed(&state, "serverAccess");
     Ok(Json(json!({ "serverAccess": body.enabled })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FileLimit {
+    max_bytes: u64,
+}
+
+/// PUT /api/ai/file-limit — the largest file a message takes (it goes to
+/// the person's RAST files; RAST's own upload limit applies too).
+async fn put_file_limit(
+    State(state): State<Agent>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<FileLimit>,
+) -> AppResult<Json<Value>> {
+    ai::files::set_max_upload(&state.db, body.max_bytes).await?;
+    audit_admin(
+        &state,
+        &admin.0,
+        &ip,
+        "ai.file_limit.update",
+        "ai_settings",
+        "fileLimit",
+        &body.max_bytes.to_string(),
+    )
+    .await;
+    config_changed(&state, "fileLimit");
+    Ok(Json(json!({ "fileLimit": body.max_bytes })))
+}
+
+/// PUT /api/ai/suggest-next — whether finished replies suggest what to
+/// ask next (a short request of their own, see [`ai::next`]).
+async fn put_suggest_next(
+    State(state): State<Agent>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<ServerAccess>,
+) -> AppResult<Json<Value>> {
+    ai::next::set_enabled(&state.db, body.enabled).await?;
+    audit_admin(
+        &state,
+        &admin.0,
+        &ip,
+        "ai.suggest_next.update",
+        "ai_settings",
+        "suggestNext",
+        if body.enabled { "on" } else { "off" },
+    )
+    .await;
+    config_changed(&state, "suggestNext");
+    Ok(Json(json!({ "suggestNext": body.enabled })))
 }
 
 const SEARCH_KINDS: [&str; 4] = ["", "brave", "tavily", "searxng"];

@@ -1,15 +1,19 @@
 // AI Agent attachments: files added to the message box (the attach button,
 // dropped on the chat or pasted) upload at once and show as chips above the
 // text; sent messages show theirs (images as pictures, other files as chips
-// that download). Files: images, PDFs and text, up to 10 MiB each (see
-// src/ai/files.rs).
+// that open beside the chat or download). Images, PDFs and text up to
+// 10 MiB go to AI Agent for the model to read (src/files.rs); every other
+// file, and larger ones up to the administrators' limit, goes to the
+// person's RAST files (/AI Agent/Uploads) in File Station's chunks, and the
+// message names its path.
 
 import type { AppContext } from "../../core/app";
 import { h } from "../../core/dom";
 import { formatBytes } from "../../core/format";
 import { iconSvg } from "../../core/icons";
+import { ApiError } from "../../core/api";
 import { errorMessage } from "../../core/ui";
-import { MAX_FILE_BYTES, MAX_FILES, fileUrl, type FileBlock } from "./model";
+import { MAX_FILE_BYTES, MAX_FILES, UPLOAD_FOLDER, fileUrl, type FileBlock } from "./model";
 
 interface Pending {
   key: number;
@@ -20,6 +24,8 @@ interface Pending {
   abort: AbortController;
   preview?: string;
   el: HTMLElement;
+  /** A chunked upload to RAST files in progress (to cancel it). */
+  uploadId?: string;
 }
 
 export interface Attachments {
@@ -38,7 +44,35 @@ export interface Attachments {
   clear(): void;
 }
 
-const KIND_LABEL: Record<FileBlock["kind"], string> = { image: "Image", pdf: "PDF", text: "Text" };
+const KIND_LABEL: Record<FileBlock["kind"], string> = { image: "Image", pdf: "PDF", text: "Text", file: "File" };
+
+/** Files the model reads itself (the rest go to the person's RAST files). */
+const READ_TYPES = /^(image\/(png|jpeg|gif|webp)|application\/(pdf|json|xml|x-yaml|yaml|toml|javascript|x-sh|sql)|text\/.*)$/i;
+const READ_NAMES = /\.(png|jpe?g|gif|webp|pdf|txt|md|markdown|csv|tsv|json|jsonl|xml|ya?ml|toml|ini|conf|cfg|log|env|sh|bash|py|rs|ts|tsx|js|jsx|mjs|cjs|go|java|kt|c|h|cc|cpp|hpp|cs|rb|php|swift|sql|html?|css|scss|vue|svelte|lua|r|pl|dart|ex|exs|tf|gradle|properties)$/i;
+
+function modelReads(file: File): boolean {
+  return file.size <= MAX_FILE_BYTES && (READ_TYPES.test(file.type) || READ_NAMES.test(file.name));
+}
+
+/** A free name in the upload folder: `name (2).ext`, … */
+function numbered(name: string, n: number): string {
+  if (n < 2) return name;
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? `${name.slice(0, dot)} (${n})${name.slice(dot)}` : `${name} (${n})`;
+}
+
+interface InitUpload {
+  uploadId: string;
+  chunkSize: number;
+  offset: number;
+}
+
+interface FileEntry {
+  name: string;
+  path: string;
+  size: number;
+  mime: string;
+}
 
 export function picture(src: string, alt: string, className = ""): HTMLImageElement {
   const img = document.createElement("img");
@@ -50,17 +84,21 @@ export function picture(src: string, alt: string, className = ""): HTMLImageElem
   return img;
 }
 
-export function createAttachments(ctx: AppContext, onChange: () => void): Attachments {
+/** `limit`: the largest file a message takes (an administrator's setting). */
+export function createAttachments(ctx: AppContext, onChange: () => void, limit: () => number): Attachments {
   const items: Pending[] = [];
   let nextKey = 1;
   const tray = h("div", { class: "ai-attachments hidden", role: "list", ariaLabel: "Files to send" });
   const picker = h("input", { type: "file", multiple: true, class: "hidden", tabIndex: -1, ariaHidden: true }) as HTMLInputElement;
   const button = h(
     "button",
-    { class: "ai-chip ai-attach", type: "button", title: "Add files: images, PDFs or text (up to 10 MiB each)", ariaLabel: "Add files" },
+    { class: "ai-chip ai-attach", type: "button", title: "Add files", ariaLabel: "Add files" },
     iconSvg("attach", 14),
   );
   button.addEventListener("click", () => picker.click());
+  button.addEventListener("pointerenter", () => {
+    button.title = `Add files (any kind, up to ${formatBytes(limit())} each)`;
+  });
   picker.addEventListener("change", () => {
     add(Array.from(picker.files ?? []));
     picker.value = "";
@@ -108,8 +146,8 @@ export function createAttachments(ctx: AppContext, onChange: () => void): Attach
         ctx.toast.warning(`A message takes up to ${MAX_FILES} files.`);
         break;
       }
-      if (file.size > MAX_FILE_BYTES) {
-        ctx.toast.warning(`${file.name} is larger than 10 MiB.`);
+      if (file.size > limit()) {
+        ctx.toast.warning(`${file.name} is larger than ${formatBytes(limit())}, the largest file AI Agent takes.`);
         continue;
       }
       const item: Pending = { key: nextKey++, name: file.name, status: "uploading", abort: new AbortController(), el: h("div") };
@@ -120,24 +158,81 @@ export function createAttachments(ctx: AppContext, onChange: () => void): Attach
     render();
   }
 
+  /** Upload a file to the person's RAST files in File Station's chunks
+   * (each under the 100 MB a request may carry through Cloudflare). */
+  async function toRast(item: Pending, file: File, progress: (loaded: number) => void): Promise<Omit<FileBlock, "type">> {
+    for (const name of ["/AI Agent", UPLOAD_FOLDER]) {
+      await ctx.api.post("/api/files/mkdir", { path: name }).catch((error: unknown) => {
+        if (!(error instanceof ApiError && error.status === 409)) throw error;
+      });
+    }
+    let init: InitUpload | null = null;
+    const base = file.name || "pasted";
+    for (let n = 1; !init; n += 1) {
+      try {
+        init = await ctx.api.post<InitUpload>("/api/files/upload/init", { dir: UPLOAD_FOLDER, name: numbered(base, n), size: file.size });
+      } catch (error) {
+        if (!(error instanceof ApiError && error.status === 409) || n >= 50) throw error;
+      }
+    }
+    item.uploadId = init.uploadId;
+    const chunk = Math.max(1024 * 1024, Math.min(init.chunkSize || 64 * 1024 * 1024, 64 * 1024 * 1024));
+    let offset = Math.max(0, Number(init.offset) || 0);
+    while (offset < file.size) {
+      const end = Math.min(file.size, offset + chunk);
+      const from = offset;
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          const done = await ctx.api.uploadRaw<{ offset?: number }>(
+            `/api/files/upload/chunk?${new URLSearchParams({ uploadId: init.uploadId, offset: String(from) })}`,
+            file.slice(from, end),
+            { signal: item.abort.signal, contentType: "application/octet-stream", onProgress: (loaded) => progress(from + loaded) },
+          );
+          offset = typeof done?.offset === "number" && done.offset > from ? Math.min(file.size, done.offset) : end;
+          break;
+        } catch (error) {
+          if (item.abort.signal.aborted || attempt >= 3 || (error instanceof ApiError && error.status < 500 && error.status !== 409)) throw error;
+        }
+      }
+      progress(offset);
+    }
+    const entry = await ctx.api.post<FileEntry>(`/api/files/upload/complete?${new URLSearchParams({ uploadId: init.uploadId })}`);
+    item.uploadId = undefined;
+    return { id: "", name: entry.name, mime: entry.mime || file.type, kind: "file", size: entry.size, source: "rast", path: entry.path };
+  }
+
   async function upload(item: Pending, file: File): Promise<void> {
     const bar = item.el.querySelector<HTMLElement>(".ai-attachment-bar > span");
+    const progress = (loaded: number) => {
+      if (bar) bar.style.width = `${Math.round((loaded / Math.max(1, file.size)) * 100)}%`;
+    };
     try {
-      const stored = await ctx.api.uploadRaw<Omit<FileBlock, "type">>(`/api/ai/files?${new URLSearchParams({ name: file.name || "pasted" })}`, file, {
-        signal: item.abort.signal,
-        onProgress: (loaded, total) => {
-          if (bar) bar.style.width = `${Math.round((loaded / Math.max(1, total)) * 100)}%`;
-        },
-      });
+      let stored: Omit<FileBlock, "type"> | null = null;
+      if (modelReads(file)) {
+        try {
+          stored = await ctx.api.uploadRaw<Omit<FileBlock, "type">>(`/api/ai/files?${new URLSearchParams({ name: file.name || "pasted" })}`, file, {
+            signal: item.abort.signal,
+            onProgress: (loaded) => progress(loaded),
+          });
+        } catch (error) {
+          // A file the model reads after all goes to RAST files instead.
+          if (!(error instanceof ApiError && error.status === 415)) throw error;
+        }
+      }
+      stored ??= await toRast(item, file, progress);
       if (!items.includes(item)) {
         // Removed while it uploaded.
-        void ctx.api.del(fileUrl(stored.id)).catch(() => undefined);
+        forget(stored);
         return;
       }
       item.status = "ready";
       item.stored = { type: "file", ...stored };
+      // The name it was stored under (`site (2).zip` beside an older one).
+      item.name = stored.name;
+      const name = item.el.querySelector(".ai-attachment-name");
+      if (name) name.textContent = stored.name;
       item.el.classList.remove("is-uploading");
-      setDetail(item, `${KIND_LABEL[stored.kind] ?? "File"} · ${formatBytes(stored.size)}`);
+      setDetail(item, stored.source === "rast" ? `${formatBytes(stored.size)} · in ${UPLOAD_FOLDER}` : `${KIND_LABEL[stored.kind] ?? "File"} · ${formatBytes(stored.size)}`);
     } catch (error) {
       if (!items.includes(item)) return;
       item.status = "error";
@@ -155,9 +250,17 @@ export function createAttachments(ctx: AppContext, onChange: () => void): Attach
     if (at < 0) return;
     items.splice(at, 1);
     if (item.status === "uploading") item.abort.abort();
-    if (item.stored) void ctx.api.del(fileUrl(item.stored.id)).catch(() => undefined);
+    if (item.uploadId) void ctx.api.del(`/api/files/upload?${new URLSearchParams({ uploadId: item.uploadId })}`).catch(() => undefined);
+    if (item.stored) forget(item.stored);
     if (item.preview) URL.revokeObjectURL(item.preview);
     render();
+  }
+
+  /** An unsent file goes: AI Agent's copy is removed, a RAST file goes to
+   * the trash (it was uploaded for this message only). */
+  function forget(file: Omit<FileBlock, "type">): void {
+    if (file.source === "rast" && file.path) void ctx.api.post("/api/files/delete", { paths: [file.path] }).catch(() => undefined);
+    else if (file.id) void ctx.api.del(fileUrl(file.id)).catch(() => undefined);
   }
 
   return {
@@ -181,12 +284,14 @@ export function createAttachments(ctx: AppContext, onChange: () => void): Attach
  * (`data-view-file`). */
 export function sentFiles(files: FileBlock[]): HTMLElement | null {
   if (!files.length) return null;
-  const view = (file: FileBlock) => ({ viewFile: file.id, viewName: file.name, viewKind: file.kind });
+  const view = (file: FileBlock): Record<string, string> =>
+    file.source === "rast" && file.path ? { viewPath: file.path } : { viewFile: file.id, viewName: file.name, viewKind: file.kind };
+  const href = (file: FileBlock) => (file.source === "rast" && file.path ? `/api/files/download?${new URLSearchParams({ path: file.path })}` : fileUrl(file.id));
   return h(
     "div",
     { class: "ai-msg-files" },
     ...files.map((file) =>
-      file.kind === "image"
+      file.kind === "image" && file.source !== "rast"
         ? h(
             "a",
             { class: "ai-file-picture", href: fileUrl(file.id), target: "_blank", rel: "noopener", title: file.name, dataset: view(file) },
@@ -196,17 +301,17 @@ export function sentFiles(files: FileBlock[]): HTMLElement | null {
             "a",
             {
               class: "ai-file",
-              href: fileUrl(file.id),
+              href: href(file),
               download: file.name,
-              title: file.kind === "pdf" || file.kind === "text" ? `Open ${file.name}` : `Download ${file.name}`,
-              dataset: file.kind === "pdf" || file.kind === "text" ? view(file) : {},
+              title: file.kind === "pdf" || file.kind === "text" || file.source === "rast" ? `Open ${file.name}` : `Download ${file.name}`,
+              dataset: file.kind === "pdf" || file.kind === "text" || file.source === "rast" ? view(file) : {},
             },
             h("span", { class: "ai-attachment-icon" }, iconSvg("file", 16)),
             h(
               "span",
               { class: "ai-attachment-text" },
               h("span", { class: "ai-attachment-name" }, file.name),
-              h("span", { class: "ai-attachment-detail" }, `${KIND_LABEL[file.kind] ?? "File"} · ${formatBytes(file.size)}`),
+              h("span", { class: "ai-attachment-detail" }, file.source === "rast" && file.path ? `${formatBytes(file.size)} · ${file.path}` : `${KIND_LABEL[file.kind] ?? "File"} · ${formatBytes(file.size)}`),
             ),
           ),
     ),
