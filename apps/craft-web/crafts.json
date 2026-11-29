@@ -78,7 +78,7 @@
     {
       "package": "lightcraft",
       "name": "LightCraft",
-      "version": "0.21.1",
+      "version": "0.22.0",
       "repo": "lightcraft",
       "summary": "Non-destructive photo developing and retouching.",
       "homepage": "https://getartcraft.com/apps/lightcraft",
@@ -116,7 +116,7 @@
     {
       "package": "cadcraft",
       "name": "CADCraft",
-      "version": "0.20.1",
+      "version": "0.21.0",
       "repo": "cadcraft",
       "summary": "Computer-aided design and drafting.",
       "homepage": "https://github.com/storytold/cadcraft",
@@ -133,7 +133,7 @@
     {
       "package": "gridcraft",
       "name": "GridCraft",
-      "version": "0.19.1",
+      "version": "0.20.0",
       "repo": "gridcraft",
       "summary": "Spreadsheets with formulas and charts.",
       "homepage": "https://github.com/storytold/gridcraft",
@@ -169,7 +169,7 @@
     {
       "package": "designcraft",
       "name": "DesignCraft",
-      "version": "0.21.1",
+      "version": "0.22.0",
       "repo": "designcraft",
       "summary": "Page and layout design.",
       "homepage": "https://getartcraft.com/apps/designcraft",
@@ -181,7 +181,7 @@
     {
       "package": "deckcraft",
       "name": "DeckCraft",
-      "version": "0.19.1",
+      "version": "0.20.0",
       "repo": "deckcraft",
       "summary": "Presentations and slide shows.",
       "homepage": "https://getartcraft.com/apps/slidecraft",
