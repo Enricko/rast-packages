@@ -51,6 +51,8 @@ import {
   type Skill,
   type MemoryItem,
   type MemoryView,
+  type GithubStarted,
+  type GithubView,
   DEFAULT_FILE_LIMIT,
   UPLOAD_FOLDER,
 } from "./model";
@@ -60,7 +62,9 @@ export interface SettingsView {
   destroy(): void;
 }
 
-type Page = "home" | "providers" | "quota" | "agents" | "skills" | "tools" | "limits" | "chats" | "prices" | "usage" | "memory";
+type Page = "home" | "providers" | "quota" | "agents" | "skills" | "tools" | "limits" | "chats" | "prices" | "usage" | "memory" | "github";
+/** The pages of one's own: everyone has them. */
+const PERSONAL: ReadonlyArray<Page> = ["memory", "github"];
 
 const PAGES: Array<{ id: Exclude<Page, "home">; label: string; icon: string; hue: number }> = [
   { id: "providers", label: "Providers", icon: "database", hue: 212 },
@@ -73,6 +77,7 @@ const PAGES: Array<{ id: Exclude<Page, "home">; label: string; icon: string; hue
   { id: "prices", label: "Prices", icon: "tag", hue: 48 },
   { id: "usage", label: "Usage", icon: "activity", hue: 340 },
   { id: "memory", label: "Memory", icon: "memory", hue: 290 },
+  { id: "github", label: "GitHub", icon: "github", hue: 230 },
 ];
 
 const SEARCH_LABELS: Record<SearchSettings["kind"], string> = {
@@ -110,13 +115,15 @@ function formError(status: HTMLElement, error: unknown): never {
 export function mountSettings(options: {
   ctx: AppContext;
   host: HTMLElement;
-  /** Everyone else sees only their memory. */
+  /** Everyone else sees only their own pages (memory, GitHub). */
   isAdmin: boolean;
   onClose: () => void;
   openConversation: (id: string) => void;
 }): SettingsView {
   const { ctx, host, isAdmin } = options;
-  let page: Page = isAdmin ? "home" : "memory";
+  let page: Page = "home";
+  /** A GitHub sign-in in progress: stops its polling. */
+  let stopGithubPoll: (() => void) | null = null;
   /** Usage: the account whose use is open (null: everyone's). */
   let usageUser: number | null = null;
   let overview: Overview | null = null;
@@ -138,7 +145,7 @@ export function mountSettings(options: {
   const body = h("div", { class: "ai-set-body" });
   host.append(h("header", { class: "ai-set-head" }, back, title, actions), body);
   back.addEventListener("click", () => {
-    if (page === "home" || !isAdmin) options.onClose();
+    if (page === "home") options.onClose();
     else if (page === "usage" && usageUser !== null) {
       usageUser = null;
       render();
@@ -169,11 +176,17 @@ export function mountSettings(options: {
   function render(): void {
     const label = PAGES.find((p) => p.id === page)?.label;
     title.textContent = label ?? "Settings";
-    back.lastElementChild!.textContent = page === "home" || !isAdmin ? "Chats" : page === "usage" && usageUser !== null ? "Usage" : "Settings";
+    back.lastElementChild!.textContent = page === "home" ? "Chats" : page === "usage" && usageUser !== null ? "Usage" : "Settings";
     actions.replaceChildren();
     body.replaceChildren();
     if (page !== "quota") stopQuotaTimer();
+    if (page !== "github") {
+      stopGithubPoll?.();
+      stopGithubPoll = null;
+    }
     if (page === "memory") return void renderMemory();
+    if (page === "github") return void renderGithub();
+    if (!isAdmin) return renderPersonalHome();
     if (!overview) {
       body.appendChild(h("div", { class: "ai-set-loading muted" }, "Loading…"));
       return;
@@ -218,6 +231,7 @@ export function mountSettings(options: {
       prices: "Per model",
       usage: spentToday > 0 ? `${formatTokens(usedToday)} tokens · ${formatUsd(spentToday)} today` : `${formatTokens(usedToday)} tokens today`,
       memory: "What it remembers about you",
+      github: "Your GitHub account",
     };
     // What each tile shows at a glance.
     const peek: Partial<Record<Exclude<Page, "home">, HTMLElement | null>> = {
@@ -241,6 +255,26 @@ export function mountSettings(options: {
       );
     }
     if (!data.providers.length) body.appendChild(connectFirst());
+    body.appendChild(grid);
+  }
+
+  /** Everyone else's settings: their own pages. */
+  function renderPersonalHome(): void {
+    const hints: Partial<Record<Page, string>> = { memory: "What it remembers about you", github: "Your GitHub account" };
+    const grid = h("div", { class: "ai-tiles" });
+    for (const item of PAGES.filter((p) => PERSONAL.includes(p.id))) {
+      const icon = h("span", { class: "ai-tile-icon" }, iconSvg(item.icon, 20));
+      icon.style.setProperty("--tile-hue", String(item.hue));
+      grid.appendChild(
+        h(
+          "button",
+          { class: "ai-tile", type: "button", onClick: () => show(item.id) },
+          h("span", { class: "ai-tile-top" }, icon),
+          h("span", { class: "ai-tile-label" }, item.label),
+          h("span", { class: "ai-tile-value small muted" }, hints[item.id] ?? ""),
+        ),
+      );
+    }
     body.appendChild(grid);
   }
 
@@ -2578,6 +2612,229 @@ export function mountSettings(options: {
   // ------------------------------------------------------------- memory
   /** The account's own memory: its two switches, how full it is, and the
    * memories by kind, each changed or forgotten in place. */
+  // ------------------------------------------------------------- GitHub
+  async function renderGithub(): Promise<void> {
+    const loading = h("div", { class: "ai-set-loading muted" }, "Loading…");
+    body.appendChild(loading);
+    let data: GithubView;
+    try {
+      data = await ctx.api.get<GithubView>("/api/ai/github");
+    } catch (error) {
+      loading.replaceWith(h("div", { class: "banner banner-error" }, errorMessage(error)));
+      return;
+    }
+    if (disposed || page !== "github") return;
+    paintGithub(data);
+  }
+
+  function paintGithub(data: GithubView): void {
+    stopGithubPoll?.();
+    stopGithubPoll = null;
+    actions.replaceChildren();
+    body.replaceChildren();
+    const mark = (): HTMLElement => h("span", { class: "ai-tile-icon ai-gh-icon" }, iconSvg("github", 20));
+    const connection = data.connection;
+    if (connection) {
+      const disconnect = h("button", { class: "btn btn-sm", type: "button" }, "Disconnect");
+      disconnect.addEventListener("click", async () => {
+        const ok = await confirmDialog({
+          title: "Disconnect GitHub?",
+          message: `The agent stops working on GitHub as @${connection.login}. To end the sign-in on GitHub too, revoke it in your GitHub settings under Applications.`,
+          confirmLabel: "Disconnect",
+          danger: true,
+          within: ctx.root,
+        });
+        if (!ok) return;
+        disconnect.disabled = true;
+        try {
+          paintGithub(await ctx.api.del<GithubView>("/api/ai/github"));
+          ctx.toast.success("GitHub disconnected.");
+        } catch (error) {
+          disconnect.disabled = false;
+          ctx.toast.error(errorMessage(error));
+        }
+      });
+      body.appendChild(
+        h(
+          "section",
+          { class: "ai-gh-card" },
+          h(
+            "div",
+            { class: "ai-gh-lead" },
+            mark(),
+            h(
+              "div",
+              { class: "ai-gh-who" },
+              h("strong", {}, `@${connection.login}`),
+              h("span", { class: "small muted" }, [connection.name, `connected ${relativeTime(connection.connectedAt)}`].filter(Boolean).join(" · ")),
+            ),
+            disconnect,
+          ),
+          h(
+            "p",
+            { class: "small muted" },
+            "The agent reads and changes GitHub as you when you ask it to: your repositories, issues and pull requests. It can copy a repository into your files and commit changes to a branch. Changes on GitHub wait for your OK unless the chat allows everything.",
+          ),
+          data.commands ? h("p", { class: "small muted" }, `In its commands, git and gh are signed in as @${connection.login}.`) : null,
+        ),
+      );
+    } else if (data.configured) {
+      const connect = h("button", { class: "btn btn-primary", type: "button" }, iconSvg("github", 14), h("span", {}, "Connect GitHub"));
+      const card = h(
+        "section",
+        { class: "ai-gh-card" },
+        h(
+          "div",
+          { class: "ai-gh-lead" },
+          mark(),
+          h("div", { class: "ai-gh-who" }, h("strong", {}, "Connect your GitHub account"), h("span", { class: "small muted" }, "The agent works on GitHub as you: your repositories, issues and pull requests.")),
+        ),
+        h("div", { class: "ai-gh-actions" }, connect),
+      );
+      connect.addEventListener("click", () => void startGithub(card, connect));
+      body.appendChild(card);
+    } else {
+      body.appendChild(
+        h(
+          "section",
+          { class: "ai-gh-card" },
+          h(
+            "div",
+            { class: "ai-gh-lead" },
+            mark(),
+            h(
+              "div",
+              { class: "ai-gh-who" },
+              h("strong", {}, "GitHub sign-in is being set up"),
+              h("span", { class: "small muted" }, isAdmin ? "Enter your GitHub OAuth App's Client ID below, then connect your account." : "An administrator turns it on in AI Agent Settings → GitHub."),
+            ),
+          ),
+        ),
+      );
+    }
+    if (isAdmin) body.appendChild(githubSetup(data));
+  }
+
+  /** The code to type on GitHub, then polling until it is approved. */
+  async function startGithub(card: HTMLElement, connect: HTMLButtonElement): Promise<void> {
+    connect.disabled = true;
+    let started: GithubStarted;
+    try {
+      started = await ctx.api.post<GithubStarted>("/api/ai/github/connect", {});
+    } catch (error) {
+      connect.disabled = false;
+      ctx.toast.error(errorMessage(error));
+      return;
+    }
+    if (disposed || page !== "github") return;
+    const status = h("p", { class: "ai-gh-status small muted" }, h("span", { class: "spinner spinner-sm" }), h("span", {}, "Waiting for you to approve it on GitHub…"));
+    const code = h(
+      "button",
+      { class: "ai-gh-code", type: "button", title: "Copy the code" },
+      started.userCode,
+      iconSvg("copy", 14),
+    );
+    code.addEventListener("click", () => void copyText(started.userCode).then((ok) => ok && ctx.toast.success("Code copied.")));
+    const open = h(
+      "a",
+      { class: "btn btn-primary", href: started.verificationUri, target: "_blank", rel: "noopener" },
+      iconSvg("external", 14),
+      h("span", {}, "Open GitHub"),
+    );
+    open.addEventListener("click", () => void copyText(started.userCode));
+    const cancel = h("button", { class: "btn btn-ghost", type: "button" }, "Cancel");
+    card.replaceChildren(
+      h(
+        "div",
+        { class: "ai-gh-device" },
+        h("strong", {}, "Type this code on GitHub"),
+        code,
+        h("div", { class: "ai-gh-actions" }, open, cancel),
+        status,
+      ),
+    );
+    let stopped = false;
+    let timer = 0;
+    const stop = (): void => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+    stopGithubPoll = stop;
+    cancel.addEventListener("click", () => {
+      stop();
+      void ctx.api.post("/api/ai/github/connect/cancel", { state: started.state }).catch(() => undefined);
+      void renderGithubAgain();
+    });
+    const poll = async (): Promise<void> => {
+      if (stopped || disposed || page !== "github") return;
+      try {
+        const answer = await ctx.api.post<{ status: string; github?: GithubView }>("/api/ai/github/connect/poll", { state: started.state });
+        if (stopped) return;
+        if (answer.status === "connected" && answer.github) {
+          stop();
+          ctx.toast.success(`GitHub connected as @${answer.github.connection?.login ?? ""}.`);
+          paintGithub(answer.github);
+          return;
+        }
+      } catch (error) {
+        if (stopped) return;
+        stop();
+        status.replaceChildren(h("span", { class: "ai-gh-failed" }, errorMessage(error)));
+        const again = h("button", { class: "btn btn-sm", type: "button", onClick: () => void renderGithubAgain() }, "Start again");
+        status.appendChild(again);
+        return;
+      }
+      timer = window.setTimeout(() => void poll(), Math.max(2, started.interval) * 1000);
+    };
+    timer = window.setTimeout(() => void poll(), Math.max(2, started.interval) * 1000);
+  }
+
+  async function renderGithubAgain(): Promise<void> {
+    body.replaceChildren();
+    await renderGithub();
+  }
+
+  /** Administrators: the OAuth App every account signs in with. */
+  function githubSetup(data: GithubView): HTMLElement {
+    const input = h("input", { class: "input", type: "text", placeholder: "Client ID, like Ov23liA1b2C3d4E5f6G7", spellcheck: false, autocomplete: "off" });
+    input.value = data.clientId ?? "";
+    const save = h("button", { class: "btn btn-sm", type: "button" }, "Save");
+    save.addEventListener("click", async () => {
+      save.disabled = true;
+      try {
+        paintGithub(await ctx.api.put<GithubView>("/api/ai/github/client-id", { clientId: input.value.trim() }));
+        ctx.toast.success(input.value.trim() ? "GitHub sign-in is on." : "GitHub sign-in is off.");
+      } catch (error) {
+        save.disabled = false;
+        ctx.toast.error(errorMessage(error));
+      }
+    });
+    const site = window.location.origin;
+    const copySite = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: "Copy", ariaLabel: "Copy this server's address" }, iconSvg("copy", 13));
+    copySite.addEventListener("click", () => void copyText(site).then((ok) => ok && ctx.toast.success("Address copied.")));
+    const steps = h(
+      "details",
+      { class: "ai-gh-steps" },
+      h("summary", { class: "small" }, "How to get a Client ID"),
+      h(
+        "ol",
+        { class: "small muted" },
+        h("li", {}, "On GitHub open ", h("a", { href: "https://github.com/settings/applications/new", target: "_blank", rel: "noopener" }, "New OAuth App"), " (an organization's OAuth Apps work too)."),
+        h("li", {}, "Name it RAST AI Agent. For Homepage URL and Authorization callback URL use this server's address: ", h("code", {}, site), copySite),
+        h("li", {}, "Register the application, tick Enable Device Flow and click Update application."),
+        h("li", {}, "Copy its Client ID here. The client secret stays unused."),
+      ),
+    );
+    return h(
+      "section",
+      { class: "ai-gh-setup" },
+      h("h3", { class: "ai-set-subtitle" }, "Sign-in for this server"),
+      h("p", { class: "small muted" }, "One GitHub OAuth App serves every account here; each person connects their own GitHub account with it."),
+      h("div", { class: "ai-gh-row" }, input, save),
+      steps,
+    );
+  }
+
   async function renderMemory(): Promise<void> {
     const loading = h("div", { class: "ai-set-loading muted" }, "Loading…");
     body.appendChild(loading);
@@ -2807,6 +3064,7 @@ export function mountSettings(options: {
     destroy: () => {
       disposed = true;
       stopQuotaTimer();
+      stopGithubPoll?.();
       for (const stop of stops.splice(0)) stop();
     },
   };

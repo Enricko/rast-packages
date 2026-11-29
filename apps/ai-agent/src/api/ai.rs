@@ -117,6 +117,11 @@ pub fn routes() -> Router<Agent> {
             "/api/ai/memory/{id}",
             put(update_memory).delete(delete_memory),
         )
+        .route("/api/ai/github", get(get_github).delete(disconnect_github))
+        .route("/api/ai/github/client-id", put(put_github_client_id))
+        .route("/api/ai/github/connect", post(connect_github))
+        .route("/api/ai/github/connect/poll", post(poll_github))
+        .route("/api/ai/github/connect/cancel", post(cancel_github))
         .route("/api/ai/admin/overview", get(admin_overview))
         .route("/api/ai/admin/conversations", get(admin_conversations))
         .route("/api/ai/admin/usage", get(admin_usage_all))
@@ -1702,6 +1707,15 @@ async fn reply_job(
     if let Some(scope) = &available.workspace {
         system.push_str(&ai::workspace::context(state, user, scope, &available).await);
     }
+    system.push_str(
+        &ai::github::context(
+            &state.db,
+            conversation.user_id,
+            available.has(tools::GITHUB),
+            available.shell == Some(tools::Shell::Root) && state.host.passes_env(),
+        )
+        .await,
+    );
     let memory = ai::memory::prefs(&state.db, conversation.user_id).await;
     system.push_str(
         &ai::memory::context(
@@ -2788,6 +2802,157 @@ async fn put_memory_settings(
 ) -> AppResult<Json<Value>> {
     let prefs = ai::memory::set_prefs(&state.db, user.id, body.remember, body.search_chats).await?;
     Ok(Json(json!(prefs)))
+}
+
+/// What the GitHub page shows an account: whether sign-in is set up (and
+/// for administrators its Client ID), who they are on GitHub, and whether
+/// their commands get the sign-in too.
+async fn github_view(state: &Agent, user: &AuthUser) -> Value {
+    let client_id = ai::github::client_id(&state.db).await;
+    json!({
+        "configured": client_id.is_some(),
+        "clientId": if user.is_admin() { client_id } else { None },
+        "scopes": ai::github::SCOPES,
+        "connection": ai::github::connection(&state.db, user.id).await,
+        "commands": user.is_admin() && state.host.passes_env(),
+    })
+}
+
+/// GET /api/ai/github — the account's GitHub connection.
+async fn get_github(State(state): State<Agent>, user: AuthUser) -> Json<Value> {
+    Json(github_view(&state, &user).await)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GithubClientId {
+    client_id: String,
+}
+
+/// PUT /api/ai/github/client-id — the GitHub OAuth App every account signs
+/// in with ("" turns GitHub sign-in off; connected accounts stay).
+async fn put_github_client_id(
+    State(state): State<Agent>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<GithubClientId>,
+) -> AppResult<Json<Value>> {
+    ai::github::set_client_id(&state.db, &body.client_id).await?;
+    audit_admin(
+        &state,
+        &admin.0,
+        &ip,
+        "ai.github.client_id.update",
+        "ai_settings",
+        "githubClientId",
+        body.client_id.trim(),
+    )
+    .await;
+    Ok(Json(github_view(&state, &admin.0).await))
+}
+
+/// POST /api/ai/github/connect — a code to type on github.com.
+async fn connect_github(State(state): State<Agent>, user: AuthUser) -> AppResult<Json<Value>> {
+    let client_id = ai::github::client_id(&state.db).await.ok_or_else(|| {
+        AppError::bad_request(
+            "GitHub sign-in is not set up yet: an administrator enters the OAuth App's Client ID in AI Agent Settings → GitHub",
+        )
+    })?;
+    ai::github::load_bases(&state.db).await;
+    let user_id = user.id;
+    let started = tokio::task::spawn_blocking(move || ai::github::start(user_id, &client_id))
+        .await
+        .map_err(|e| AppError::internal(format!("GitHub sign-in failed: {e}")))?
+        .map_err(AppError::bad_request)?;
+    Ok(Json(json!(started)))
+}
+
+#[derive(Deserialize)]
+struct GithubPoll {
+    state: String,
+}
+
+/// POST /api/ai/github/connect/poll — whether the code was approved; once
+/// it is, the account's GitHub sign-in is kept.
+async fn poll_github(
+    State(state): State<Agent>,
+    user: AuthUser,
+    ip: ClientIp,
+    Json(body): Json<GithubPoll>,
+) -> AppResult<Json<Value>> {
+    ai::github::load_bases(&state.db).await;
+    let user_id = user.id;
+    let polled = tokio::task::spawn_blocking(
+        move || -> Result<Option<(String, ai::github::Profile)>, String> {
+            match ai::github::poll(user_id, &body.state)? {
+                ai::github::Polled::Waiting => Ok(None),
+                ai::github::Polled::Token(token) => {
+                    let profile = ai::github::profile(&token)?;
+                    Ok(Some((token, profile)))
+                }
+            }
+        },
+    )
+    .await
+    .map_err(|e| AppError::internal(format!("GitHub sign-in failed: {e}")))?
+    .map_err(AppError::bad_request)?;
+    let Some((token, profile)) = polled else {
+        return Ok(Json(json!({"status": "waiting"})));
+    };
+    ai::github::save(
+        &state.db,
+        &state.secrets,
+        user.id,
+        &token,
+        &profile,
+        now_ms(),
+    )
+    .await?;
+    audit_admin(
+        &state,
+        &user,
+        &ip,
+        "ai.github.connect",
+        "ai_github",
+        &user.id.to_string(),
+        &profile.login,
+    )
+    .await;
+    Ok(Json(
+        json!({"status": "connected", "github": github_view(&state, &user).await}),
+    ))
+}
+
+/// POST /api/ai/github/connect/cancel — stop waiting for a code.
+async fn cancel_github(user: AuthUser, Json(body): Json<GithubPoll>) -> Json<Value> {
+    ai::github::cancel(user.id, &body.state);
+    Json(json!({"cancelled": true}))
+}
+
+/// DELETE /api/ai/github — forget the account's GitHub sign-in (the token
+/// stays valid on GitHub until the person revokes it there).
+async fn disconnect_github(
+    State(state): State<Agent>,
+    user: AuthUser,
+    ip: ClientIp,
+) -> AppResult<Json<Value>> {
+    let login = ai::github::connection(&state.db, user.id)
+        .await
+        .map(|c| c.login)
+        .unwrap_or_default();
+    if ai::github::disconnect(&state.db, user.id).await? {
+        audit_admin(
+            &state,
+            &user,
+            &ip,
+            "ai.github.disconnect",
+            "ai_github",
+            &user.id.to_string(),
+            &login,
+        )
+        .await;
+    }
+    Ok(Json(github_view(&state, &user).await))
 }
 
 /// PUT /api/ai/suggest-next — whether finished replies suggest what to

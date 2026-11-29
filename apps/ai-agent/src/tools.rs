@@ -74,12 +74,18 @@ pub const ASK: &str = "ask";
 pub const MEMORY: &str = "memory";
 pub const SEARCH_CHATS: &str = "search_chats";
 pub const READ_CHAT: &str = "read_chat";
+/// GitHub as the person ([`super::github`]): reading its API, changing
+/// things there, copying a repository into their files, committing files.
+pub const GITHUB: &str = "github";
+pub const GITHUB_CHANGE: &str = "github_change";
+pub const GITHUB_CLONE: &str = "github_clone";
+pub const GITHUB_COMMIT: &str = "github_commit";
 /// Tools every agent keeps, whatever its tool list (the person's own
 /// questions, notes and chats).
 const ALWAYS_KEPT: [&str; 4] = [ASK, MEMORY, SEARCH_CHATS, READ_CHAT];
 
 /// Every tool, in the order agents' settings list them.
-pub const ALL: [&str; 23] = [
+pub const ALL: [&str; 27] = [
     LIST_FILES,
     READ_FILE,
     SEARCH_FILES,
@@ -100,6 +106,10 @@ pub const ALL: [&str; 23] = [
     WEB_SEARCH,
     FETCH_URL,
     BROWSER,
+    GITHUB,
+    GITHUB_CHANGE,
+    GITHUB_CLONE,
+    GITHUB_COMMIT,
     ARTIFACT,
     OPEN_APP,
     USE_APP,
@@ -161,6 +171,10 @@ pub fn label(name: &str) -> &'static str {
         MEMORY => "Remember",
         SEARCH_CHATS => "Search earlier chats",
         READ_CHAT => "Read an earlier chat",
+        GITHUB => "Read GitHub",
+        GITHUB_CHANGE => "Change on GitHub",
+        GITHUB_CLONE => "Copy a repository",
+        GITHUB_COMMIT => "Commit to GitHub",
         _ => "Unknown tool",
     }
 }
@@ -207,6 +221,7 @@ pub fn is_parallel_safe(name: &str) -> bool {
             | RUN_COMMAND
             | SEARCH_CHATS
             | READ_CHAT
+            | GITHUB
     )
 }
 
@@ -218,14 +233,22 @@ pub fn may_skip_asking(name: &str) -> bool {
 }
 
 /// Whether a chat's tools that run without asking (`allowed`) let `name`
-/// run: the tool itself, and with commands allowed ("Allow everything")
-/// also the background commands and stopping them, which are commands too.
+/// run: the tool itself; with commands allowed ("Allow everything") also
+/// the background commands and stopping them, which are commands too, and
+/// changes on GitHub; reading GitHub with reading files allowed, copying a
+/// repository with file changes allowed.
 pub fn allowed_in(name: &str, allowed: &[String]) -> bool {
     if !may_skip_asking(name) {
         return false;
     }
     let has = |tool: &str| allowed.iter().any(|a| a == tool);
-    has(name) || (matches!(name, START_BACKGROUND | JOB_KILL) && has(RUN_COMMAND))
+    has(name)
+        || match name {
+            START_BACKGROUND | JOB_KILL | GITHUB_CHANGE | GITHUB_COMMIT => has(RUN_COMMAND),
+            GITHUB => has(READ_FILE),
+            GITHUB_CLONE => has(WRITE_FILE),
+            _ => false,
+        }
 }
 
 /// Where commands run for an account.
@@ -388,6 +411,12 @@ pub async fn available(state: &Agent, user: &AuthUser) -> Available {
         out.names.push(WEB_SEARCH);
     }
     out.names.push(FETCH_URL);
+    if super::github::connected(&state.db, user.id).await {
+        out.names.extend([GITHUB, GITHUB_CHANGE]);
+        if files {
+            out.names.extend([GITHUB_CLONE, GITHUB_COMMIT]);
+        }
+    }
     // Chrome starts through the terminal helper, boxed in (see browser.rs).
     if browser::chrome().is_some()
         && (matches!(out.shell, Some(Shell::Root | Shell::Guest)) || helper().await)
@@ -705,6 +734,22 @@ pub fn spec(name: &str, shell: Option<Shell>, guarded: bool) -> Option<ToolSpec>
             super::memory::READ_DESCRIPTION.to_string(),
             super::memory::read_parameters(),
         ),
+        GITHUB => (
+            super::github::READ_DESCRIPTION.to_string(),
+            super::github::read_parameters(),
+        ),
+        GITHUB_CHANGE => (
+            super::github::CHANGE_DESCRIPTION.to_string(),
+            super::github::change_parameters(),
+        ),
+        GITHUB_CLONE => (
+            super::github::CLONE_DESCRIPTION.to_string(),
+            super::github::clone_parameters(),
+        ),
+        GITHUB_COMMIT => (
+            super::github::COMMIT_DESCRIPTION.to_string(),
+            super::github::commit_parameters(),
+        ),
         _ => return None,
     };
     Some(ToolSpec {
@@ -890,6 +935,9 @@ pub fn summary(name: &str, input: &Value) -> String {
         MEMORY => "content",
         READ_CHAT => "id",
         FETCH_URL => "url",
+        GITHUB_CLONE => "repo",
+        GITHUB_COMMIT => "message",
+        GITHUB | GITHUB_CHANGE if input.get("graphql").is_some() => "graphql",
         _ => "path",
     };
     let value = input.get(key).and_then(Value::as_str).unwrap_or("");
@@ -1005,6 +1053,23 @@ async fn run_tool(
         MEMORY => super::memory::tool(&state.db, user.id, conversation, input).await,
         SEARCH_CHATS => super::memory::search_chats(&state.db, user.id, conversation, input).await,
         READ_CHAT => super::memory::read_chat(&state.db, user.id, input).await,
+        GITHUB => super::github::api_tool(state, user, input, true).await,
+        GITHUB_CHANGE => super::github::api_tool(state, user, input, false).await,
+        GITHUB_CLONE => {
+            let dest = match input
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|p| !p.trim().is_empty())
+            {
+                Some(path) => Some(available.file_path(path)?),
+                None => None,
+            };
+            super::github::clone_tool(state, user, dest, input).await
+        }
+        GITHUB_COMMIT => {
+            let folder = available.file_path(text_arg(input, "folder")?)?;
+            super::github::commit_tool(state, user, folder, input).await
+        }
         LIST_FILES => {
             let path = &available.file_path(text_arg(input, "path")?)?;
             let listing = state.host.files_list(user, path).await?;
@@ -1577,9 +1642,17 @@ pub async fn execute_shell_command(
     let started_in = available.command(command);
     let result = match available.shell {
         Some(Shell::Root) => {
+            // An administrator's commands carry their own GitHub sign-in.
+            let env = if state.host.passes_env() {
+                crate::github::command_env(state, user.id)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             state
                 .host
-                .terminal_run_kept(user, &started_in, secs, run_id)
+                .terminal_run_with(user, &started_in, secs, run_id, &env)
                 .await
         }
         Some(Shell::Sandbox) => match state

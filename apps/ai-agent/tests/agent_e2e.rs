@@ -484,6 +484,24 @@ fn fake_tool_reply(body: &Value) -> String {
         if text.contains("earlier chat") {
             calls.push(("search_chats", json!({"query": "lufria TECH"})));
         }
+        if text.contains("github repos") {
+            calls.push(("github", json!({"path": "/user/repos?per_page=1"})));
+        }
+        if text.contains("open an issue") {
+            calls.push((
+                "github_change",
+                json!({"method": "POST", "path": "/repos/octo/hello/issues", "body": {"title": "Bug"}}),
+            ));
+        }
+        if text.contains("copy the repo") {
+            calls.push(("github_clone", json!({"repo": "octo/hello"})));
+        }
+        if text.contains("commit the fix") {
+            calls.push((
+                "github_commit",
+                json!({"repo": "octo/hello", "branch": "fix", "folder": "/GitHub/hello", "files": ["README.md"], "message": "Fix the readme"}),
+            ));
+        }
         if text.contains("ask me") {
             calls.push((
                 "ask",
@@ -5364,4 +5382,478 @@ async fn ai_memory_is_kept_between_chats_and_forgotten() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["forgotten"], 2);
     assert_eq!(memory(&alice).await["items"], json!([]));
+}
+
+// ------------------------------------------------------------------ GitHub
+
+/// What the stand-in GitHub was asked: method, path, Authorization, body.
+type GithubLog = std::sync::Arc<std::sync::Mutex<Vec<(String, String, String, Value)>>>;
+
+const GITHUB_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const GITHUB_COMMIT: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+/// A stand-in for github.com and its API: a device sign-in approved on
+/// the second poll, a user `octo`, a repository octo/hello with an
+/// archive, and the Git Data API a commit takes.
+fn fake_github() -> (SocketAddr, GithubLog) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake GitHub");
+    let addr = listener.local_addr().expect("address");
+    let log: GithubLog = Default::default();
+    let requests = log.clone();
+    let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let requests = requests.clone();
+            let polls = polls.clone();
+            std::thread::spawn(move || serve_github(stream, addr, &requests, &polls));
+        }
+    });
+    (addr, log)
+}
+
+fn github_archive() -> Vec<u8> {
+    let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    for (path, data) in [
+        ("octo-hello-aaaaaaa/README.md", &b"hello from octo\n"[..]),
+        ("octo-hello-aaaaaaa/src/main.rs", &b"fn main() {}\n"[..]),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        builder.append_data(&mut header, path, data).unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+fn serve_github(
+    mut stream: std::net::TcpStream,
+    addr: SocketAddr,
+    log: &GithubLog,
+    polls: &std::sync::atomic::AtomicUsize,
+) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+    let mut line = String::new();
+    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    let (mut auth, mut length) = (String::new(), 0usize);
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header).unwrap_or(0) == 0 {
+            return;
+        }
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        let lower = header.to_ascii_lowercase();
+        if let Some(value) = lower.strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap_or(0);
+        }
+        if lower.starts_with("authorization:") {
+            auth = header["authorization:".len()..].trim().to_string();
+        }
+    }
+    let mut raw = vec![0u8; length];
+    let _ = reader.read_exact(&mut raw);
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let body: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!(text));
+    log.lock()
+        .unwrap()
+        .push((method.clone(), path.clone(), auth.clone(), body));
+    let signed_in = auth == "Bearer gho_fake";
+    let (status, kind, extra, out): (u16, &str, String, Vec<u8>) = match (method.as_str(), path.as_str()) {
+        ("POST", "/login/device/code") => (200, "application/json", String::new(), json!({
+            "device_code": "dev-1", "user_code": "WXYZ-1234",
+            "verification_uri": format!("http://{addr}/login/device"), "interval": 1, "expires_in": 900,
+        }).to_string().into_bytes()),
+        ("POST", "/login/oauth/access_token") => {
+            let answer = if polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                json!({"error": "authorization_pending"})
+            } else {
+                json!({"access_token": "gho_fake", "token_type": "bearer", "scope": "repo,read:org,workflow"})
+            };
+            (200, "application/json", String::new(), answer.to_string().into_bytes())
+        }
+        (_, _) if !signed_in && !path.starts_with("/archive") => (401, "application/json", String::new(), json!({"message": "Bad credentials"}).to_string().into_bytes()),
+        ("GET", "/user") => (200, "application/json", "X-OAuth-Scopes: repo, read:org, workflow\r\n".into(), json!({
+            "id": 42, "login": "octo", "name": "Octo Cat", "avatar_url": "https://avatars.example/42", "url": "https://api/x",
+        }).to_string().into_bytes()),
+        ("GET", "/user/repos?per_page=1") => (200, "application/json", format!("Link: <http://{addr}/user/repos?per_page=1&page=2>; rel=\"next\"\r\n"), json!([
+            {"full_name": "octo/hello", "html_url": "https://github.example/octo/hello", "issues_url": "https://api/issues", "node_id": "R_1"}
+        ]).to_string().into_bytes()),
+        ("POST", "/repos/octo/hello/issues") => (201, "application/json", String::new(), json!({"number": 7, "html_url": "https://github.example/octo/hello/issues/7"}).to_string().into_bytes()),
+        ("GET", "/repos/octo/hello") => (200, "application/json", String::new(), json!({"default_branch": "main"}).to_string().into_bytes()),
+        ("GET", "/repos/octo/hello/commits/main") => (200, "text/plain", String::new(), GITHUB_SHA.as_bytes().to_vec()),
+        ("GET", p) if p == format!("/repos/octo/hello/tarball/{GITHUB_SHA}") => (302, "text/plain", format!("Location: http://{addr}/archive/octo-hello.tgz\r\n"), Vec::new()),
+        ("GET", "/archive/octo-hello.tgz") => (200, "application/gzip", String::new(), github_archive()),
+        ("GET", "/repos/octo/hello/git/ref/heads/fix") => (404, "application/json", String::new(), json!({"message": "Not Found"}).to_string().into_bytes()),
+        ("GET", p) if p == format!("/repos/octo/hello/git/commits/{GITHUB_SHA}") => (200, "application/json", String::new(), json!({"sha": GITHUB_SHA, "tree": {"sha": "tree0"}}).to_string().into_bytes()),
+        ("GET", "/repos/octo/hello/git/trees/tree0?recursive=1") => (200, "application/json", String::new(), json!({"tree": [{"path": "README.md", "mode": "100644"}]}).to_string().into_bytes()),
+        ("POST", "/repos/octo/hello/git/blobs") => (201, "application/json", String::new(), json!({"sha": "blob1"}).to_string().into_bytes()),
+        ("POST", "/repos/octo/hello/git/trees") => (201, "application/json", String::new(), json!({"sha": "tree1"}).to_string().into_bytes()),
+        ("POST", "/repos/octo/hello/git/commits") => (201, "application/json", String::new(), json!({"sha": GITHUB_COMMIT, "html_url": "https://github.example/octo/hello/commit/ccc"}).to_string().into_bytes()),
+        ("POST", "/repos/octo/hello/git/refs") => (201, "application/json", String::new(), json!({"ref": "refs/heads/fix"}).to_string().into_bytes()),
+        _ => (404, "application/json", String::new(), json!({"message": "Not Found"}).to_string().into_bytes()),
+    };
+    let head = format!(
+        "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+        out.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&out);
+}
+
+/// Each account connects its own GitHub (device flow, with the server's
+/// OAuth App), the agent works on GitHub as them (reading the API, changing
+/// things, copying a repository into their files, committing files to a
+/// new branch), and disconnecting takes it all away.
+#[tokio::test]
+async fn ai_github_is_each_accounts_own() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let alice_id = server.user_id("alice").await;
+    install_ai_agent_app(&server, &admin, Some(alice_id)).await;
+    suggestions_off(&server, &admin).await;
+    let (github, github_log) = fake_github();
+    // This server's GitHub is the stand-in (as for a GitHub Enterprise
+    // Server: both addresses in the settings).
+    for (key, value) in [
+        ("github.webUrl", format!("http://{github}")),
+        ("github.apiUrl", format!("http://{github}")),
+    ] {
+        sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, 0)")
+            .bind(key)
+            .bind(value)
+            .execute(&server.agent.db)
+            .await
+            .expect("setting");
+    }
+
+    // Not set up yet: everyone sees it so; connecting waits for the app.
+    let (status, _, body) = server
+        .request("GET", "/api/ai/github", None, alice.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["configured"], false);
+    assert_eq!(body["connection"], Value::Null);
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/ai/github/connect",
+            Some(json!({})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // Only administrators enter the Client ID; only they see it.
+    let (status, _, _) = server
+        .request(
+            "PUT",
+            "/api/ai/github/client-id",
+            Some(json!({"clientId": "Ov23liTest"})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = server
+        .request(
+            "PUT",
+            "/api/ai/github/client-id",
+            Some(json!({"clientId": "no spaces"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/ai/github/client-id",
+            Some(json!({"clientId": "Ov23liTest"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["configured"], true);
+    assert_eq!(body["clientId"], "Ov23liTest");
+    let (_, _, body) = server
+        .request("GET", "/api/ai/github", None, alice.headers())
+        .await;
+    assert_eq!(body["configured"], true);
+    assert_eq!(
+        body["clientId"],
+        Value::Null,
+        "the Client ID is the administrators' business"
+    );
+
+    // Alice signs in with a code; the window polls until GitHub approves.
+    let (status, _, started) = server
+        .request(
+            "POST",
+            "/api/ai/github/connect",
+            Some(json!({})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["userCode"], "WXYZ-1234");
+    let sign_in = started["state"].as_str().unwrap().to_string();
+    let poll = || {
+        let headers = alice.headers_with_csrf();
+        let server = &server;
+        let sign_in = sign_in.clone();
+        async move {
+            server
+                .request(
+                    "POST",
+                    "/api/ai/github/connect/poll",
+                    Some(json!({"state": sign_in})),
+                    headers,
+                )
+                .await
+        }
+    };
+    let (status, _, body) = poll().await;
+    assert_eq!(
+        (status, body["status"].clone()),
+        (StatusCode::OK, json!("waiting")),
+        "sooner than GitHub's interval: not asked"
+    );
+    let mut connected = Value::Null;
+    for _ in 0..6 {
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let (status, _, body) = poll().await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if body["status"] == "connected" {
+            connected = body;
+            break;
+        }
+    }
+    let connection = &connected["github"]["connection"];
+    assert_eq!(connection["login"], "octo", "{connected}");
+    assert_eq!(connection["name"], "Octo Cat");
+    assert_eq!(connection["email"], "42+octo@users.noreply.github.com");
+    assert_eq!(connection["scopes"], "repo, read:org, workflow");
+    let token_polls = github_log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, path, ..)| path == "/login/oauth/access_token")
+        .count();
+    assert_eq!(token_polls, 2, "one pending answer, then the token");
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/ai/github/connect/poll",
+            Some(json!({"state": sign_in})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "another account's sign-in is not theirs to finish"
+    );
+    let (_, _, body) = server
+        .request("GET", "/api/ai/github", None, admin.headers())
+        .await;
+    assert_eq!(
+        body["connection"],
+        Value::Null,
+        "the administrator has their own (none)"
+    );
+
+    // Alice's chats: the GitHub tools, and who she is there.
+    let (addr, log) = fake_provider();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/ai/providers",
+            Some(json!({"kind": "custom", "name": "Local", "baseUrl": format!("http://{addr}/v1"), "apiKey": "sk-test-secret-1234", "models": ["tools"]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let provider_id = body["provider"]["id"].as_str().unwrap().to_string();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/ai/conversations",
+            Some(json!({"providerId": provider_id, "model": "tools"})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let chat = body["conversation"]["id"].as_str().unwrap().to_string();
+    let alice_session = &alice;
+    let allow = |call: &str| {
+        let headers = alice.headers_with_csrf();
+        let server = &server;
+        let path = format!("/api/ai/conversations/{chat}/tools/{call}");
+        let chat = chat.clone();
+        async move {
+            let (status, _, body) = server
+                .request("POST", &path, Some(json!({"decision": "allow"})), headers)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let body = ai_finished(server, alice_session, &chat).await;
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .cloned()
+                .unwrap()
+        }
+    };
+    let offered = |log: &FakeLog| -> Vec<String> {
+        let requests = log.lock().unwrap();
+        let (_, _, sent) = requests.last().unwrap();
+        sent["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+            .collect()
+    };
+
+    let reply = ai_say(&server, &alice, &chat, "show my github repos").await;
+    assert_eq!(
+        reply["status"], "waiting",
+        "reading GitHub asks first: {reply}"
+    );
+    let tools = offered(&log);
+    for tool in ["github", "github_change", "github_clone", "github_commit"] {
+        assert!(tools.iter().any(|t| t == tool), "{tool} offered: {tools:?}");
+    }
+    {
+        let requests = log.lock().unwrap();
+        let system = requests.last().unwrap().2["messages"][0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(system.contains("@octo (Octo Cat)"), "{system}");
+    }
+    let reply = allow("call_0_github").await;
+    let output = ai_tools(&reply)[0]["output"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        output.starts_with(&format!(
+            "HTTP 200 · next page: http://{github}/user/repos?per_page=1&page=2"
+        )),
+        "{output}"
+    );
+    assert!(
+        output.contains("octo/hello") && output.contains("html_url"),
+        "{output}"
+    );
+    assert!(
+        !output.contains("issues_url") && !output.contains("node_id"),
+        "address fields left out: {output}"
+    );
+
+    let reply = ai_say(&server, &alice, &chat, "please open an issue").await;
+    assert_eq!(reply["status"], "waiting", "{reply}");
+    let reply = allow("call_0_github_change").await;
+    assert!(
+        ai_tools(&reply)[0]["output"]
+            .as_str()
+            .unwrap()
+            .starts_with("HTTP 201"),
+        "{reply}"
+    );
+
+    let reply = ai_say(&server, &alice, &chat, "copy the repo").await;
+    assert_eq!(reply["status"], "waiting", "{reply}");
+    let reply = allow("call_0_github_clone").await;
+    let output = ai_tools(&reply)[0]["output"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        output.starts_with("Copied octo/hello at main (aaaaaaa) into /GitHub/hello: 2 files"),
+        "{output}"
+    );
+
+    let reply = ai_say(&server, &alice, &chat, "commit the fix").await;
+    assert_eq!(reply["status"], "waiting", "{reply}");
+    let reply = allow("call_0_github_commit").await;
+    let output = ai_tools(&reply)[0]["output"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        output.starts_with("Committed 1 changed and 0 removed files to fix of octo/hello: ccccccc"),
+        "{output}"
+    );
+    assert!(output.contains("fix is a new branch from main"), "{output}");
+    {
+        let requests = github_log.lock().unwrap();
+        let blob = requests
+            .iter()
+            .find(|(m, p, ..)| m == "POST" && p == "/repos/octo/hello/git/blobs")
+            .expect("a blob");
+        use base64::Engine as _;
+        let content = base64::engine::general_purpose::STANDARD
+            .decode(blob.3["content"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            content, b"hello from octo\n",
+            "the copy's file went into the commit"
+        );
+        let made = requests
+            .iter()
+            .find(|(m, p, ..)| m == "POST" && p == "/repos/octo/hello/git/refs")
+            .expect("the new branch");
+        assert_eq!(
+            made.3,
+            json!({"ref": "refs/heads/fix", "sha": GITHUB_COMMIT})
+        );
+        let commit = requests
+            .iter()
+            .find(|(m, p, ..)| m == "POST" && p == "/repos/octo/hello/git/commits")
+            .expect("the commit");
+        assert_eq!(commit.3["parents"], json!([GITHUB_SHA]));
+        assert!(
+            requests
+                .iter()
+                .filter(|(_, p, ..)| !p.starts_with("/login") && !p.starts_with("/archive"))
+                .all(|(_, _, auth, _)| auth == "Bearer gho_fake"),
+            "every API call as Alice"
+        );
+        assert!(
+            requests
+                .iter()
+                .filter(|(_, p, ..)| p.starts_with("/archive"))
+                .all(|(_, _, auth, _)| auth.is_empty()),
+            "the archive's address gets no token"
+        );
+    }
+
+    // Disconnected: the tools and the prompt's GitHub go with it.
+    let (status, _, body) = server
+        .request("DELETE", "/api/ai/github", None, alice.headers_with_csrf())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["connection"], Value::Null);
+    let _ = ai_say(&server, &alice, &chat, "hello again").await;
+    assert!(
+        !offered(&log).iter().any(|t| t.starts_with("github")),
+        "no GitHub tools once disconnected"
+    );
 }

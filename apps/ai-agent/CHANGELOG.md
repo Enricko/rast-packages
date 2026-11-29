@@ -5,6 +5,24 @@ app id `agent`). Versions follow `VERSION` in `src/app.rs`; each release is
 the tag `ai-agent-v<version>` in this repository. What each version brings
 to people is also in `ui/whats-new.ts`, shown once per version.
 
+## [Unreleased]
+
+### Added
+- **GitHub for each account** (`src/github.rs`,
+  `migrations/0009_github.sql`). Every RAST account connects its own GitHub
+  in Settings → GitHub by typing a short code on github.com (GitHub's
+  device flow; one GitHub OAuth App per server, its Client ID entered by an
+  administrator on the same page). The token is sealed with the app's key.
+  Connected accounts' chats get four tools, each asking first: `github`
+  (read the REST API or GraphQL), `github_change` (change things there),
+  `github_clone` (copy a repository into a folder of their files) and
+  `github_commit` (commit files of that folder to a branch through the Git
+  Data API), and the prompt says who they are on GitHub. Administrators'
+  root commands also carry `GH_TOKEN` and a git credential helper, so `git`
+  and `gh` work as them (RAST host API 6; an older terminal helper runs
+  them without it and the agent is told). GitHub Enterprise Server works
+  with the settings `github.webUrl` and `github.apiUrl`.
+
 ## [1.15.0] - 2026-11-29
 
 ### Added

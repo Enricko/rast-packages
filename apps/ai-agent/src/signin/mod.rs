@@ -31,7 +31,7 @@ mod copilot;
 mod gemini_cli;
 pub(crate) mod google;
 mod grok;
-mod http;
+pub(crate) mod http;
 mod iflow;
 mod kimi;
 mod pkce;

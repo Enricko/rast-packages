@@ -378,8 +378,18 @@ impl Host {
 
     /// A file of the account, as it is (at most 64 MiB).
     pub async fn file_bytes(&self, user: &AuthUser, path: &str) -> Result<Vec<u8>, String> {
-        let Host::Remote(remote) = self else {
-            return Err("this RAST reads no files for apps".into());
+        let remote = match self {
+            Host::Remote(remote) => remote,
+            Host::BuiltIn(state) => {
+                use crate::storage::{ops, safe_path::Access};
+                let resolved =
+                    ops::require_file(&state.db, &state.storage, user, path, Access::Read)
+                        .await
+                        .map_err(|e| e.public_message())?;
+                return tokio::fs::read(&resolved.physical)
+                    .await
+                    .map_err(|e| format!("cannot read the file: {e}"));
+            }
         };
         let body = json!({"userId": user.id, "path": path}).to_string();
         let (status, _, bytes) = remote
@@ -407,8 +417,9 @@ impl Host {
         path: &str,
         bytes: Vec<u8>,
     ) -> Result<(EntryDto, bool), String> {
-        let Host::Remote(remote) = self else {
-            return Err("this RAST writes no files for apps".into());
+        let remote = match self {
+            Host::Remote(remote) => remote,
+            Host::BuiltIn(state) => return built_in_write(state, user, path, &bytes).await,
         };
         let path = percent_encoding::utf8_percent_encode(path, percent_encoding::NON_ALPHANUMERIC);
         let query = format!("userId={}&path={path}", user.id);
@@ -550,6 +561,21 @@ impl Host {
         secs: u32,
         run_id: Option<&str>,
     ) -> Result<RunOutput, TerminalError> {
+        self.terminal_run_with(user, command, secs, run_id, &[])
+            .await
+    }
+
+    /// [`Self::terminal_run_kept`] with environment variables besides the
+    /// shell's own (RAST with host API 6, see [`Self::passes_env`]; others
+    /// run it without them).
+    pub async fn terminal_run_with(
+        &self,
+        user: &AuthUser,
+        command: &str,
+        secs: u32,
+        run_id: Option<&str>,
+        env: &[(String, String)],
+    ) -> Result<RunOutput, TerminalError> {
         match self {
             Host::BuiltIn(_) => {
                 let name = user.username.to_ascii_lowercase();
@@ -559,7 +585,7 @@ impl Host {
             }
             Host::Remote(remote) => {
                 remote
-                    .run("/v1/terminal/run", user, command, secs, run_id)
+                    .run("/v1/terminal/run", user, command, secs, run_id, env)
                     .await
             }
         }
@@ -568,6 +594,12 @@ impl Host {
     /// RAST keeps commands' answers by run id (host API 4).
     pub fn keeps_runs(&self) -> bool {
         matches!(self, Host::Remote(remote) if remote.info.host_api >= 4)
+    }
+
+    /// Commands take environment variables (host API 6): administrators'
+    /// commands get their GitHub sign-in that way.
+    pub fn passes_env(&self) -> bool {
+        matches!(self, Host::Remote(remote) if remote.info.host_api >= 6)
     }
 
     /// The answer of the command started with `run_id` (in the account's
@@ -653,7 +685,7 @@ impl Host {
             }
             Host::Remote(remote) => {
                 remote
-                    .run("/v1/sandbox/run", user, command, secs, run_id)
+                    .run("/v1/sandbox/run", user, command, secs, run_id, &[])
                     .await
             }
         }
@@ -741,44 +773,8 @@ impl Host {
         path: &str,
         content: &str,
     ) -> Result<(EntryDto, bool), String> {
-        use crate::storage::ops;
         match self {
-            Host::BuiltIn(state) => {
-                let public = |e: AppError| e.public_message();
-                let (dir, name) = match path.trim_end_matches('/').rsplit_once('/') {
-                    Some((dir, name)) if !name.is_empty() => {
-                        (if dir.is_empty() { "/" } else { dir }, name)
-                    }
-                    _ => return Err("give the file's full path, like /notes/todo.txt".into()),
-                };
-                let existed = ops::stat(&state.db, &state.storage, user, path)
-                    .await
-                    .is_ok();
-                let size = content.len() as u64;
-                let mut plan =
-                    ops::plan_upload(&state.db, &state.storage, user, dir, name, true, size)
-                        .await
-                        .map_err(public)?;
-                use tokio::io::AsyncWriteExt;
-                if let Err(error) = plan.file.write_all(content.as_bytes()).await {
-                    ops::abort_upload(&state.db, user, plan).await;
-                    return Err(format!("cannot write the file: {error}"));
-                }
-                let entry = ops::commit_upload(&state.db, &state.storage, user, plan, size)
-                    .await
-                    .map_err(public)?;
-                crate::realtime::publish_commit(
-                    &state.events,
-                    &state.db,
-                    user,
-                    "upload",
-                    std::slice::from_ref(&entry.path),
-                    Some(&entry),
-                    true,
-                )
-                .await;
-                Ok((entry, existed))
-            }
+            Host::BuiltIn(state) => built_in_write(state, user, path, content.as_bytes()).await,
             Host::Remote(remote) => {
                 let answer: Value = remote
                     .files(
@@ -1001,22 +997,42 @@ impl Remote {
         command: &str,
         secs: u32,
         run_id: Option<&str>,
+        env: &[(String, String)],
     ) -> Result<RunOutput, TerminalError> {
         let mut body = json!({"userId": user.id, "command": command, "timeoutSecs": secs});
         if let Some(id) = run_id.filter(|_| self.info.host_api >= 4) {
             body["runId"] = json!(id);
+        }
+        let env: serde_json::Map<String, Value> = env
+            .iter()
+            .filter(|_| self.info.host_api >= 6)
+            .map(|(name, value)| (name.clone(), json!(value)))
+            .collect();
+        if !env.is_empty() {
+            body["env"] = Value::Object(env);
         }
         let (status, answer) = self
             .call(Method::POST, path, Some(&body))
             .await
             .map_err(TerminalError::Io)?;
         if status.is_success() {
-            return serde_json::from_value(answer)
-                .map_err(|e| TerminalError::Io(format!("RAST answered oddly: {e}")));
+            let dropped = answer["envDropped"] == true;
+            let mut output: RunOutput = serde_json::from_value(answer)
+                .map_err(|e| TerminalError::Io(format!("RAST answered oddly: {e}")))?;
+            if dropped {
+                if !output.stderr.is_empty() && !output.stderr.ends_with('\n') {
+                    output.stderr.push('\n');
+                }
+                output.stderr.push_str(ENV_DROPPED);
+            }
+            return Ok(output);
         }
         Err(run_error(status, &answer))
     }
 }
+
+/// Said after a command that ran without its environment variables.
+const ENV_DROPPED: &str = "[AI Agent: this ran without the person's GitHub sign-in (GH_TOKEN, git credentials): RAST's terminal helper is older than RAST. An administrator restarts it with: sudo systemctl restart rast-terminal (open Terminal shells end then). Until then, use the github tools for GitHub.]";
 
 /// RAST's refusal of a command (`/v1/terminal/…`, `/v1/sandbox/…`).
 fn run_error(status: StatusCode, answer: &Value) -> TerminalError {
@@ -1149,4 +1165,136 @@ async fn call_raw(
         .await
         .map_err(|e| format!("RAST's answer could not be read: {e}"))?;
     Ok((status, media, bytes.to_vec()))
+}
+
+/// Write a file of the account in RAST's own storage (RAST and AI Agent in
+/// one program: tests), as RAST's host API does.
+async fn built_in_write(
+    state: &AppState,
+    user: &AuthUser,
+    path: &str,
+    content: &[u8],
+) -> Result<(EntryDto, bool), String> {
+    use crate::storage::ops;
+    let public = |e: AppError| e.public_message();
+    let (dir, name) = match path.trim_end_matches('/').rsplit_once('/') {
+        Some((dir, name)) if !name.is_empty() => (if dir.is_empty() { "/" } else { dir }, name),
+        _ => return Err("give the file's full path, like /notes/todo.txt".into()),
+    };
+    let existed = ops::stat(&state.db, &state.storage, user, path)
+        .await
+        .is_ok();
+    let size = content.len() as u64;
+    let mut plan = ops::plan_upload(&state.db, &state.storage, user, dir, name, true, size)
+        .await
+        .map_err(public)?;
+    use tokio::io::AsyncWriteExt;
+    if let Err(error) = plan.file.write_all(content).await {
+        ops::abort_upload(&state.db, user, plan).await;
+        return Err(format!("cannot write the file: {error}"));
+    }
+    let entry = ops::commit_upload(&state.db, &state.storage, user, plan, size)
+        .await
+        .map_err(public)?;
+    crate::realtime::publish_commit(
+        &state.events,
+        &state.db,
+        user,
+        "upload",
+        std::slice::from_ref(&entry.path),
+        Some(&entry),
+        true,
+    )
+    .await;
+    Ok((entry, existed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// A stand-in RAST host API at `host_api` that records what
+    /// `/v1/terminal/run` is asked and answers as a helper from before
+    /// environments when `dropped`.
+    async fn stand_in(
+        host_api: u32,
+        dropped: bool,
+    ) -> (tempfile::TempDir, Remote, Arc<Mutex<Vec<Value>>>) {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = asked.clone();
+        let app = Router::new()
+            .route("/v1/info", get(move || async move { Json(json!({"hostApi": host_api})) }))
+            .route(
+                "/v1/terminal/run",
+                post(move |Json(body): Json<Value>| async move {
+                    seen.lock().unwrap().push(body);
+                    let mut answer = json!({"exitCode": 0, "stdout": "ok\n", "stderr": "warn", "truncated": false, "timedOut": false});
+                    if dropped {
+                        answer["envDropped"] = json!(true);
+                    }
+                    Json(answer)
+                }),
+            );
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let remote = Remote::connect(socket, "t".into()).await.unwrap();
+        (dir, remote, asked)
+    }
+
+    fn admin() -> AuthUser {
+        AuthUser {
+            id: 1,
+            username: "admin".into(),
+            display_name: "Admin".into(),
+            role: crate::auth::Role::Admin,
+            session_id: String::new(),
+            quota_bytes: 0,
+            must_change_password: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn commands_carry_environment_variables_from_host_api_6() {
+        let env = vec![("GH_TOKEN".to_string(), "gho_x".to_string())];
+        let (_dir, remote, asked) = stand_in(6, false).await;
+        let out = remote
+            .run(
+                "/v1/terminal/run",
+                &admin(),
+                "git push",
+                30,
+                Some("r1"),
+                &env,
+            )
+            .await
+            .unwrap();
+        assert_eq!((out.stdout.as_str(), out.stderr.as_str()), ("ok\n", "warn"));
+        let body = asked.lock().unwrap()[0].clone();
+        assert_eq!(body["env"], json!({"GH_TOKEN": "gho_x"}));
+        assert_eq!(body["runId"], "r1");
+
+        // An older terminal helper ran it without them: the agent is told.
+        let (_dir, remote, _) = stand_in(6, true).await;
+        let out = remote
+            .run("/v1/terminal/run", &admin(), "git push", 30, None, &env)
+            .await
+            .unwrap();
+        assert_eq!(out.stderr, format!("warn\n{ENV_DROPPED}"));
+
+        // RAST before host API 6 takes none: they are left out.
+        let (_dir, remote, asked) = stand_in(5, false).await;
+        remote
+            .run("/v1/terminal/run", &admin(), "ls", 30, None, &env)
+            .await
+            .unwrap();
+        assert_eq!(asked.lock().unwrap()[0].get("env"), None);
+        assert!(!Host::Remote(std::sync::Arc::new(remote)).passes_env());
+    }
 }

@@ -40,6 +40,7 @@ pub mod commands;
 pub mod context;
 pub mod convert;
 pub mod files;
+pub mod github;
 pub mod guard;
 pub mod host;
 pub mod jobs;

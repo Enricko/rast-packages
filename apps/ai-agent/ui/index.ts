@@ -341,8 +341,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   const settingsButton = h(
     "button",
     { class: "btn btn-ghost ai-settings-btn", type: "button", onClick: () => openSettings() },
-    iconSvg(isAdmin ? "settings" : "memory", 15),
-    h("span", {}, isAdmin ? "Settings" : "Memory"),
+    iconSvg("settings", 15),
+    h("span", {}, "Settings"),
   );
   const sideClose = h(
     "button",
@@ -1288,7 +1288,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     } else {
       settings.refresh();
     }
-    ctx.setTitle(isAdmin ? "AI Agent — Settings" : "AI Agent — Memory");
+    ctx.setTitle("AI Agent — Settings");
   }
 
   function closeSettings(): void {
@@ -2140,6 +2140,10 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     search_chats: ["Searched", "earlier chats", "earlier chats"],
     read_chat: ["Read", "an earlier chat", "earlier chats"],
     memory: ["Updated", "memory", "memory"],
+    github: ["Read", "GitHub", "GitHub"],
+    github_change: ["Made", "a change on GitHub", "changes on GitHub"],
+    github_clone: ["Copied", "a repository", "repositories"],
+    github_commit: ["Made", "a commit", "commits"],
   };
 
   /** "Ran 3 commands, read a file and 2 more steps". */

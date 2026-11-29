@@ -6535,3 +6535,126 @@ button.ai-artifact-card:hover {
 .ai-steps-list .ai-step + .ai-step {
   margin-top: 0;
 }
+
+/* ------------------------------------------------------------------------
+   Settings → GitHub: the account's connection, the code to type on
+   GitHub while it signs in, and (administrators) the OAuth App's Client ID.
+   ------------------------------------------------------------------------ */
+.ai-gh-card {
+  max-width: 820px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 4px 0 18px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--ai-tint);
+}
+
+.ai-gh-card p {
+  margin: 0;
+}
+
+.ai-gh-lead {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.ai-gh-icon {
+  --tile-hue: 230;
+  flex-shrink: 0;
+}
+
+.ai-gh-who {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ai-gh-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ai-gh-device {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.ai-gh-code {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  border: 1px dashed color-mix(in srgb, var(--accent) 60%, var(--border));
+  border-radius: 10px;
+  background: var(--surface-inset, var(--surface-2));
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  cursor: pointer;
+}
+
+.ai-gh-code svg {
+  color: var(--text-faint);
+}
+
+.ai-gh-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-gh-failed {
+  color: var(--danger);
+}
+
+.ai-gh-setup {
+  max-width: 820px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-gh-setup p {
+  margin: 0;
+}
+
+.ai-gh-row {
+  display: flex;
+  gap: 8px;
+}
+
+.ai-gh-row .input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+}
+
+.ai-gh-steps summary {
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.ai-gh-steps ol {
+  margin: 8px 0 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ai-gh-steps code {
+  margin: 0 4px;
+  font-family: var(--font-mono);
+}

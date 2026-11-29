@@ -969,6 +969,10 @@ export const TOOL_INFO: Record<string, { label: string; doing: string; arg: stri
   memory: { label: "Remember", doing: "Remembering", arg: "content", icon: "memory" },
   search_chats: { label: "Search earlier chats", doing: "Searching chats", arg: "query", icon: "search" },
   read_chat: { label: "Read an earlier chat", doing: "Reading a chat", arg: "", icon: "list" },
+  github: { label: "Read GitHub", doing: "Reading GitHub", arg: "path", icon: "github" },
+  github_change: { label: "Change on GitHub", doing: "Changing GitHub", arg: "path", icon: "github" },
+  github_clone: { label: "Copy a repository", doing: "Copying a repository", arg: "repo", icon: "github" },
+  github_commit: { label: "Commit to GitHub", doing: "Committing", arg: "message", icon: "github" },
 };
 
 /** Tools that never ask first and are never allowed one by one: the
@@ -987,6 +991,36 @@ export interface MemoryItem {
 }
 
 /** What the agent remembers about the account, and its choices. */
+/** Who an account is on GitHub (GET /api/ai/github). */
+export interface GithubConnection {
+  login: string;
+  name: string;
+  email: string;
+  avatarUrl: string;
+  scopes: string;
+  connectedAt: number;
+}
+
+export interface GithubView {
+  /** An administrator entered the OAuth App's Client ID. */
+  configured: boolean;
+  /** Administrators only. */
+  clientId: string | null;
+  scopes: string;
+  connection: GithubConnection | null;
+  /** The account's commands get the sign-in too (git, gh). */
+  commands: boolean;
+}
+
+/** A GitHub sign-in waiting for its code (POST /api/ai/github/connect). */
+export interface GithubStarted {
+  state: string;
+  userCode: string;
+  verificationUri: string;
+  interval: number;
+  expiresIn: number;
+}
+
 export interface MemoryView {
   remember: boolean;
   searchChats: boolean;
@@ -1172,6 +1206,16 @@ export function toolArgument(block: Pick<ToolBlock, "name" | "input">, appName: 
     return `${appName(uses.app)} · ${first}${more ? ` and ${more} more` : ""}`;
   }
   if (block.name === "browser" && block.input) return browserStep(block.input);
+  if ((block.name === "github" || block.name === "github_change") && block.input) {
+    const input = block.input as { method?: unknown; path?: unknown; graphql?: unknown };
+    if (typeof input.graphql === "string") return `GraphQL ${input.graphql.replace(/\s+/g, " ").trim()}`;
+    const method = block.name === "github_change" && typeof input.method === "string" ? `${input.method} ` : "";
+    return `${method}${typeof input.path === "string" ? input.path : ""}`;
+  }
+  if (block.name === "github_commit" && block.input) {
+    const input = block.input as { repo?: unknown; branch?: unknown; message?: unknown };
+    return [input.repo, input.branch, input.message].filter((x): x is string => typeof x === "string").join(" · ");
+  }
   const value = block.input?.[key];
   return typeof value === "string" ? value : JSON.stringify(block.input ?? {});
 }
