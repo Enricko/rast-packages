@@ -51,6 +51,7 @@ pub mod prices;
 pub mod provider;
 pub mod run;
 pub mod signin;
+pub mod spaces;
 pub mod subagents;
 pub mod tools;
 pub mod use_app;
@@ -1593,6 +1594,8 @@ pub struct Conversation {
     pub subagent_prompt: String,
     /// If this temporary subagent was promoted to a permanent Main Agent, its id.
     pub promoted_agent_id: Option<String>,
+    /// The group whose space it is in (see [`spaces`]): every member's.
+    pub group_id: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1617,6 +1620,7 @@ impl Conversation {
             "subagentKind": self.subagent_kind,
             "subagentPrompt": self.subagent_prompt,
             "promotedAgentId": self.promoted_agent_id,
+            "groupId": self.group_id,
             "createdAt": self.created_at,
             "updatedAt": self.updated_at,
             "running": running,
@@ -1669,6 +1673,7 @@ pub fn conversation_from_row(row: &sqlx::sqlite::SqliteRow) -> Conversation {
             .try_get::<Option<String>, _>("promoted_agent_id")
             .ok()
             .flatten(),
+        group_id: row.try_get::<Option<i64>, _>("group_id").ok().flatten(),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     }
@@ -1709,6 +1714,8 @@ pub struct Message {
     pub error: String,
     pub created_at: i64,
     pub finished_at: Option<i64>,
+    /// Who sent it (a person's message in a group chat; none: the owner).
+    pub user_id: Option<i64>,
 }
 
 impl Message {
@@ -1730,6 +1737,7 @@ impl Message {
             "error": self.error,
             "createdAt": self.created_at,
             "finishedAt": self.finished_at,
+            "userId": self.user_id,
         })
     }
 
@@ -1757,7 +1765,24 @@ pub fn message_from_row(row: &sqlx::sqlite::SqliteRow) -> Message {
         error: row.get("error"),
         created_at: row.get("created_at"),
         finished_at: row.get("finished_at"),
+        user_id: row.try_get::<Option<i64>, _>("user_id").ok().flatten(),
     }
+}
+
+/// Who asked for the chat's latest reply: the sender of its last message
+/// from a person (the chat's owner when none is kept).
+pub async fn asker(pool: &SqlitePool, conversation: &Conversation) -> i64 {
+    sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT user_id FROM ai_messages WHERE conversation_id = ? AND role = 'user'
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&conversation.id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .flatten()
+    .unwrap_or(conversation.user_id)
 }
 
 pub async fn messages(pool: &SqlitePool, conversation_id: &str) -> AppResult<Vec<Message>> {
@@ -2329,6 +2354,7 @@ mod tests {
             error: String::new(),
             created_at: 0,
             finished_at: None,
+            user_id: None,
         }
     }
 

@@ -22,6 +22,16 @@ to people is also in `ui/whats-new.ts`, shown once per version.
   and `gh` work as them (RAST host API 6; an older terminal helper runs
   them without it and the agent is told). GitHub Enterprise Server works
   with the settings `github.webUrl` and `github.apiUrl`.
+- **Group spaces** (`src/spaces.rs`, `migrations/0010_group_spaces.sql`).
+  A RAST group whose shared workspace is on (RAST host API 7) has a space
+  in AI Agent: pick it under Groups in the sidebar's menu. Its chats are
+  every member's, live for all of them, and work in the group's folder
+  (`/shared/<group>`); each message shows who sent it. A reply runs as the
+  member who asked (their access, limits and GitHub) and only they answer
+  its requests, while the others see whom it waits for. The group keeps
+  its own memory (Settings → Memory → the group's tab), and the agent's
+  chat search looks in the group's chats. `GET /api/ai/spaces`;
+  `groupId` on the chat list, new chats and memory calls.
 
 ## [1.15.0] - 2026-11-29
 

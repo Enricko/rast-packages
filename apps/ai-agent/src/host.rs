@@ -107,6 +107,10 @@ impl Account {
 pub struct Group {
     pub id: i64,
     pub name: String,
+    /// Its shared workspace folder, like `/shared/DEVELOPER` (RAST host API
+    /// 7; none: off).
+    #[serde(default)]
+    pub workspace: Option<String>,
 }
 
 /// A RAST app the account may open (the `open_app` tool).
@@ -176,7 +180,14 @@ impl Host {
         self.publish_scoped(kind, EventScope::User(user_id), data);
     }
 
+    /// An event of one account's chat for it (and administrators); one of
+    /// a group chat goes to its group's members instead (see
+    /// [`crate::spaces::audience`]).
     pub fn publish_user_and_admin(&self, kind: &str, user_id: i64, data: Value) {
+        if let Some(members) = crate::spaces::audience(&data) {
+            self.publish_scoped(kind, EventScope::Users(members), data);
+            return;
+        }
         self.publish_scoped(kind, EventScope::UserAndAdmin(user_id), data);
     }
 
@@ -263,14 +274,31 @@ impl Host {
 
     pub async fn groups(&self) -> AppResult<Vec<Group>> {
         match self {
-            Host::BuiltIn(state) => Ok(sqlx::query_as::<_, (i64, String)>(
-                "SELECT id, name FROM groups ORDER BY name COLLATE NOCASE",
-            )
-            .fetch_all(&state.db)
-            .await?
-            .into_iter()
-            .map(|(id, name)| Group { id, name })
-            .collect()),
+            Host::BuiltIn(state) => {
+                // RAST from before shared workspaces has no such column.
+                let rows = match sqlx::query_as::<_, (i64, String, Option<String>)>(
+                    "SELECT g.id, g.name, (SELECT s.name FROM shares s WHERE s.id = g.workspace_share_id)
+                     FROM groups g ORDER BY g.name COLLATE NOCASE",
+                )
+                .fetch_all(&state.db)
+                .await
+                {
+                    Ok(rows) => rows,
+                    Err(_) => sqlx::query_as::<_, (i64, String, Option<String>)>(
+                        "SELECT id, name, NULL FROM groups ORDER BY name COLLATE NOCASE",
+                    )
+                    .fetch_all(&state.db)
+                    .await?,
+                };
+                Ok(rows
+                    .into_iter()
+                    .map(|(id, name, share)| Group {
+                        id,
+                        name,
+                        workspace: share.map(|share| format!("/shared/{share}")),
+                    })
+                    .collect())
+            }
             Host::Remote(remote) => {
                 let answer = remote.get("/v1/groups").await?;
                 Ok(serde_json::from_value(answer["groups"].clone()).unwrap_or_default())

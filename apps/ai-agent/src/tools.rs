@@ -1050,9 +1050,18 @@ async fn run_tool(
     run_id: Option<&str>,
 ) -> Result<String, String> {
     match name {
-        MEMORY => super::memory::tool(&state.db, user.id, conversation, input).await,
-        SEARCH_CHATS => super::memory::search_chats(&state.db, user.id, conversation, input).await,
-        READ_CHAT => super::memory::read_chat(&state.db, user.id, input).await,
+        // A group's chat: the group's memory and chats.
+        MEMORY | SEARCH_CHATS | READ_CHAT => {
+            let group = super::spaces::group_of(&state.db, conversation).await;
+            let key = super::spaces::memory_key(group, user.id);
+            match name {
+                MEMORY => super::memory::tool(&state.db, key, conversation, input).await,
+                SEARCH_CHATS => {
+                    super::memory::search_chats(&state.db, key, conversation, input).await
+                }
+                _ => super::memory::read_chat(&state.db, key, input).await,
+            }
+        }
         GITHUB => super::github::api_tool(state, user, input, true).await,
         GITHUB_CHANGE => super::github::api_tool(state, user, input, false).await,
         GITHUB_CLONE => {

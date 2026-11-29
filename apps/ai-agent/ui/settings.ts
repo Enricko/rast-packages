@@ -51,6 +51,7 @@ import {
   type Skill,
   type MemoryItem,
   type MemoryView,
+  type Space,
   type GithubStarted,
   type GithubView,
   DEFAULT_FILE_LIMIT,
@@ -128,6 +129,8 @@ export function mountSettings(options: {
   let usageUser: number | null = null;
   let overview: Overview | null = null;
   let disposed = false;
+  // The Memory page: a group's memory (its id), or the account's own.
+  let memoryGroup: number | null = null;
   /** Quota: its automatic refresh (0: off). */
   let quotaTimer = 0;
   let quotaAuto = false;
@@ -2839,8 +2842,11 @@ export function mountSettings(options: {
     const loading = h("div", { class: "ai-set-loading muted" }, "Loading…");
     body.appendChild(loading);
     let data: MemoryView;
+    let spaces: Space[] = [];
     try {
-      data = await ctx.api.get<MemoryView>("/api/ai/memory");
+      spaces = (await ctx.api.get<{ spaces: Space[] }>("/api/ai/spaces").catch(() => ({ spaces: [] as Space[] }))).spaces;
+      if (memoryGroup && !spaces.some((space) => space.groupId === memoryGroup)) memoryGroup = null;
+      data = await ctx.api.get<MemoryView>(`/api/ai/memory${memoryQuery()}`);
     } catch (error) {
       loading.replaceWith(h("div", { class: "banner banner-error" }, errorMessage(error)));
       return;
@@ -2848,6 +2854,22 @@ export function mountSettings(options: {
     if (disposed || page !== "memory") return;
     loading.remove();
     addButton("Add", () => editMemory(data, null));
+    const group = spaces.find((space) => space.groupId === memoryGroup) ?? null;
+    // Yours, or a group's (shared by its members, kept in its chats).
+    if (spaces.length) {
+      const tab = (label: string, id: number | null) => {
+        const button = h("button", { class: `ai-seg-btn${memoryGroup === id ? " is-active" : ""}`, type: "button" }, label);
+        button.addEventListener("click", () => {
+          if (memoryGroup === id) return;
+          memoryGroup = id;
+          render();
+        });
+        return button;
+      };
+      const seg = h("div", { class: "ai-seg ai-mem-spaces", role: "group", ariaLabel: "Whose memory" }, tab("Mine", null), ...spaces.map((space) => tab(space.name, space.groupId)));
+      seg.style.gridTemplateColumns = `repeat(${spaces.length + 1}, auto)`;
+      body.appendChild(seg);
+    }
 
     const choice = (label: string, hint: string, key: "remember" | "searchChats") => {
       const control = switchControl({
@@ -2857,7 +2879,7 @@ export function mountSettings(options: {
         onChange: async (on) => {
           control.input.disabled = true;
           try {
-            await ctx.api.put("/api/ai/memory/settings", { [key]: on });
+            await ctx.api.put(`/api/ai/memory/settings${memoryQuery()}`, { [key]: on });
             data[key] = on;
           } catch (error) {
             control.input.checked = !on;
@@ -2883,12 +2905,22 @@ export function mountSettings(options: {
           h(
             "div",
             {},
-            h("strong", {}, "The agent remembers you"),
-            h("p", { class: "small muted" }, "Short notes it saves as you chat and reads at the start of every chat. Type /remember in a chat to save what matters from it."),
+            h("strong", {}, group ? `The agent remembers the ${group.name} group` : "The agent remembers you"),
+            h(
+              "p",
+              { class: "small muted" },
+              group
+                ? "Notes shared by every member: saved in the group's chats and read at the start of each of them."
+                : "Short notes it saves as you chat and reads at the start of every chat. Type /remember in a chat to save what matters from it.",
+            ),
           ),
         ),
-        choice("Remember between chats", "Save and use notes about you and your work", "remember"),
-        choice("Look up earlier chats", "Search and read your earlier chats when you refer to them", "searchChats"),
+        group
+          ? choice("Remember between the group's chats", "Save and use notes about the group and its work", "remember")
+          : choice("Remember between chats", "Save and use notes about you and your work", "remember"),
+        group
+          ? choice("Look up the group's earlier chats", "Search and read the group's earlier chats when someone refers to them", "searchChats")
+          : choice("Look up earlier chats", "Search and read your earlier chats when you refer to them", "searchChats"),
         h(
           "div",
           { class: "ai-mem-meter", title: `${data.usedChars} of ${data.maxChars} characters` },
@@ -2946,7 +2978,7 @@ export function mountSettings(options: {
                   ariaLabel: "Forget this memory",
                   onClick: async () => {
                     try {
-                      await ctx.api.del(`/api/ai/memory/${item.id}`);
+                      await ctx.api.del(`/api/ai/memory/${item.id}${memoryQuery()}`);
                       render();
                     } catch (error) {
                       ctx.toast.error(errorMessage(error));
@@ -2961,10 +2993,18 @@ export function mountSettings(options: {
       );
     };
     if (!data.items.length) {
-      body.appendChild(h("p", { class: "ai-set-empty muted" }, "Your memory is empty so far. The agent adds notes as you chat, and you can add your own with Add."));
+      body.appendChild(
+        h(
+          "p",
+          { class: "ai-set-empty muted" },
+          group
+            ? "The group's memory is empty so far. The agent adds notes in the group's chats, and every member can add some with Add."
+            : "Your memory is empty so far. The agent adds notes as you chat, and you can add your own with Add.",
+        ),
+      );
       return;
     }
-    section("about", "About you");
+    section("about", group ? "About the group" : "About you");
     section("note", "Notes");
     body.appendChild(
       h(
@@ -2979,13 +3019,15 @@ export function mountSettings(options: {
               const ok = await confirmDialog({
                 within: ctx.root,
                 title: "Forget everything",
-                message: `Forget all ${data.items.length} memories? Your chats stay as they are.`,
+                message: group
+                  ? `Forget all ${data.items.length} memories of the ${group.name} group, for every member? The group's chats stay as they are.`
+                  : `Forget all ${data.items.length} memories? Your chats stay as they are.`,
                 confirmLabel: "Forget everything",
                 danger: true,
               });
               if (!ok) return;
               try {
-                await ctx.api.del("/api/ai/memory");
+                await ctx.api.del(`/api/ai/memory${memoryQuery()}`);
                 render();
               } catch (error) {
                 ctx.toast.error(errorMessage(error));
@@ -2999,12 +3041,17 @@ export function mountSettings(options: {
     );
   }
 
+  /** Whose memory the Memory page shows: a group's (its id), or yours. */
+  function memoryQuery(): string {
+    return memoryGroup ? `?groupId=${memoryGroup}` : "";
+  }
+
   /** Add a memory, or change one. */
   function editMemory(data: MemoryView, item: MemoryItem | null): void {
     const kind = h(
       "select",
       { class: "input", ariaLabel: "Kind" },
-      h("option", { value: "about" }, "About you"),
+      h("option", { value: "about" }, memoryGroup ? "About the group" : "About you"),
       h("option", { value: "note" }, "Note"),
     ) as HTMLSelectElement;
     kind.value = item?.kind ?? "note";
@@ -3044,8 +3091,8 @@ export function mountSettings(options: {
           onClick: async (close) => {
             try {
               const body = { kind: kind.value, content: text.value };
-              if (item) await ctx.api.put(`/api/ai/memory/${item.id}`, body);
-              else await ctx.api.post("/api/ai/memory", body);
+              if (item) await ctx.api.put(`/api/ai/memory/${item.id}${memoryQuery()}`, body);
+              else await ctx.api.post(`/api/ai/memory${memoryQuery()}`, body);
               close();
               if (page === "memory") render();
             } catch (error) {

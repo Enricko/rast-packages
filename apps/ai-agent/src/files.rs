@@ -569,7 +569,29 @@ pub fn user_turn(content: &Value) -> UserTurn {
 /// their message's text, images and PDFs get their bytes. The newest go
 /// first; past [`MAX_SENT_BYTES`], or when a file is gone, the message
 /// names it instead.
-pub async fn load(data_dir: &Path, user_id: i64, turns: &mut [Turn]) {
+/// Who added each file of a chat (in a group's chat, each member their
+/// own), by file id.
+pub async fn owners(
+    pool: &SqlitePool,
+    conversation_id: &str,
+) -> std::collections::HashMap<String, i64> {
+    sqlx::query_as::<_, (String, i64)>("SELECT id, user_id FROM ai_files WHERE conversation_id = ?")
+        .bind(conversation_id)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+/// Put the chat's files into the turns that carry them (`owners`: who
+/// added each, else `user_id`).
+pub async fn load(
+    data_dir: &Path,
+    owners: &std::collections::HashMap<String, i64>,
+    user_id: i64,
+    turns: &mut [Turn],
+) {
     let mut budget = MAX_SENT_BYTES;
     for turn in turns.iter_mut().rev() {
         let Turn::User(user) = turn else {
@@ -582,7 +604,8 @@ pub async fn load(data_dir: &Path, user_id: i64, turns: &mut [Turn]) {
         let mut notes = Vec::new();
         let mut kept = Vec::new();
         for mut file in std::mem::take(&mut user.files) {
-            let bytes = match tokio::fs::read(path_of(data_dir, user_id, &file.id)).await {
+            let owner = owners.get(&file.id).copied().unwrap_or(user_id);
+            let bytes = match tokio::fs::read(path_of(data_dir, owner, &file.id)).await {
                 Ok(bytes) => bytes,
                 Err(_) => {
                     notes.push(format!(
@@ -731,7 +754,7 @@ mod tests {
                 file("gone", "old.pdf", "application/pdf", false),
             ],
         })];
-        load(dir.path(), 7, &mut turns).await;
+        load(dir.path(), &Default::default(), 7, &mut turns).await;
         let Turn::User(user) = &turns[0] else {
             panic!()
         };

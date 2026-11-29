@@ -113,6 +113,7 @@ pub fn routes() -> Router<Agent> {
             get(get_memory).post(add_memory).delete(forget_memory),
         )
         .route("/api/ai/memory/settings", put(put_memory_settings))
+        .route("/api/ai/spaces", get(list_spaces))
         .route(
             "/api/ai/memory/{id}",
             put(update_memory).delete(delete_memory),
@@ -243,7 +244,8 @@ async fn audit_admin(
         .await;
 }
 
-/// The conversation, if `user` owns it (administrators: any, read-only).
+/// The conversation, if `user` has it (theirs, or one of their group's
+/// space; administrators: any, read-only).
 async fn owned(
     state: &Agent,
     user: &AuthUser,
@@ -253,7 +255,7 @@ async fn owned(
     let conversation = ai::conversation(&state.db, id)
         .await?
         .ok_or(AppError::NotFound("conversation not found"))?;
-    if conversation.user_id == user.id {
+    if member_of(state, user, &conversation).await {
         return Ok(conversation);
     }
     if user.is_admin() && !write {
@@ -265,6 +267,36 @@ async fn owned(
         ));
     }
     Err(AppError::NotFound("conversation not found"))
+}
+
+/// Whether the chat is `user`'s to write in: their own, or one of the space
+/// of a group they are in (its events then go to the group's members).
+async fn member_of(state: &Agent, user: &AuthUser, conversation: &ai::Conversation) -> bool {
+    match conversation.group_id {
+        None => conversation.user_id == user.id,
+        Some(group) => {
+            let member = ai::spaces::get(state, user.id, group).await.is_some();
+            if member {
+                ai::spaces::tune(state, conversation).await;
+            }
+            member
+        }
+    }
+}
+
+/// The space a new chat goes in (`groupId`), when `user` is in that group.
+async fn space_for(
+    state: &Agent,
+    user: &AuthUser,
+    group_id: Option<i64>,
+) -> AppResult<Option<ai::spaces::Space>> {
+    match group_id {
+        None => Ok(None),
+        Some(group) => ai::spaces::get(state, user.id, group)
+            .await
+            .map(Some)
+            .ok_or(AppError::NotFound("group space not found")),
+    }
 }
 
 /// Provider and model a conversation uses, checked against the account's
@@ -432,6 +464,9 @@ struct ListQuery {
     limit: Option<i64>,
     #[serde(rename = "userId")]
     user_id: Option<i64>,
+    /// A group's space (none: the account's own chats).
+    #[serde(rename = "groupId")]
+    group_id: Option<i64>,
 }
 
 /// GET /api/ai/conversations — the account's own, newest first.
@@ -443,6 +478,10 @@ async fn list_conversations(
     Query(query): Query<ListQuery>,
 ) -> AppResult<Json<Value>> {
     let limit = query.limit.unwrap_or(200).clamp(1, 500);
+    // The account's own chats, or a space of one of its groups.
+    let group = space_for(&state, &user, query.group_id)
+        .await?
+        .map_or(0, |space| space.group_id);
     let q_trimmed = query.q.as_deref().unwrap_or("").trim();
     let pattern = format!("%{q_trimmed}%");
     let rows = if q_trimmed.is_empty() {
@@ -450,9 +489,11 @@ async fn list_conversations(
             "SELECT c.*, (SELECT status FROM ai_messages m WHERE m.conversation_id = c.id
                           ORDER BY m.id DESC LIMIT 1) AS last_status
              FROM ai_conversations c
-             WHERE c.user_id = ? AND c.parent_id IS NULL
+             WHERE (CASE WHEN ? > 0 THEN c.group_id = ? ELSE c.user_id = ? AND c.group_id IS NULL END) AND c.parent_id IS NULL
              ORDER BY c.pinned_at IS NULL, c.updated_at DESC LIMIT ?",
         )
+        .bind(group)
+        .bind(group)
         .bind(user.id)
         .bind(limit)
         .fetch_all(&state.db)
@@ -462,7 +503,7 @@ async fn list_conversations(
             "SELECT c.*, (SELECT status FROM ai_messages m WHERE m.conversation_id = c.id
                           ORDER BY m.id DESC LIMIT 1) AS last_status
              FROM ai_conversations c
-             WHERE c.user_id = ? AND c.parent_id IS NULL
+             WHERE (CASE WHEN ? > 0 THEN c.group_id = ? ELSE c.user_id = ? AND c.group_id IS NULL END) AND c.parent_id IS NULL
                AND (
                  c.title LIKE ?
                  OR EXISTS (
@@ -477,6 +518,8 @@ async fn list_conversations(
                )
              ORDER BY c.pinned_at IS NULL, c.updated_at DESC LIMIT ?",
         )
+        .bind(group)
+        .bind(group)
         .bind(user.id)
         .bind(&pattern)
         .bind(&pattern)
@@ -492,9 +535,12 @@ async fn list_conversations(
         "SELECT c.*, (SELECT status FROM ai_messages m WHERE m.conversation_id = c.id
                       ORDER BY m.id DESC LIMIT 1) AS last_status
          FROM ai_conversations c
-         WHERE c.user_id = ? AND c.parent_id IS NOT NULL
+         WHERE (CASE WHEN ? > 0 THEN c.group_id = ? ELSE c.user_id = ? AND c.group_id IS NULL END)
+           AND c.parent_id IS NOT NULL
          ORDER BY c.created_at ASC",
     )
+    .bind(group)
+    .bind(group)
     .bind(user.id)
     .fetch_all(&state.db)
     .await?;
@@ -559,6 +605,9 @@ struct NewConversation {
     allowed_tools: Vec<String>,
     /// The workspace it focuses on.
     workspace_id: Option<String>,
+    /// A space of one of the account's groups (see [`ai::spaces`]): the
+    /// chat is every member's and works in the group's folder.
+    group_id: Option<i64>,
 }
 
 /// Tools that may run without asking, without repeats.
@@ -585,7 +634,10 @@ async fn create_conversation(
 ) -> AppResult<Json<Value>> {
     let effort = ai::Effort::parse(&body.effort).map_err(AppError::bad_request)?;
     let allowed_tools = allowed_tool_list(&body.allowed_tools)?;
+    let space = space_for(&state, &user, body.group_id).await?;
     let workspace_id = match body.workspace_id.as_deref() {
+        // A group's chat works in the group's folder.
+        _ if space.is_some() => None,
         None | Some("") => None,
         Some(id) => Some(own_workspace(&state, &user, id).await?.id),
     };
@@ -617,13 +669,14 @@ async fn create_conversation(
         subagent_kind: "temporary".to_string(),
         subagent_prompt: String::new(),
         promoted_agent_id: None,
+        group_id: space.as_ref().map(|space| space.group_id),
         created_at: now,
         updated_at: now,
     };
     sqlx::query(
         "INSERT INTO ai_conversations (id, user_id, agent_id, provider_id, model, title, allowed_tools,
-                                       effort, workspace_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)",
+                                       effort, workspace_id, group_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)",
     )
     .bind(&conversation.id)
     .bind(user.id)
@@ -633,10 +686,12 @@ async fn create_conversation(
     .bind(serde_json::to_string(&conversation.allowed_tools).unwrap_or_else(|_| "[]".into()))
     .bind(conversation.effort.map_or("", ai::Effort::as_str))
     .bind(&conversation.workspace_id)
+    .bind(conversation.group_id)
     .bind(now)
     .bind(now)
     .execute(&state.db)
     .await?;
+    ai::spaces::tune(&state, &conversation).await;
     let value = conversation.json(None, false);
     state.host.publish_user_and_admin(
         "ai.conversation",
@@ -655,8 +710,9 @@ async fn get_conversation(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let conversation = owned(&state, &user, &id, false).await?;
+    let mine = member_of(&state, &user, &conversation).await;
     let mut owner: Option<String> = None;
-    if conversation.user_id != user.id {
+    if !mine {
         let name = state
             .host
             .account(conversation.user_id)
@@ -721,12 +777,27 @@ async fn get_conversation(
         .flat_map(|s| s.artifacts.iter().cloned())
         .collect();
     let subagent_json: Vec<Value> = subagents.iter().map(|s| s.json()).collect();
+    // A group chat: its space and who is in it (names for its messages).
+    let (space_json, members_json) = match conversation.group_id {
+        Some(group) => {
+            let space = ai::spaces::get(&state, user.id, group).await;
+            let members: Vec<Value> = ai::spaces::members(&state, group)
+                .await
+                .iter()
+                .map(|m| json!({"id": m.id, "username": m.username, "displayName": m.display_name}))
+                .collect();
+            (space.map(|s| s.json()), Some(members))
+        }
+        None => (None, None),
+    };
 
     Ok(Json(json!({
         "conversation": conversation.json(owner.as_deref(), active.is_some()),
         "messages": messages,
         "seq": seq,
-        "readOnly": conversation.user_id != user.id,
+        "readOnly": !mine,
+        "space": space_json,
+        "members": members_json,
         "parentTitle": parent_title,
         "subagents": subagent_json,
         "jobs": jobs,
@@ -805,6 +876,11 @@ async fn update_conversation(
         conversation.model = resolved.model;
     }
     if let Some(workspace) = body.workspace_id.as_deref() {
+        if conversation.group_id.is_some() && !workspace.is_empty() {
+            return Err(AppError::bad_request(
+                "a group's chat works in the group's folder",
+            ));
+        }
         conversation.workspace_id = match workspace {
             "" => None,
             id => Some(own_workspace(&state, &user, id).await?.id),
@@ -1048,6 +1124,11 @@ async fn delete_conversation(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let conversation = owned(&state, &user, &id, true).await?;
+    if conversation.group_id.is_some() && conversation.user_id != user.id && !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "a group's chat is deleted by whoever started it, or an administrator",
+        ));
+    }
     state.ai.stop(&conversation.id);
     state.jobs.remove_conversation(&conversation.id);
     if let Ok(subs) = ai::subagents::list_for_parent(&state, &conversation.id).await {
@@ -1231,8 +1312,17 @@ async fn get_file(
 ) -> AppResult<Response> {
     let file = ai::files::get(&state.db, &id)
         .await?
-        .filter(|f| f.user_id == user.id || user.is_admin())
         .ok_or(AppError::NotFound("file not found"))?;
+    // Theirs, or a file of a chat they may read (a group chat's members).
+    let readable = file.user_id == user.id
+        || user.is_admin()
+        || match file.conversation_id.as_deref() {
+            Some(chat) => owned(&state, &user, chat, false).await.is_ok(),
+            None => false,
+        };
+    if !readable {
+        return Err(AppError::NotFound("file not found"));
+    }
     let etag = format!("\"{}\"", file.id);
     let private = |response: &mut Response| {
         let h = response.headers_mut();
@@ -1667,10 +1757,21 @@ async fn reply_job(
             .filter(|w| w.user_id == conversation.user_id),
         None => None,
     };
+    // A group's chat works in the group's folder, and its events go to
+    // the group's members.
+    let space = match conversation.group_id {
+        Some(group) => ai::spaces::get(state, user.id, group).await,
+        None => None,
+    };
+    ai::spaces::tune(state, conversation).await;
+    let scope = match &space {
+        Some(space) => Some(space.scope()),
+        None => workspace.as_ref().map(ai::workspace::Workspace::scope),
+    };
     let mut available = tools::available(state, user)
         .await
         .restrict(resolved.agent.as_ref().and_then(|a| a.tools.as_deref()))
-        .in_workspace(workspace.as_ref().map(ai::workspace::Workspace::scope));
+        .in_workspace(scope);
     // Subagents read the memory; the chat that started them keeps it.
     if conversation.parent_id.is_some() {
         available.names.retain(|name| *name != tools::MEMORY);
@@ -1710,17 +1811,32 @@ async fn reply_job(
     system.push_str(
         &ai::github::context(
             &state.db,
-            conversation.user_id,
+            user.id,
             available.has(tools::GITHUB),
             available.shell == Some(tools::Shell::Root) && state.host.passes_env(),
         )
         .await,
     );
-    let memory = ai::memory::prefs(&state.db, conversation.user_id).await;
+    // A group's chat: the group's memory, and who is talking.
+    let key = ai::spaces::memory_key(conversation.group_id, user.id);
+    let memory = ai::memory::prefs(&state.db, key).await;
+    let remembered = match &space {
+        Some(space) => format!("the {} group", space.name),
+        None => ai::memory::person(user).to_string(),
+    };
+    if let Some(space) = &space {
+        system.push_str(&format!(
+            "\n\n# Group chat\nThis chat is shared by the members of the {} group: each of them reads it and writes in it, and their messages come one after another. The message you answer now is from {}; your tools act as them. Files of the group are in {}.",
+            space.name,
+            ai::memory::person(user),
+            space.folder
+        ));
+    }
     system.push_str(
         &ai::memory::context(
             &state.db,
-            user,
+            key,
+            &remembered,
             memory,
             available.has(tools::MEMORY),
             available.has(tools::SEARCH_CHATS),
@@ -1744,7 +1860,14 @@ async fn reply_job(
         above = parent.parent_id;
     }
     let mut messages = ai::history(&earlier);
-    ai::files::load(state.data_dir(), conversation.user_id, &mut messages).await;
+    let owners = ai::files::owners(&state.db, &conversation.id).await;
+    ai::files::load(
+        state.data_dir(),
+        &owners,
+        conversation.user_id,
+        &mut messages,
+    )
+    .await;
     let request = provider::ChatRequest {
         kind: resolved.provider.kind,
         base_url: resolved.provider.effective_base_url(),
@@ -2143,13 +2266,14 @@ async fn send_message(
     blocks.push(json!({ "type": "text", "text": text }));
     let user_content = Value::Array(blocks);
     let user_id: i64 = sqlx::query_scalar(
-        "INSERT INTO ai_messages (conversation_id, role, content, status, created_at, finished_at)
-         VALUES (?, 'user', ?, 'done', ?, ?) RETURNING id",
+        "INSERT INTO ai_messages (conversation_id, role, content, status, created_at, finished_at, user_id)
+         VALUES (?, 'user', ?, 'done', ?, ?, ?) RETURNING id",
     )
     .bind(&conversation.id)
     .bind(user_content.to_string())
     .bind(now)
     .bind(now)
+    .bind(user.id)
     .fetch_one(&state.db)
     .await?;
     let reply_id: i64 = sqlx::query_scalar(
@@ -2328,6 +2452,12 @@ async fn decide_tool(
         .await?
         .filter(|m| m.role == "assistant" && m.status == "waiting")
         .ok_or_else(|| AppError::conflict("this chat is not waiting for an answer"))?;
+    // In a group's chat the reply runs as the member who asked: theirs to answer.
+    if ai::asker(&state.db, &conversation).await != user.id {
+        return Err(AppError::Forbidden(
+            "the member who asked for this reply answers its requests",
+        ));
+    }
     let mut blocks: Vec<Value> = message.content.as_array().cloned().unwrap_or_default();
     let at = blocks
         .iter()
@@ -2727,9 +2857,39 @@ async fn memory_view(state: &Agent, user_id: i64) -> AppResult<Value> {
     }))
 }
 
-/// GET /api/ai/memory — the account's own memory (see [`ai::memory`]).
-async fn get_memory(State(state): State<Agent>, user: AuthUser) -> AppResult<Json<Value>> {
-    Ok(Json(memory_view(&state, user.id).await?))
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryScope {
+    /// A group's memory (one of the account's group spaces).
+    group_id: Option<i64>,
+}
+
+/// Whose memory a request is about: the account's, or one of its groups'.
+async fn memory_key_for(state: &Agent, user: &AuthUser, scope: &MemoryScope) -> AppResult<i64> {
+    let space = space_for(state, user, scope.group_id).await?;
+    Ok(ai::spaces::memory_key(space.map(|s| s.group_id), user.id))
+}
+
+/// GET /api/ai/spaces — the spaces of the account's groups (see
+/// [`ai::spaces`]).
+async fn list_spaces(State(state): State<Agent>, user: AuthUser) -> Json<Value> {
+    let spaces: Vec<Value> = ai::spaces::of(&state, user.id)
+        .await
+        .iter()
+        .map(ai::spaces::Space::json)
+        .collect();
+    Json(json!({ "spaces": spaces }))
+}
+
+/// GET /api/ai/memory?groupId= — the account's own memory (see
+/// [`ai::memory`]), or one of its groups'.
+async fn get_memory(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Query(scope): Query<MemoryScope>,
+) -> AppResult<Json<Value>> {
+    let key = memory_key_for(&state, &user, &scope).await?;
+    Ok(Json(memory_view(&state, key).await?))
 }
 
 #[derive(Deserialize)]
@@ -2751,10 +2911,12 @@ fn memory_kind(raw: Option<&str>) -> AppResult<Option<ai::memory::Kind>> {
 async fn add_memory(
     State(state): State<Agent>,
     user: AuthUser,
+    Query(scope): Query<MemoryScope>,
     Json(body): Json<MemoryBody>,
 ) -> AppResult<Json<Value>> {
+    let key = memory_key_for(&state, &user, &scope).await?;
     let kind = memory_kind(body.kind.as_deref())?.unwrap_or(ai::memory::Kind::Note);
-    let memory = ai::memory::add(&state.db, user.id, kind, &body.content, None).await?;
+    let memory = ai::memory::add(&state.db, key, kind, &body.content, None).await?;
     Ok(Json(json!({ "memory": memory })))
 }
 
@@ -2763,10 +2925,12 @@ async fn update_memory(
     State(state): State<Agent>,
     user: AuthUser,
     Path(id): Path<i64>,
+    Query(scope): Query<MemoryScope>,
     Json(body): Json<MemoryBody>,
 ) -> AppResult<Json<Value>> {
+    let key = memory_key_for(&state, &user, &scope).await?;
     let kind = memory_kind(body.kind.as_deref())?;
-    let memory = ai::memory::replace(&state.db, user.id, id, &body.content, kind).await?;
+    let memory = ai::memory::replace(&state.db, key, id, &body.content, kind).await?;
     Ok(Json(json!({ "memory": memory })))
 }
 
@@ -2775,14 +2939,21 @@ async fn delete_memory(
     State(state): State<Agent>,
     user: AuthUser,
     Path(id): Path<i64>,
+    Query(scope): Query<MemoryScope>,
 ) -> AppResult<Json<Value>> {
-    ai::memory::remove(&state.db, user.id, id).await?;
+    let key = memory_key_for(&state, &user, &scope).await?;
+    ai::memory::remove(&state.db, key, id).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
 /// DELETE /api/ai/memory — forget every memory of the account.
-async fn forget_memory(State(state): State<Agent>, user: AuthUser) -> AppResult<Json<Value>> {
-    let forgotten = ai::memory::forget_all(&state.db, user.id).await?;
+async fn forget_memory(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Query(scope): Query<MemoryScope>,
+) -> AppResult<Json<Value>> {
+    let key = memory_key_for(&state, &user, &scope).await?;
+    let forgotten = ai::memory::forget_all(&state.db, key).await?;
     Ok(Json(json!({ "forgotten": forgotten })))
 }
 
@@ -2798,9 +2969,11 @@ struct MemorySettings {
 async fn put_memory_settings(
     State(state): State<Agent>,
     user: AuthUser,
+    Query(scope): Query<MemoryScope>,
     Json(body): Json<MemorySettings>,
 ) -> AppResult<Json<Value>> {
-    let prefs = ai::memory::set_prefs(&state.db, user.id, body.remember, body.search_chats).await?;
+    let key = memory_key_for(&state, &user, &scope).await?;
+    let prefs = ai::memory::set_prefs(&state.db, key, body.remember, body.search_chats).await?;
     Ok(Json(json!(prefs)))
 }
 

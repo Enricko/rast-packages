@@ -84,6 +84,7 @@ import {
   DEFAULT_FILE_LIMIT,
   nextPrompts,
   type CommandBlock,
+  type Space,
 } from "./model";
 import { mountSettings, type SettingsView } from "./settings";
 
@@ -140,6 +141,8 @@ function savedTab(value: unknown): SavedTab | null {
 const CHOICE_KEY = "rast.agent.choice";
 /** The workspace the chat list shows (none: all chats). */
 const WORKSPACE_KEY = "rast.agent.workspace";
+/** The group space the chat list shows (none: the account's own chats). */
+const SPACE_KEY = "rast.agent.space";
 
 /** Per-browser conveniences (last choice, effort, hidden chat list). */
 function readLocal(key: string): string | null {
@@ -300,7 +303,12 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   }
   // The workspace whose chats the list shows (and new chats start in).
   let shownWorkspace: string | null = readLocal(WORKSPACE_KEY) || null;
-  let draftWorkspace: string | null = shownWorkspace;
+  // The spaces of the account's groups, and the one the list shows (and
+  // new chats start in; null: the account's own chats).
+  let spaces: Space[] = [];
+  let shownSpace: number | null = Number(readLocal(SPACE_KEY)) || null;
+  let draftSpace: number | null = shownSpace;
+  let draftWorkspace: string | null = shownSpace ? null : shownWorkspace;
   const workspaces = createWorkspaces(ctx, {
     root: ctx.root,
     isAdmin,
@@ -321,19 +329,31 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     iconSvg("chevronDown", 12),
   );
   wsSwitch.setAttribute("aria-haspopup", "dialog");
-  wsSwitch.addEventListener("click", () =>
+  wsSwitch.addEventListener("click", () => {
+    void loadSpaces();
     workspaces.menu(wsSwitch, {
-      current: shownWorkspace,
+      current: shownSpace ? null : shownWorkspace,
       none: "All chats",
-      noneHint: "Every chat, in any workspace",
+      noneHint: "Every chat of yours, in any workspace",
       onPick: (id) => {
+        const leaving = shownSpace !== null;
         showWorkspace(id);
+        if (leaving) {
+          enterSpace(null);
+          return;
+        }
         if (!current) draftWorkspace = id;
         drawWorkspace();
         renderList();
       },
-    }),
-  );
+      spaces,
+      currentSpace: shownSpace,
+      onPickSpace: (groupId) => {
+        showWorkspace(null);
+        enterSpace(groupId);
+      },
+    });
+  });
   const allowanceEl = h("div", { class: "ai-allowance hidden" });
   const updater = updateBanner(ctx, realtime, isAdmin);
   // Administrators open Settings; everyone else their memory (Settings
@@ -454,14 +474,16 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     wsChipLabel,
   );
   wsChip.setAttribute("aria-haspopup", "dialog");
-  wsChip.addEventListener("click", () =>
+  wsChip.addEventListener("click", () => {
+    // A group's chat stays in the group's folder.
+    if (groupChat()) return;
     workspaces.menu(wsChip, {
       current: chatWorkspace(),
       none: "No workspace",
       noneHint: "The whole of your files",
       onPick: (id) => void setChatWorkspace(id),
-    }),
-  );
+    });
+  });
   // Files for the next message: the attach button, a drop on the chat or a
   // paste; they upload at once and wait above the text.
   const attachments = createAttachments(ctx, () => updateComposer(), () => options?.fileLimit ?? DEFAULT_FILE_LIMIT);
@@ -1197,14 +1219,56 @@ function mountAgentApp(ctx: AppContext): AppInstance {
 
   async function loadList(q?: string): Promise<void> {
     const query = (q ?? search.value).trim();
-    const url = query ? `/api/ai/conversations?q=${encodeURIComponent(query)}` : "/api/ai/conversations";
+    const params = new URLSearchParams();
+    if (query) params.set("q", query);
+    if (shownSpace) params.set("groupId", String(shownSpace));
+    const url = params.toString() ? `/api/ai/conversations?${params}` : "/api/ai/conversations";
+    const space = shownSpace;
     try {
       const body = await ctx.api.get<{ items: Conversation[] }>(url);
+      if (space !== shownSpace) return;
       conversations = body.items;
     } catch (error) {
+      // The group's space is gone (its shared workspace was turned off, or
+      // the account left the group): back to the account's own chats.
+      if (space && error instanceof ApiError && error.status === 404) {
+        showSpace(null);
+        drawWorkspace();
+        return loadList(q);
+      }
       ctx.toast.error(errorMessage(error));
     }
     renderList();
+  }
+
+  /** The spaces of the account's groups. */
+  async function loadSpaces(): Promise<void> {
+    try {
+      spaces = (await ctx.api.get<{ spaces: Space[] }>("/api/ai/spaces")).spaces;
+    } catch {
+      return;
+    }
+    if (shownSpace && !spaceById(shownSpace)) enterSpace(null);
+    else drawWorkspace();
+  }
+
+  function spaceById(id: number | null | undefined): Space | null {
+    return id ? (spaces.find((space) => space.groupId === id) ?? null) : null;
+  }
+
+  function showSpace(id: number | null): void {
+    shownSpace = id;
+    writeLocal(SPACE_KEY, id ? String(id) : "");
+  }
+
+  /** Show a group's space (or the account's own chats) and start there. */
+  function enterSpace(id: number | null): void {
+    const moved = id !== shownSpace;
+    showSpace(id);
+    if (moved) conversations = [];
+    if (!current || (current.conversation.groupId ?? null) !== id) openNew();
+    drawWorkspace();
+    void loadList();
   }
   const searchRefresh = debounceTask(() => {
     if (sideMode === "artifacts") void artifactsHub.load(search.value);
@@ -1250,7 +1314,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     current = null;
     draftAllowed = [];
     draftEffort = storedEffort();
-    draftWorkspace = shownWorkspace;
+    draftSpace = shownSpace;
+    draftWorkspace = shownSpace ? null : shownWorkspace;
     ctx.saveState({});
     renderAll(true);
     input.focus();
@@ -1337,11 +1402,11 @@ function mountAgentApp(ctx: AppContext): AppInstance {
           ...choiceBody(choice),
           effort: draftEffort,
           allowedTools: draftAllowed,
-          ...(draftWorkspace ? { workspaceId: draftWorkspace } : {}),
+          ...(draftSpace ? { groupId: draftSpace } : draftWorkspace ? { workspaceId: draftWorkspace } : {}),
         });
         id = created.conversation.id;
         conversations = [created.conversation, ...conversations.filter((c) => c.id !== id)];
-        current = { conversation: created.conversation, messages: [], seq: 0, readOnly: false };
+        current = { conversation: created.conversation, messages: [], seq: 0, readOnly: false, space: spaceById(created.conversation.groupId) };
         saveWindow();
       }
       markStarted(id);
@@ -1556,7 +1621,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     const lines = current.messages.map((m) => {
       const calls = toolBlocks(m).map((call) => `[${TOOL_INFO[call.name]?.label ?? call.name}: ${toolArgument(call)} (${call.status})]`);
       const files = messageFiles(m).map((file) => `[${file.name}]`);
-      return `${m.role === "user" ? "You" : "Assistant"}:\n${[...files, messageText(m), ...calls].filter(Boolean).join("\n")}`;
+      return `${m.role === "user" ? (senderOf(m) ?? "You") : "Assistant"}:\n${[...files, messageText(m), ...calls].filter(Boolean).join("\n")}`;
     });
     if (await copyText(lines.join("\n\n"))) ctx.toast.success("Chat copied.");
   }
@@ -1573,8 +1638,14 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   });
 
   function upsertConversation(conversation: Conversation): void {
-    if (conversation.userId !== me) return;
     const index = conversations.findIndex((c) => c.id === conversation.id);
+    // A new chat joins the list it belongs to: the account's own, or the
+    // shown group's space.
+    if (index < 0) {
+      const group = conversation.groupId ?? null;
+      if (group !== shownSpace) return;
+      if (group === null && conversation.userId !== me) return;
+    }
     if (index >= 0) conversations[index] = { ...conversations[index], ...conversation };
     else conversations.unshift(conversation);
     conversations.sort((a, b) => b.updatedAt - a.updatedAt);
@@ -1618,8 +1689,10 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     const spent = totals.tokens ? `${formatTokens(totals.tokens)} tokens${totals.estimate ? ` · ${formatEstimate(totals.estimate)}` : ""}` : "";
     subEl.textContent = who ? [who.name, who.detail, spent].filter(Boolean).join(" · ") : spent;
     subEl.title = spent ? `This chat so far: ${spent} (estimated at API prices)` : "";
-    ownerEl.classList.toggle("hidden", !current?.readOnly);
-    ownerEl.textContent = current?.readOnly ? `${conversation?.owner ?? "?"}'s chat · read only` : "";
+    const space = current?.conversation.groupId ? (current.space ?? spaceById(current.conversation.groupId)) : null;
+    ownerEl.classList.toggle("hidden", !current?.readOnly && !space);
+    ownerEl.classList.toggle("is-group", !current?.readOnly && Boolean(space));
+    ownerEl.textContent = current?.readOnly ? `${conversation?.owner ?? "?"}'s chat · read only` : space ? `${space.name} group` : "";
     menuButton.classList.toggle("hidden", !current || current.readOnly);
     if (settingsHost.classList.contains("hidden")) ctx.setTitle(conversation?.title ? `AI Agent — ${conversation.title}` : "AI Agent");
   }
@@ -1628,7 +1701,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     const query = search.value.trim().toLowerCase();
     const items = conversations.filter((c) => {
       if (c.parentId) return false;
-      if (shownWorkspace && c.workspaceId !== shownWorkspace) return false;
+      if ((c.groupId ?? null) !== shownSpace) return false;
+      if (!shownSpace && shownWorkspace && c.workspaceId !== shownWorkspace) return false;
       if (chatFilter === "pinned" && !c.pinnedAt) return false;
       if (
         chatFilter === "running" &&
@@ -1653,9 +1727,11 @@ function mountAgentApp(ctx: AppContext): AppInstance {
               ? "No active chats or background agents."
               : chatFilter === "pinned"
                 ? "No pinned chats yet."
-                : shownWorkspace
-                  ? "No chats in this workspace yet."
-                  : "No chats yet.",
+                : shownSpace
+                  ? "No chats in this group yet. A chat started here is shared with every member."
+                  : shownWorkspace
+                    ? "No chats in this workspace yet."
+                    : "No chats yet.",
         ),
       );
       return;
@@ -1802,11 +1878,26 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   }
 
   function drawWorkspace(): void {
-    const shown = workspaces.byId(shownWorkspace);
-    wsSwitchIcon.replaceChildren(iconSvg(shown ? (shown.place === "server" ? "terminal" : "folder") : "layers", 15));
-    wsSwitchLabel.textContent = shown?.name ?? "All chats";
-    wsSwitch.title = shown ? `Workspace: ${shown.name} (${placeText(shown)})` : "All chats";
-    wsSwitch.classList.toggle("is-on", Boolean(shown));
+    const space = spaceById(shownSpace);
+    const shown = space ? null : workspaces.byId(shownWorkspace);
+    wsSwitchIcon.replaceChildren(iconSvg(space ? "users" : shown ? (shown.place === "server" ? "terminal" : "folder") : "layers", 15));
+    wsSwitchLabel.textContent = space?.name ?? shown?.name ?? "All chats";
+    wsSwitch.title = space
+      ? `${space.name} group: chats, memory and ${space.folder} shared by its members`
+      : shown
+        ? `Workspace: ${shown.name} (${placeText(shown)})`
+        : "All chats";
+    wsSwitch.classList.toggle("is-on", Boolean(space || shown));
+    // A group's chat works in the group's folder.
+    const chatSpace = current ? (current.conversation.groupId ? (current.space ?? spaceById(current.conversation.groupId)) : null) : spaceById(draftSpace);
+    if (chatSpace) {
+      wsChipLabel.textContent = chatSpace.name;
+      wsChip.classList.add("is-on");
+      wsChip.classList.remove("is-empty");
+      wsChip.title = `Works in the ${chatSpace.name} group's folder: ${chatSpace.folder}`;
+      wsChip.classList.toggle("hidden", Boolean(current?.readOnly));
+      return;
+    }
     const chat = workspaces.byId(chatWorkspace());
     wsChipLabel.textContent = chat?.name ?? "";
     wsChip.classList.toggle("is-on", Boolean(chat));
@@ -1922,7 +2013,9 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       allowance && allowanceUsed(allowance) === 1
         ? "You have used your AI allowance for now."
         : waiting
-          ? "The agent is waiting for your answer above. Writing a message instead skips its request."
+          ? current && askerOf(current) !== me
+            ? `The agent is waiting for ${waitingFor()} to answer above. Writing a message instead skips that request.`
+            : "The agent is waiting for your answer above. Writing a message instead skips its request."
           : "";
   }
 
@@ -2070,13 +2163,60 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     return h("div", { class: "ai-bubble" }, h("span", { class: "ai-cmd" }, lead), text.slice(lead.length));
   }
 
+  /** Whether the open (or new) chat is a group's: it keeps the group's folder. */
+  function groupChat(): boolean {
+    return Boolean(current ? current.conversation.groupId : draftSpace);
+  }
+
+  /** Who sent a person's message (in a group's chat; null: you). */
+  function senderOf(message: Message): string | null {
+    if (!current?.conversation.groupId) return null;
+    const id = message.userId ?? current.conversation.userId;
+    return id === me ? null : memberName(id);
+  }
+
+  /** Who the open chat's last reply runs as (its last sender). */
+  function askerOf(detail: ConversationDetail): number {
+    const asked = [...detail.messages].reverse().find((m) => m.role === "user");
+    return asked?.userId ?? detail.conversation.userId;
+  }
+
+  let membersFor = "";
+  function memberName(id: number): string {
+    const member = current?.members?.find((m) => m.id === id);
+    if (member) return member.displayName || member.username;
+    // Someone the page has yet to hear of: read the chat's members again.
+    const chat = current?.conversation.id ?? "";
+    if (chat && membersFor !== chat) {
+      membersFor = chat;
+      void ctx.api
+        .get<ConversationDetail>(`/api/ai/conversations/${encodeURIComponent(chat)}`)
+        .then((detail) => {
+          if (current?.conversation.id !== chat) return;
+          current.members = detail.members;
+          current.space = detail.space;
+          renderThread();
+          updateComposer();
+        })
+        .catch(() => undefined);
+    }
+    return "A member";
+  }
+
   function messageEl(message: Message): HTMLElement {
     if (message.role === "user") {
       const text = messageText(message);
+      const sender = senderOf(message);
       return h(
         "div",
-        { class: "ai-msg ai-msg-user", dataset: { id: String(message.id) } },
-        h("div", { class: "ai-user-stack" }, sentFiles(messageFiles(message)), text ? userBubble(message, text) : null),
+        { class: `ai-msg ai-msg-user${sender ? " is-other" : ""}`, dataset: { id: String(message.id) } },
+        h(
+          "div",
+          { class: "ai-user-stack" },
+          sender ? h("span", { class: "ai-msg-sender small muted" }, sender) : null,
+          sentFiles(messageFiles(message)),
+          text ? userBubble(message, text) : null,
+        ),
         h(
           "div",
           { class: text ? "ai-msg-tools" : "ai-msg-tools hidden" },
@@ -2290,9 +2430,10 @@ function mountAgentApp(ctx: AppContext): AppInstance {
         parts.push(
           reuse(index, sig, () => {
             const waiting = message.status === "waiting" && block.status === "pending";
+            const mine = current !== null && !current.readOnly && askerOf(current) === me;
             return askCard(block, {
-              canAnswer: waiting && !current?.readOnly,
-              waitingFor: waiting && current?.readOnly ? (current.conversation.owner ?? "the owner") : null,
+              canAnswer: waiting && mine,
+              waitingFor: waiting && !mine ? waitingFor() : null,
               onAnswer: (answers) => void decide(block, "answer", false, answers),
               onSkip: () => void decide(block, "deny"),
             });
@@ -2555,11 +2696,19 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     return step;
   }
 
+  /** Who answers the open chat's waiting requests: its owner, or in a group's chat the member who asked. */
+  function waitingFor(): string {
+    if (!current) return "the owner";
+    if (current.readOnly) return current.conversation.owner ?? "the owner";
+    const asker = askerOf(current);
+    return asker === me ? "you" : memberName(asker);
+  }
+
   function waitingCard(message: Message, block: ToolBlock, opened: Map<string, boolean>): HTMLElement {
     const info = TOOL_INFO[block.name];
     const arg = toolArgument(block, appName);
     const waiting = message.status === "waiting" && block.status === "pending";
-    const canAnswer = waiting && !current?.readOnly;
+    const canAnswer = waiting && !current?.readOnly && current !== null && askerOf(current) === me;
     const state: Record<ToolBlock["status"], [string, string]> = {
       pending: ["clock", "Asks first"],
       allowed: ["clock", "Allowed"],
@@ -2615,7 +2764,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       buttons.push(h("button", { class: "btn btn-ghost btn-sm", type: "button", onClick: act("deny", false) }, "Deny"));
       card.appendChild(h("div", { class: "ai-tool-actions" }, ...buttons));
     } else if (waiting) {
-      card.appendChild(h("p", { class: "ai-tool-note small muted" }, `Waiting for ${current?.conversation.owner ?? "the owner"} to answer.`));
+      card.appendChild(h("p", { class: "ai-tool-note small muted" }, `Waiting for ${waitingFor()} to answer.`));
     }
     if (block.status === "error" && block.error) {
       card.appendChild(h("p", { class: "ai-tool-error small" }, block.error));
@@ -3089,7 +3238,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   const start = asParams(ctx.params);
   renderAll(false);
   void (async () => {
-    await Promise.all([loadOptions(), loadList(), workspaces.load()]);
+    await Promise.all([loadOptions(), loadSpaces().then(() => loadList()), workspaces.load()]);
     if (disposed) return;
     const loaded = options as Options | null;
     showWhatsNew(ctx, loaded?.version, loaded?.whatsNewSeen);

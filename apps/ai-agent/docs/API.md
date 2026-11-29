@@ -191,22 +191,23 @@ ends the request (its calls become `skipped`). Each call that runs is audited
 | GET | `/api/ai/options` | what the caller may chat with: `{isAdmin, configured, providers:[{id, kind, kindLabel, name, models}], agents:[{id, name, description, providerId, model}], allowance, fileLimit, commands:[{name, description, icon, kind:"action"\|"builtin"\|"skill"}]}` (`fileLimit`: the largest file a message takes; `commands`: what the chat box offers after `/`, AI Agent's own then the skills) (agents without their personality; a signed-in plan is listed only to the account that signed in) |
 | GET | `/api/ai/usage` | `{limits:{providers, dailyTokens, weeklyTokens, monthlyTokens, dailyCost, weeklyCost, monthlyCost, source}, allowance:{usedToday, usedWeek, usedMonth, costToday, costWeek, costMonth` (USD)`, dailyTokens, weeklyTokens, monthlyTokens, dailyCost, weeklyCost, monthlyCost, dayEndsAt, weekEndsAt, monthEndsAt, source}}` |
 | GET | `/api/ai/quota` | the limits of the providers the caller may chat with, for the bar under the message box: `{now, providers:[{id, name, kind, kindLabel, signsIn, rotation, accounts:[{id, label, plan, first, ready, resting, quota:{windows:[{name, usedPercent?, used?, limit?, resetsAt?}], checkedAt}, counted:{hours5, week}, limits}]}]}`. `label` (who signed in, or the key's name) is `""` unless the caller is an administrator or the plan's owner; paused accounts are left out. Windows are what the provider last reported (Codex's and Claude's 5 hours and week, request and token limits); without them the bar measures `counted` against `limits` (Quota → Limits) |
-| GET | `/api/ai/conversations?q=&limit=` | the caller's own chats, newest first: `{items:[{id, userId, agentId, providerId, model, title, allowedTools, effort, createdAt, updatedAt, running, waiting}]}` (`waiting`: the last reply waits for a tool answer) |
-| POST | `/api/ai/conversations` | `{agentId}` and/or `{providerId, model}` (an agent brings its own model; a model must be one the provider offers), plus `effort?` and `allowedTools?` to start with |
-| GET | `/api/ai/conversations/{id}` | `{conversation, messages:[{id, role, content:[blocks], providerId, model, inputTokens, outputTokens, cacheReadTokens, contextTokens, writingMs, estimatedCost, status:"streaming"\|"waiting"\|"done"\|"stopped"\|"error", error, createdAt, finishedAt}], seq, readOnly}`. Blocks: `{type:"text"\|"reasoning", text}` and `{type:"tool", id, name, input, status:"pending"\|"allowed"\|"running"\|"done"\|"error"\|"denied"\|"skipped", output?, error?}`, in reply order. A reply being written comes with what it has so far and `seq` (deltas already in it). Administrators may read anyone's chat (`readOnly:true`, `conversation.owner`; audited `ai.conversation.view`) |
+| GET | `/api/ai/conversations?q=&limit=&groupId=` | the caller's own chats, newest first: `{items:[{id, userId, agentId, providerId, model, title, allowedTools, effort, groupId, createdAt, updatedAt, running, waiting}]}` (`waiting`: the last reply waits for a tool answer); with `groupId`, the chats of that group's space instead (see *Group spaces*; `404` when the caller has no such space) |
+| POST | `/api/ai/conversations` | `{agentId}` and/or `{providerId, model}` (an agent brings its own model; a model must be one the provider offers), plus `effort?`, `allowedTools?` and `workspaceId?` to start with; `groupId` starts it in that group's space (every member's; it works in the group's folder) |
+| GET | `/api/ai/spaces` | the spaces of the caller's groups: `{spaces:[{groupId, name, folder}]}` (groups whose shared workspace is on in RAST) |
+| GET | `/api/ai/conversations/{id}` | `{conversation, messages:[{id, role, content:[blocks], providerId, model, inputTokens, outputTokens, cacheReadTokens, contextTokens, writingMs, estimatedCost, status:"streaming"\|"waiting"\|"done"\|"stopped"\|"error", error, createdAt, finishedAt}], seq, readOnly}`. Blocks: `{type:"text"\|"reasoning", text}` and `{type:"tool", id, name, input, status:"pending"\|"allowed"\|"running"\|"done"\|"error"\|"denied"\|"skipped", output?, error?}`, in reply order. A reply being written comes with what it has so far and `seq` (deltas already in it). Administrators may read anyone's chat (`readOnly:true`, `conversation.owner`; audited `ai.conversation.view`). A group's chat also carries `space: {groupId, name, folder}` and `members: [{id, username, displayName}]`, and each person's message its sender's `userId` |
 | PATCH | `/api/ai/conversations/{id}` | `{title?, agentId?` (`""` = none)`, providerId?, model?, allowedTools?, effort?}` (`allowedTools: []` = ask before every tool again; `effort: ""` = the provider's default); owner only |
-| DELETE | `/api/ai/conversations/{id}` | owner only; stops a running reply |
+| DELETE | `/api/ai/conversations/{id}` | owner only (a group's chat: whoever started it, or an administrator); stops a running reply |
 | POST | `/api/ai/conversations/{id}/messages` | `{text, files?, paths?}` (≤ 100 KiB; `files`: ids from `POST /api/ai/files`; `paths`: files of any kind in the caller's RAST files, each at most `fileLimit`, `400` for a path that is not their file, `413` past the limit; at most 10 files in all). A text starting with a command (`/plan …`) carries it as a `command` block with its instructions, which the model reads with the message: stores it and starts the reply in the background; returns `{conversation, message, reply}` (`reply.status:"streaming"`). `409` while a reply is running, `429` (with `Retry-After`) once the allowance is used, `403` for a provider the account may not use |
 | POST | `/api/ai/conversations/{id}/stop` | `{stopped}`; the reply keeps what was written (`status:"stopped"`); a reply waiting for tool answers ends too (its calls `skipped`) |
 | POST | `/api/ai/conversations/{id}/retry` | `{retrying}`; a reply waiting to try a step again (see *Trying again* below) tries it now |
 | GET | `/api/ai/view?url=` | an image, video or PDF on the web for the viewer beside the chat (see *The viewer* below); `400` with the reason for anything else |
 | GET | `/api/ai/conversations/{id}/artifacts/{callId}` | an `html` or `svg` artifact (a finished `artifact` call) as a page, for whoever may read the chat; `Content-Security-Policy: sandbox allow-scripts …` without `allow-same-origin` (an opaque origin: no cookies, storage or RAST API), `default-src 'none'`, scripts and styles inline or from cdnjs, jsDelivr, unpkg and esm.sh, `frame-ancestors 'self'`; `X-Frame-Options: SAMEORIGIN`. Other kinds `404` (the app shows them) |
-| POST | `/api/ai/conversations/{id}/tools/{callId}` | owner only: `{decision:"allow"\|"deny", always?}`, or for `ask` `{decision:"answer", answers:[text \| [texts]]}` (one per question) or `deny` (skipped) → `{message, conversation}`; once no call is `pending` the reply goes on (checked like a new message: `429`, `403`, …). `409` when the chat is not waiting or the call was answered |
+| POST | `/api/ai/conversations/{id}/tools/{callId}` | owner only (a group's chat: the member who sent the last message, `403` for the others): `{decision:"allow"\|"deny", always?}`, or for `ask` `{decision:"answer", answers:[text \| [texts]]}` (one per question) or `deny` (skipped) → `{message, conversation}`; once no call is `pending` the reply goes on (checked like a new message: `429`, `403`, …). `409` when the chat is not waiting or the call was answered |
 | GET | `/api/ai/admin/overview` | admin: `{kinds:[{id, label, defaultBaseUrl, needsKey, group, keyUrl, about, signsIn, signInFlow, site, callbackHint, risk}], providers, agents, skills, limits, users, groups, usage:[{userId, today, week, month, costToday, costWeek, costMonth, lastAt}], tools:[{name, label}], search, serverAccess}` (`signsIn`, `signInFlow:"browser"\|"device"\|""`, `site`, `callbackHint` and `risk` are set for the plan kinds: see above) |
 | GET | `/api/ai/admin/usage/{userId}?days=30` | admin: one account's use: `{user, allowance, providers, days:[{date, input, output, tokens, cost, calls}]` (oldest first, every day of the last `days` (1–366), server time)`, models:[{providerId, provider, model, input, output, tokens, cost, calls, lastAt}]}` |
 | PUT | `/api/ai/file-limit` | admin: `{maxBytes}` (1 MiB–100 GiB, default 500 MiB) — the largest file a message takes from the person's RAST files; audited `ai.file_limit.update` |
 | PUT | `/api/ai/suggest-next` | admin: `{enabled}` (default on) — after each finished reply, a short request to the same model suggests three follow-up prompts, stored as a `next` block on the reply (`{type:"next", items}`) and counted in usage; audited `ai.suggest_next.update` |
-| GET | `/api/ai/memory` | the account's own memory: `{remember, searchChats, usedChars, maxChars, maxItemChars, items:[{id, kind: about\|note, content, conversationId, conversationTitle, createdAt, updatedAt}]}` |
+| GET | `/api/ai/memory?groupId=` | the account's own memory (every memory call takes `?groupId=` for that group's memory instead, the caller being a member): `{remember, searchChats, usedChars, maxChars, maxItemChars, items:[{id, kind: about\|note, content, conversationId, conversationTitle, createdAt, updatedAt}]}` |
 | POST | `/api/ai/memory` | `{kind?, content}` — add a memory (409 when it is there already, 400 when memory is full) |
 | PUT | `/api/ai/memory/{id}` | `{kind?, content}` — change one of the account's memories (404: not theirs) |
 | DELETE | `/api/ai/memory/{id}` | forget one memory |
@@ -253,6 +254,23 @@ whenever a running reply's tool calls change (`seq`: deltas already in it),
 ("Interrupted") when RAST starts; a reply waiting for an answer keeps waiting.
 Configuration changes are audited (`ai.provider.*`, `ai.agent.*`,
 `ai.skill.*`, `ai.limit.*`, `ai.search.update`).
+
+### Group spaces
+
+A RAST group whose shared workspace is on (Control Panel → Groups, RAST
+host API 7: `/v1/groups` gives `workspace: "/shared/<name>"`) has a space
+beside each member's own chats (`src/spaces.rs`):
+
+- its chats (`ai_conversations.group_id`) are every member's: listed with
+  `?groupId=`, opened, written in and heard live (their `ai.*` events go
+  to the members, not to administrators);
+- a reply runs as the member who sent the message: their access, limits
+  and GitHub; only they answer its requests (`ai_messages.user_id`);
+- its chats work in the group's folder, and their workspace stays that;
+- the group keeps its own memory (`ai_memories.user_id = -groupId`), and
+  `search_chats` / `read_chat` look in the group's chats;
+- turning the shared workspace off, or leaving the group, hides the space;
+  its chats and memory stay.
 
 ### Trying again
 

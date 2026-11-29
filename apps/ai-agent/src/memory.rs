@@ -295,7 +295,7 @@ pub async fn forget_all(pool: &SqlitePool, user_id: i64) -> AppResult<u64> {
     Ok(done.rows_affected())
 }
 
-fn person(user: &AuthUser) -> &str {
+pub fn person(user: &AuthUser) -> &str {
     if user.display_name.trim().is_empty() {
         user.username.as_str()
     } else {
@@ -325,17 +325,20 @@ fn listing(items: &[Memory], name: &str) -> String {
 /// What the system prompt says about memory for `user` (the chat's owner):
 /// the memories and how to keep them when `can_save`, and earlier chats
 /// when `can_search`.
+/// The prompt's memory section: the memory kept under `key` (an account's,
+/// or a group's: see [`crate::spaces::memory_key`]) of `name` ("Ana", "the
+/// DEVELOPER group").
 pub async fn context(
     pool: &SqlitePool,
-    user: &AuthUser,
+    key: i64,
+    name: &str,
     prefs: Prefs,
     can_save: bool,
     can_search: bool,
 ) -> String {
-    let name = person(user);
     let mut out = String::new();
     if prefs.remember {
-        let items = list(pool, user.id).await.unwrap_or_default();
+        let items = list(pool, key).await.unwrap_or_default();
         out.push_str(&format!(
             "\n\n# Memory\n\nYou keep a memory of your chats with {name}: short notes you saved \
              earlier with the memory tool (they see and change them in Settings → Memory). Use what \
@@ -605,10 +608,13 @@ pub async fn search_chats(
     let rows = sqlx::query(
         "SELECT m.conversation_id, m.role, m.content, m.created_at, c.title, c.subagent_name
          FROM ai_messages m JOIN ai_conversations c ON c.id = m.conversation_id
-         WHERE c.user_id = ? AND c.id <> ? AND (c.parent_id IS NULL OR c.parent_id <> ?)
+         WHERE (CASE WHEN ? < 0 THEN c.group_id = -? ELSE c.user_id = ? AND c.group_id IS NULL END)
+           AND c.id <> ? AND (c.parent_id IS NULL OR c.parent_id <> ?)
            AND m.content LIKE ? ESCAPE '\\'
          ORDER BY m.id DESC LIMIT ?",
     )
+    .bind(user_id)
+    .bind(user_id)
     .bind(user_id)
     .bind(conversation)
     .bind(conversation)
@@ -685,7 +691,11 @@ pub async fn read_chat(pool: &SqlitePool, user_id: i64, input: &Value) -> Result
     let chat = crate::conversation(pool, id)
         .await
         .map_err(message)?
-        .filter(|c| c.user_id == user_id)
+        // An account's own chats, or (a group's key) the group's.
+        .filter(|c| match c.group_id {
+            Some(group) => user_id == -group,
+            None => c.user_id == user_id,
+        })
         .ok_or_else(|| format!("they have no chat with the id {id}"))?;
     let messages = crate::messages(pool, &chat.id).await.map_err(message)?;
     let from = input

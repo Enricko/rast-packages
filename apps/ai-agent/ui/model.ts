@@ -110,6 +110,8 @@ export interface Message {
   finishedAt: number | null;
   /** A reply waiting to try its step again (after a timeout, the network, a busy provider). */
   retry?: Retry | null;
+  /** Who sent it (a person's message in a group's chat; absent: the chat's owner). */
+  userId?: number | null;
 }
 
 export interface Retry {
@@ -238,6 +240,8 @@ export interface Conversation {
   subagentKind?: SubagentKind;
   subagentPrompt?: string;
   promotedAgentId?: string | null;
+  /** The group whose space it is in: every member's chat (null: one account's). */
+  groupId?: number | null;
   /** Live counts & nested summaries for parent chats. */
   subagentCount?: number;
   activeSubagents?: number;
@@ -252,12 +256,29 @@ export interface Conversation {
   messageCount?: number;
 }
 
+/** A group's space (GET /api/ai/spaces): its chats, memory and folder are every member's. */
+export interface Space {
+  groupId: number;
+  name: string;
+  /** The group's shared folder, like /shared/DEVELOPER. */
+  folder: string;
+}
+
+export interface SpaceMember {
+  id: number;
+  username: string;
+  displayName: string;
+}
+
 export interface ConversationDetail {
   conversation: Conversation;
   messages: Message[];
   /** Deltas of the running reply already included in `messages`. */
   seq: number;
   readOnly: boolean;
+  /** A group's chat: its space and its members (for the senders' names). */
+  space?: Space | null;
+  members?: SpaceMember[] | null;
   parentTitle?: string | null;
   subagents?: SubagentSummary[];
   jobs?: BackgroundJob[];

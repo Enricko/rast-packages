@@ -587,8 +587,8 @@ pub async fn spawn(
         "INSERT INTO ai_conversations (
             id, user_id, agent_id, provider_id, model, title, allowed_tools, effort,
             workspace_id, parent_id, subagent_name, subagent_task, subagent_depth,
-            subagent_kind, subagent_prompt, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            subagent_kind, subagent_prompt, group_id, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&child_id)
     .bind(owner.id)
@@ -605,6 +605,7 @@ pub async fn spawn(
     .bind(parent.subagent_depth + 1)
     .bind(&subagent_kind)
     .bind(&subagent_prompt)
+    .bind(parent.group_id)
     .bind(now)
     .bind(now)
     .execute(&state.db)

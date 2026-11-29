@@ -1140,7 +1140,11 @@ pub fn interrupted(blocks: &mut [Value], goes_on: bool, keeps_runs: bool) -> Int
 /// stay waiting.
 pub async fn recover(state: &Agent) {
     let rows = match sqlx::query(
-        "SELECT m.id, m.conversation_id, m.content, m.created_at, m.resumed, c.user_id
+        // It goes on as who asked for it (in a group's chat, a member).
+        "SELECT m.id, m.conversation_id, m.content, m.created_at, m.resumed,
+                COALESCE((SELECT u.user_id FROM ai_messages u
+                          WHERE u.conversation_id = m.conversation_id AND u.role = 'user' AND u.id < m.id
+                          ORDER BY u.id DESC LIMIT 1), c.user_id) AS user_id
          FROM ai_messages m JOIN ai_conversations c ON c.id = m.conversation_id
          WHERE m.status = 'streaming'",
     )

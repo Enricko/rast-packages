@@ -670,6 +670,11 @@
   color: var(--warning);
 }
 
+/* A group's chat: whose it is, in the quiet accent. */
+.ai-owner.is-group {
+  color: var(--accent);
+}
+
 /* The header's chat-list button shows when the list is hidden (and in a
    narrow window, where the list is a drawer). */
 .ai-head .ai-side-toggle {
@@ -6657,4 +6662,26 @@ button.ai-artifact-card:hover {
 .ai-gh-steps code {
   margin: 0 4px;
   font-family: var(--font-mono);
+}
+
+/* Group spaces: the menu's Groups heading, and who sent a message in a
+   group's chat (others' bubbles in a quieter tone). */
+.ai-ws-group-label {
+  padding: 8px 10px 2px;
+  font-weight: 600;
+}
+
+.ai-msg-sender {
+  padding: 0 4px;
+  font-weight: 600;
+}
+
+.ai-msg-user.is-other .ai-bubble {
+  border-color: color-mix(in srgb, var(--text) 12%, transparent);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+
+.ai-mem-spaces {
+  justify-self: start;
+  margin-bottom: 12px;
 }

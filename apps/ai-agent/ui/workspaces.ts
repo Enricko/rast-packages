@@ -9,6 +9,7 @@ import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
 import type { FileListing, FileRoot } from "../../core/types";
 import { confirmDialog, errorMessage, modal } from "../../core/ui";
+import type { Space } from "./model";
 import { openPopover, type Popover } from "./popover";
 
 export interface Workspace {
@@ -37,6 +38,10 @@ interface MenuOptions {
   none: string;
   noneHint: string;
   onPick(id: string | null): void;
+  /** The spaces of the account's groups (shown under the workspaces). */
+  spaces?: Space[];
+  currentSpace?: number | null;
+  onPickSpace?(groupId: number): void;
 }
 
 export function createWorkspaces(ctx: AppContext, options: { root: HTMLElement; isAdmin: boolean; onChange(): void }): Workspaces {
@@ -78,7 +83,7 @@ export function createWorkspaces(ctx: AppContext, options: { root: HTMLElement; 
     const list = h(
       "div",
       { class: "ai-ws-list", role: "listbox", ariaLabel: "Workspaces" },
-      row(menuOptions.none, menuOptions.noneHint, "layers", menuOptions.current === null, () => pick(null)),
+      row(menuOptions.none, menuOptions.noneHint, "layers", menuOptions.current === null && menuOptions.currentSpace == null, () => pick(null)),
       ...items.map((w) => {
         const change = h("button", { class: "ai-ws-edit", type: "button", title: `Change ${w.name}`, ariaLabel: `Change ${w.name}` }, iconSvg("edit", 13));
         change.addEventListener("click", () => {
@@ -88,6 +93,19 @@ export function createWorkspaces(ctx: AppContext, options: { root: HTMLElement; 
         return row(w.name, placeText(w), w.place === "server" ? "terminal" : "folder", menuOptions.current === w.id, () => pick(w.id), change);
       }),
     );
+    // A group's space: its chats, memory and folder are every member's.
+    const spaces = menuOptions.spaces ?? [];
+    if (spaces.length) {
+      list.append(
+        h("div", { class: "ai-ws-group-label small muted" }, "Groups"),
+        ...spaces.map((space) =>
+          row(space.name, space.folder, "users", menuOptions.currentSpace === space.groupId, () => {
+            popover?.close();
+            menuOptions.onPickSpace?.(space.groupId);
+          }),
+        ),
+      );
+    }
     const add = h("button", { class: "ai-ws-new", type: "button" }, iconSvg("plus", 14), h("span", {}, "New workspace"));
     add.addEventListener("click", () => {
       popover?.close();

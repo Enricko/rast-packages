@@ -438,12 +438,13 @@ pub async fn forget_all_but(
 ) -> Result<Vec<i64>, sqlx::Error> {
     let known = json!(known).to_string();
     let gone: Vec<i64> = sqlx::query_scalar(
-        "SELECT user_id FROM ai_conversations WHERE user_id NOT IN (SELECT value FROM json_each(?1))
+        "SELECT user_id FROM ai_conversations
+               WHERE group_id IS NULL AND user_id NOT IN (SELECT value FROM json_each(?1))
          UNION SELECT user_id FROM ai_usage WHERE user_id NOT IN (SELECT value FROM json_each(?1))
          UNION SELECT user_id FROM ai_files WHERE user_id NOT IN (SELECT value FROM json_each(?1))
          UNION SELECT user_id FROM ai_workspaces WHERE user_id NOT IN (SELECT value FROM json_each(?1))
-         UNION SELECT user_id FROM ai_memories WHERE user_id NOT IN (SELECT value FROM json_each(?1))
-         UNION SELECT user_id FROM ai_memory_prefs WHERE user_id NOT IN (SELECT value FROM json_each(?1))
+         UNION SELECT user_id FROM ai_memories WHERE user_id > 0 AND user_id NOT IN (SELECT value FROM json_each(?1))
+         UNION SELECT user_id FROM ai_memory_prefs WHERE user_id > 0 AND user_id NOT IN (SELECT value FROM json_each(?1))
          UNION SELECT user_id FROM ai_github WHERE user_id NOT IN (SELECT value FROM json_each(?1))
          UNION SELECT owner_id FROM ai_providers
                WHERE owner_id IS NOT NULL AND owner_id NOT IN (SELECT value FROM json_each(?1))",
@@ -458,7 +459,8 @@ pub async fn forget_all_but(
     let mut tx = pool.begin().await?;
     for sql in [
         "DELETE FROM ai_files WHERE user_id IN (SELECT value FROM json_each(?))",
-        "DELETE FROM ai_conversations WHERE user_id IN (SELECT value FROM json_each(?))",
+        // A group's chats stay the group's.
+        "DELETE FROM ai_conversations WHERE group_id IS NULL AND user_id IN (SELECT value FROM json_each(?))",
         "DELETE FROM ai_usage WHERE user_id IN (SELECT value FROM json_each(?))",
         "DELETE FROM ai_workspaces WHERE user_id IN (SELECT value FROM json_each(?))",
         "DELETE FROM ai_memories WHERE user_id IN (SELECT value FROM json_each(?))",

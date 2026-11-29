@@ -68,7 +68,7 @@ impl TestServer {
         let state = AppState::new(cfg).await.expect("state");
         let agent_db = if on_rast_db {
             // AI Agent as it was built into RAST, on RAST's tables, with the
-            // columns agent.db added since (migrations/0003, 0004).
+            // columns agent.db added since (migrations/0003, 0004, 0010).
             sqlx::raw_sql(include_str!("../migrations/0003_message_stats.sql"))
                 .execute(&state.db)
                 .await
@@ -77,6 +77,10 @@ impl TestServer {
                 .execute(&state.db)
                 .await
                 .expect("agent.db's workspaces");
+            sqlx::raw_sql(include_str!("../migrations/0010_group_spaces.sql"))
+                .execute(&state.db)
+                .await
+                .expect("agent.db's group spaces");
             state.db.clone()
         } else {
             db::connect_with(
@@ -5856,4 +5860,311 @@ async fn ai_github_is_each_accounts_own() {
         !offered(&log).iter().any(|t| t.starts_with("github")),
         "no GitHub tools once disconnected"
     );
+}
+
+// ------------------------------------------------------------ group spaces
+
+/// A group whose shared workspace is on has a space in AI Agent: its chats
+/// are every member's (listed, opened, written in, heard live), a reply
+/// runs as the member who asked and only they answer its requests, its
+/// tools work in the group's folder, and the group keeps its own memory.
+/// Others (and the group's chats in personal lists) see none of it.
+#[tokio::test]
+async fn ai_group_space_is_shared_by_its_members() {
+    use rast::events::EventScope;
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    for name in ["alice", "bob", "carol"] {
+        server.create_user(name, USER_PASSWORD, Role::User).await;
+    }
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let bob = server.login("bob", USER_PASSWORD).await;
+    let carol = server.login("carol", USER_PASSWORD).await;
+    let (alice_id, bob_id) = (server.user_id("alice").await, server.user_id("bob").await);
+    for name in ["alice", "bob", "carol"] {
+        let id = server.user_id(name).await;
+        let (status, _, body) = server
+            .request(
+                "PUT",
+                &format!("/api/users/{id}/access-rules"),
+                Some(json!({"folderRules": [], "appRules": [{"appId": "agent", "rule": "allow"}]})),
+                admin.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    install_ai_agent_app(&server, &admin, None).await;
+    suggestions_off(&server, &admin).await;
+    // The group DEVELOPER with its shared workspace on (as RAST 0.9.24
+    // keeps it: groups.workspace_share_id, Read & Write for members).
+    let (status, _, share) = server
+        .request(
+            "POST",
+            "/api/shares",
+            Some(json!({"name": "DEVELOPER"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{share}");
+    let (status, _, group) = server
+        .request(
+            "POST",
+            "/api/groups",
+            Some(json!({"name": "DEVELOPER", "members": [alice_id, bob_id], "folderRules": [{"shareName": "DEVELOPER", "rule": "write"}]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{group}");
+    let group_id = group["id"].as_i64().unwrap();
+    sqlx::raw_sql("ALTER TABLE groups ADD COLUMN workspace_share_id TEXT")
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE groups SET workspace_share_id = ? WHERE id = ?")
+        .bind(share["id"].as_str().unwrap())
+        .bind(group_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+
+    let (addr, log) = fake_provider();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/ai/providers",
+            Some(json!({"kind": "custom", "name": "Local", "baseUrl": format!("http://{addr}/v1"), "apiKey": "sk-test-secret-1234", "models": ["tools"]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let provider_id = body["provider"]["id"].as_str().unwrap().to_string();
+
+    // Members see the space; others none.
+    let (_, _, body) = server
+        .request("GET", "/api/ai/spaces", None, bob.headers())
+        .await;
+    assert_eq!(
+        body["spaces"],
+        json!([{"groupId": group_id, "name": "DEVELOPER", "folder": "/shared/DEVELOPER"}])
+    );
+    let (_, _, body) = server
+        .request("GET", "/api/ai/spaces", None, carol.headers())
+        .await;
+    assert_eq!(body["spaces"], json!([]));
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/ai/conversations",
+            Some(json!({"providerId": provider_id, "model": "tools", "groupId": group_id})),
+            carol.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "only members start one");
+
+    // Alice starts the group's chat; Bob lists it in the space, not as his own.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/ai/conversations",
+            Some(json!({"providerId": provider_id, "model": "tools", "groupId": group_id})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let chat = body["conversation"]["id"].as_str().unwrap().to_string();
+    assert_eq!(body["conversation"]["groupId"], group_id);
+    let list = |session: &Session, query: &'static str| {
+        let headers = session.headers();
+        let server = &server;
+        async move {
+            let (status, _, body) = server
+                .request(
+                    "GET",
+                    &format!("/api/ai/conversations{query}"),
+                    None,
+                    headers,
+                )
+                .await;
+            (status, body)
+        }
+    };
+    let (_, body) = list(&bob, "").await;
+    assert_eq!(body["items"], json!([]), "a group's chat is not Bob's own");
+    let (_, body) = list(&alice, "").await;
+    assert_eq!(body["items"], json!([]), "nor Alice's");
+    let in_space: &'static str = Box::leak(format!("?groupId={group_id}").into_boxed_str());
+    let (_, body) = list(&bob, in_space).await;
+    assert_eq!(body["items"][0]["id"], chat.as_str());
+    let (status, _) = list(&carol, in_space).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = server
+        .request(
+            "GET",
+            &format!("/api/ai/conversations/{chat}"),
+            None,
+            carol.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Bob asks; it waits for him alone; the file lands in the group's folder.
+    let mut events = server.state.events.subscribe();
+    let reply = ai_say(&server, &bob, &chat, "a relative note").await;
+    assert_eq!(reply["status"], "waiting", "{reply}");
+    let call = ai_tools(&reply)[0]["id"].as_str().unwrap().to_string();
+    let decide = format!("/api/ai/conversations/{chat}/tools/{call}");
+    let (status, _, _) = server
+        .request(
+            "POST",
+            &decide,
+            Some(json!({"decision": "allow"})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "Bob asked: his to answer");
+    let (status, _, body) = server
+        .request(
+            "POST",
+            &decide,
+            Some(json!({"decision": "allow"})),
+            bob.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let done = ai_finished(&server, &bob, &chat).await;
+    let reply = done["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        ai_tools(&reply)[0]["output"],
+        "Created /shared/DEVELOPER/plan.md (8 B).",
+        "{reply}"
+    );
+    let (status, _, body) = server
+        .request(
+            "GET",
+            "/api/files/text?path=/shared/DEVELOPER/plan.md",
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["content"], "Step one");
+    {
+        let requests = log.lock().unwrap();
+        let system = requests.last().unwrap().2["messages"][0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            system.contains("# Group chat") && system.contains("the DEVELOPER group"),
+            "{system}"
+        );
+        assert!(system.contains("from bob"), "{system}");
+    }
+    let mut heard = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if event.kind == "ai.message" {
+            heard.push(event.scope.clone());
+        }
+    }
+    assert!(!heard.is_empty());
+    for scope in &heard {
+        match scope {
+            EventScope::Users(ids) => {
+                let mut ids = ids.clone();
+                ids.sort();
+                assert_eq!(ids, vec![alice_id, bob_id], "every member hears it");
+            }
+            other => panic!("a group chat's event went to {other:?}"),
+        }
+    }
+
+    // Alice opens it: both senders, the members, hers to write in.
+    let (status, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/ai/conversations/{chat}"),
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["readOnly"], false);
+    assert_eq!(body["space"]["name"], "DEVELOPER");
+    assert_eq!(body["members"].as_array().unwrap().len(), 2);
+    assert_eq!(body["messages"][0]["userId"], bob_id);
+
+    // The group's memory: saved in its chat, every member's, nobody's own.
+    let _ = ai_say(&server, &alice, &chat, "remember that we ship on Fridays").await;
+    let memory_of = |session: &Session, query: &'static str| {
+        let headers = session.headers();
+        let server = &server;
+        async move {
+            let (status, _, body) = server
+                .request("GET", &format!("/api/ai/memory{query}"), None, headers)
+                .await;
+            (status, body)
+        }
+    };
+    let (status, body) = memory_of(&bob, in_space).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 1, "{body}");
+    let (_, body) = memory_of(&alice, "").await;
+    assert_eq!(body["items"], json!([]), "not Alice's own memory");
+    let (status, _) = memory_of(&carol, in_space).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The agent looks up the group's earlier chats from a group chat; from
+    // Bob's own chats it finds his only.
+    let start = |group: Option<i64>| {
+        let headers = bob.headers_with_csrf();
+        let server = &server;
+        let provider_id = provider_id.clone();
+        async move {
+            let mut body = json!({"providerId": provider_id, "model": "tools"});
+            if let Some(group) = group {
+                body["groupId"] = json!(group);
+            }
+            let (status, _, body) = server
+                .request("POST", "/api/ai/conversations", Some(body), headers)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["conversation"]["id"].as_str().unwrap().to_string()
+        }
+    };
+    let second = start(Some(group_id)).await;
+    let reply = ai_say(&server, &bob, &second, "what did we do in an earlier chat").await;
+    let calls = ai_tools(&reply);
+    assert_eq!(calls[0]["name"], "search_chats", "{reply}");
+    let found = calls[0]["output"].as_str().unwrap_or_default();
+    assert!(found.contains(&format!("id {chat}")), "{found}");
+    let own = start(None).await;
+    let reply = ai_say(&server, &bob, &own, "what did we do in an earlier chat").await;
+    let found = ai_tools(&reply)[0]["output"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!found.contains(&format!("id {chat}")), "{found}");
+
+    // Whoever started it deletes it (or an administrator), not every member.
+    let (status, _, _) = server
+        .request(
+            "DELETE",
+            &format!("/api/ai/conversations/{chat}"),
+            None,
+            bob.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = server
+        .request(
+            "DELETE",
+            &format!("/api/ai/conversations/{chat}"),
+            None,
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
 }
