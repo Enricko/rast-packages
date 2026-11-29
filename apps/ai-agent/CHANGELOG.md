@@ -13,6 +13,7 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 - **Live Harness Views (`Chat | Trajectory | Statistics`):** Added a real-time header switcher with Trajectory and Statistics views (`ui/harness-views.ts`), live Team/Subagents/Jobs header pills and dropdown popovers, and a dedicated Subagent side-panel inspector (`SubagentPanelView`).
 
 ### Changed
+- **A tidier chat header:** one **Agents** button (the chat's subagent count, its background-job count, and a dot while one works) opens one list with the chat's subagents, its background jobs and the Main Agents, in place of the three Team / Subagents / Jobs pills. The activity strip above the message box is removed (the Agents list and the side panel show the same). Subagent cards use icon buttons with tooltips, and the chat list marks subagents and running jobs with an icon and a number.
 - **Terminal Background Job Output:** `ai.job` events now include full output automatically when a background job reaches a terminal state (`done`, `error`, or `stopped`).
 
 ## [1.13.0] — 2026-11-29

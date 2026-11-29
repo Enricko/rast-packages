@@ -114,24 +114,24 @@ function renderSubagentItem(
     h(
       "button",
       {
-        class: "btn btn-ghost btn-sm",
+        class: "btn btn-ghost btn-icon btn-sm",
         type: "button",
-        title: "Watch live stream & messages in the side panel",
+        title: "Inspect in the side panel",
+        ariaLabel: "Inspect in the side panel",
         onClick: () => cb.onInspectSubagent(sub),
       },
-      iconSvg("eye", 12),
-      h("span", {}, "Inspect"),
+      iconSvg("eye", 14),
     ),
     h(
       "button",
       {
-        class: "btn btn-ghost btn-sm",
+        class: "btn btn-ghost btn-icon btn-sm",
         type: "button",
-        title: "Open as full conversation",
+        title: "Open as a chat",
+        ariaLabel: "Open as a chat",
         onClick: () => cb.onOpenSubagent(sub.conversationId),
       },
-      iconSvg("external", 12),
-      h("span", {}, "Chat"),
+      iconSvg("external", 14),
     ),
   ];
   if (!readOnly && isAdmin && !isMain) {
@@ -139,13 +139,13 @@ function renderSubagentItem(
       h(
         "button",
         {
-          class: "btn btn-ghost btn-sm ai-promote-btn",
+          class: "btn btn-ghost btn-icon btn-sm ai-promote-btn",
           type: "button",
-          title: "Save this temporary subagent to Main Agents for use in other conversations",
+          title: "Save to Main Agents",
+          ariaLabel: "Save to Main Agents",
           onClick: () => cb.onPromoteSubagent(sub),
         },
-        iconSvg("plus", 12),
-        h("span", {}, "Save to Main"),
+        iconSvg("plus", 14),
       ),
     );
   }
@@ -154,9 +154,10 @@ function renderSubagentItem(
       h(
         "button",
         {
-          class: "btn btn-ghost btn-sm",
+          class: "btn btn-ghost btn-icon btn-sm",
           type: "button",
-          title: "Send a follow-up message to this subagent",
+          title: "Message",
+          ariaLabel: "Message",
           onClick: async () => {
             const msg = await promptDialog({
               title: `Message ${sub.name}`,
@@ -167,8 +168,7 @@ function renderSubagentItem(
             if (msg && msg.trim()) cb.onMessageSubagent(sub.id, msg.trim());
           },
         },
-        iconSvg("compose", 12),
-        h("span", {}, "Message"),
+        iconSvg("compose", 14),
       ),
     );
   }
@@ -177,13 +177,13 @@ function renderSubagentItem(
       h(
         "button",
         {
-          class: "btn btn-ghost btn-sm ai-act-stop",
+          class: "btn btn-ghost btn-icon btn-sm ai-act-stop",
           type: "button",
-          title: "Stop this subagent",
+          title: "Stop",
+          ariaLabel: "Stop",
           onClick: () => cb.onStopSubagent(sub.id),
         },
-        iconSvg("stop", 12),
-        h("span", {}, "Stop"),
+        iconSvg("stop", 14),
       ),
     );
   }
@@ -559,7 +559,7 @@ export function openPromoteSubagentModal(
 }
 
 export interface HarnessHeader {
-  /** Inline harness chips placed inside `.ai-head` (Agent team, N subagents, N background jobs). */
+  /** The Agents button placed inside `.ai-head`. */
   pills: HTMLElement;
   /** Sub-navigation tab bar placed directly beneath `.ai-head` (Chat | Trajectory | Statistics). */
   subnav: HTMLElement;
@@ -576,7 +576,14 @@ export interface HarnessHeader {
   dispose(): void;
 }
 
-/** DeepSeek Harness-style top pills (`Agent team`, `N subagents ⌄`, `N background jobs ⌄`) + `Chat | Trajectory | Statistics` tabs. */
+function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
+
+/** One quiet `Agents` button in the chat's header (a count of the chat's
+ * subagents and background jobs, a dot while one works) opening one list:
+ * this chat's subagents, its background jobs and the Main Agents; plus the
+ * `Chat | Trajectory | Statistics` tabs. */
 export function createHarnessHeader(
   ctx: AppContext,
   cb: ActivityCallbacks & { onTabChange(tab: HarnessTab): void },
@@ -591,42 +598,23 @@ export function createHarnessHeader(
     isAdmin: false,
   };
 
-  let openKind: "team" | "subagents" | "jobs" | null = null;
   let activePopover: Popover | null = null;
   let popoverBody: HTMLElement | null = null;
   const expandedJobs = new Set<string>();
 
-  const teamDot = h("span", { class: "ai-pill-dot hidden" });
-  const teamLabel = h("span", {}, "Agent team");
-  const teamBtn = h(
+  const dot = h("span", { class: "ai-pill-dot hidden" });
+  const subCount = h("span", { class: "ai-pill-count hidden" });
+  const jobPart = h("span", { class: "ai-pill-jobs hidden" });
+  const agentsBtn = h(
     "button",
-    { class: "ai-harness-pill", type: "button", title: "Main Agents & temporary subagent team" },
+    { class: "ai-harness-pill", type: "button", title: "Agents in this chat", ariaLabel: "Agents" },
     iconSvg("users", 14),
-    teamDot,
-    teamLabel,
+    h("span", { class: "ai-pill-label" }, "Agents"),
+    subCount,
+    jobPart,
+    dot,
   );
-
-  const subDot = h("span", { class: "ai-pill-dot hidden" });
-  const subLabel = h("span", {}, "0 subagents");
-  const subBtn = h(
-    "button",
-    { class: "ai-harness-pill", type: "button", title: "Live subagents in this conversation" },
-    subDot,
-    subLabel,
-    iconSvg("chevronDown", 12),
-  );
-
-  const jobDot = h("span", { class: "ai-pill-dot hidden" });
-  const jobLabel = h("span", {}, "0 background jobs");
-  const jobBtn = h(
-    "button",
-    { class: "ai-harness-pill", type: "button", title: "Live background jobs in this conversation" },
-    jobDot,
-    jobLabel,
-    iconSvg("chevronDown", 12),
-  );
-
-  const pills = h("div", { class: "ai-harness-pills" }, teamBtn, subBtn, jobBtn);
+  const pills = h("div", { class: "ai-harness-pills" }, agentsBtn);
 
   // Sub-navigation tab bar: Chat | Trajectory | Statistics
   const tabButtons = new Map<HarnessTab, HTMLButtonElement>();
@@ -666,100 +654,64 @@ export function createHarnessHeader(
   }
 
   function renderPopoverContent(): void {
-    if (!popoverBody || !openKind) return;
+    if (!popoverBody) return;
     const { subagents, jobs, mainAgents, readOnly, isAdmin, hasConversation } = state;
+    const canSpawn = hasConversation && !readOnly;
 
-    if (openKind === "team") {
-      const tempSubs = subagents.filter((s) => !isMainSubagent(s));
-      const mainNodes = mainAgents.length
-        ? mainAgents.map((a) =>
-            h(
-              "div",
-              { class: "ai-pop-row" },
-              h(
-                "div",
-                { class: "ai-pop-row-text" },
-                h("div", { class: "ai-pop-row-head" }, h("strong", {}, a.name), h("span", { class: "ai-kind-pill is-main" }, "Main")),
-                h("div", { class: "small muted ai-pop-sub" }, [a.model, a.description].filter(Boolean).join(" · ") || "Reusable Main Agent"),
-              ),
-              hasConversation && !readOnly
-                ? h(
-                    "button",
-                    {
-                      class: "btn btn-sm",
-                      type: "button",
-                      onClick: () => {
-                        activePopover?.close();
-                        cb.onSpawnSubagent({ mode: "main", agentId: a.id });
-                      },
-                    },
-                    iconSvg("play", 11),
-                    h("span", {}, "Run"),
-                  )
-                : null,
-            ),
-          )
-        : [h("p", { class: "small muted ai-pop-empty" }, "No Main Agents configured yet. Promote any temporary subagent or add one in Settings.")];
-
-      const tempNodes = tempSubs.length
-        ? tempSubs.map((s) =>
-            h(
-              "div",
-              { class: "ai-pop-row" },
-              h(
-                "div",
-                { class: "ai-pop-row-text" },
-                h(
-                  "div",
-                  { class: "ai-pop-row-head" },
-                  h("span", { class: `ai-act-dot ${statusTone(s.status)}` }),
-                  h("strong", {}, s.name),
-                  h("span", { class: "ai-kind-pill is-temp" }, "Temp"),
-                ),
-                h("div", { class: "small muted ai-pop-sub" }, s.task || s.preview || statusLabel(s.status)),
-              ),
-              h(
-                "div",
-                { class: "ai-pop-row-actions" },
-                h(
-                  "button",
-                  {
-                    class: "btn btn-ghost btn-sm",
-                    type: "button",
-                    onClick: () => {
-                      activePopover?.close();
-                      cb.onInspectSubagent(s);
-                    },
-                  },
-                  "Inspect",
-                ),
-                !readOnly && isAdmin
-                  ? h(
-                      "button",
-                      {
-                        class: "btn btn-sm ai-promote-btn",
-                        type: "button",
-                        title: "Save to Main Agents for all conversations",
-                        onClick: () => {
-                          activePopover?.close();
-                          cb.onPromoteSubagent(s);
-                        },
-                      },
-                      iconSvg("plus", 11),
-                      h("span", {}, "Main"),
-                    )
-                  : null,
-              ),
-            ),
-          )
-        : [h("p", { class: "small muted ai-pop-empty" }, "No temporary subagents in this chat yet.")];
-
-      popoverBody.replaceChildren(
+    const mainRows = mainAgents.map((a) =>
+      h(
+        "div",
+        { class: "ai-pop-row" },
         h(
           "div",
-          { class: "ai-pop-header" },
-          h("strong", {}, "Agent Team"),
-          hasConversation && !readOnly
+          { class: "ai-pop-row-text" },
+          h("div", { class: "ai-pop-row-head" }, h("strong", {}, a.name)),
+          h("div", { class: "small muted ai-pop-sub" }, [a.model, a.description].filter(Boolean).join(" · ") || "Main Agent"),
+        ),
+        canSpawn
+          ? h(
+              "button",
+              {
+                class: "btn btn-sm",
+                type: "button",
+                title: `Start ${a.name} in this chat`,
+                onClick: () => {
+                  activePopover?.close();
+                  cb.onSpawnSubagent({ mode: "main", agentId: a.id });
+                },
+              },
+              iconSvg("play", 11),
+              h("span", {}, "Run"),
+            )
+          : null,
+      ),
+    );
+
+    popoverBody.replaceChildren(
+      h(
+        "div",
+        { class: "ai-pop-header" },
+        h("strong", {}, "Agents"),
+        h(
+          "div",
+          { class: "ai-pop-head-actions" },
+          subagents.length + jobs.length > 0
+            ? h(
+                "button",
+                {
+                  class: "btn btn-ghost btn-sm",
+                  type: "button",
+                  title: "Follow them in the side panel",
+                  onClick: () => {
+                    activePopover?.close();
+                    cb.onOpenPanel();
+                  },
+                },
+                iconSvg("layers", 12),
+                h("span", {}, "Side panel"),
+              )
+            : null,
+          canSpawn
             ? h(
                 "button",
                 {
@@ -775,98 +727,39 @@ export function createHarnessHeader(
               )
             : null,
         ),
-        h("div", { class: "ai-pop-section" }, `Main Agents (${mainAgents.length})`),
-        ...mainNodes,
-        h("div", { class: "ai-pop-section" }, `Temporary Subagents in this chat (${tempSubs.length})`),
-        ...tempNodes,
-      );
-    } else if (openKind === "subagents") {
-      const items = subagents.length
-        ? subagents.map((s) => renderSubagentItem(s, readOnly, isAdmin, cb))
-        : [h("p", { class: "small muted ai-pop-empty" }, "No subagents spawned in this conversation yet.")];
-
-      popoverBody.replaceChildren(
-        h(
-          "div",
-          { class: "ai-pop-header" },
-          h("strong", {}, `Subagents (${subagents.length})`),
-          h(
-            "div",
-            { class: "ai-pop-head-actions" },
+      ),
+      h("div", { class: "ai-pop-section" }, subagents.length ? `In this chat · ${subagents.length}` : "In this chat"),
+      subagents.length
+        ? h("div", { class: "ai-pop-cards" }, ...subagents.map((s) => renderSubagentItem(s, readOnly, isAdmin, cb)))
+        : h("p", { class: "small muted ai-pop-empty" }, "Subagents the agent or you start in this chat show here."),
+      ...(jobs.length
+        ? [
+            h("div", { class: "ai-pop-section" }, `Background jobs · ${jobs.length}`),
             h(
-              "button",
-              {
-                class: "btn btn-ghost btn-sm",
-                type: "button",
-                onClick: () => {
-                  activePopover?.close();
-                  cb.onOpenPanel();
-                },
-              },
-              iconSvg("layers", 12),
-              h("span", {}, "Open panel"),
+              "div",
+              { class: "ai-pop-cards" },
+              ...jobs.map((j) => renderJobItem(j, readOnly, cb, expandedJobs, () => renderPopoverContent())),
             ),
-            hasConversation && !readOnly
-              ? h(
-                  "button",
-                  {
-                    class: "btn btn-primary btn-sm",
-                    type: "button",
-                    onClick: () => {
-                      activePopover?.close();
-                      cb.onSpawnSubagent();
-                    },
-                  },
-                  iconSvg("plus", 12),
-                  h("span", {}, "Spawn"),
-                )
-              : null,
-          ),
-        ),
-        h("div", { class: "ai-pop-cards" }, ...items),
-      );
-    } else if (openKind === "jobs") {
-      const items = jobs.length
-        ? jobs.map((j) => renderJobItem(j, readOnly, cb, expandedJobs, () => renderPopoverContent()))
-        : [h("p", { class: "small muted ai-pop-empty" }, "No background jobs in this conversation yet.")];
-
-      popoverBody.replaceChildren(
-        h(
-          "div",
-          { class: "ai-pop-header" },
-          h("strong", {}, `Background Jobs (${jobs.length})`),
-          h(
-            "button",
-            {
-              class: "btn btn-ghost btn-sm",
-              type: "button",
-              onClick: () => {
-                activePopover?.close();
-                cb.onOpenPanel();
-              },
-            },
-            iconSvg("layers", 12),
-            h("span", {}, "Open panel"),
-          ),
-        ),
-        h("div", { class: "ai-pop-cards" }, ...items),
-      );
-    }
+          ]
+        : []),
+      h("div", { class: "ai-pop-section" }, mainAgents.length ? `Main Agents · ${mainAgents.length}` : "Main Agents"),
+      ...(mainRows.length
+        ? mainRows
+        : [h("p", { class: "small muted ai-pop-empty" }, "Save a subagent to Main Agents, or add one in Settings, to run it in any chat.")]),
+    );
     activePopover?.place();
   }
 
-  function toggleDropdown(kind: "team" | "subagents" | "jobs", anchor: HTMLElement): void {
-    if (openKind === kind && activePopover) {
+  function toggle(): void {
+    if (activePopover) {
       activePopover.close();
       return;
     }
-    openKind = kind;
     popoverBody = h("div", { class: "ai-harness-pop-body" });
-    activePopover = openPopover(ctx.root, anchor, popoverBody, {
-      className: `ai-harness-popover is-${kind}`,
-      label: kind === "team" ? "Agent team" : kind === "subagents" ? "Subagents" : "Background jobs",
+    activePopover = openPopover(ctx.root, agentsBtn, popoverBody, {
+      className: "ai-harness-popover",
+      label: "Agents",
       onClose: () => {
-        openKind = null;
         activePopover = null;
         popoverBody = null;
       },
@@ -874,41 +767,31 @@ export function createHarnessHeader(
     renderPopoverContent();
   }
 
-  teamBtn.addEventListener("click", () => toggleDropdown("team", teamBtn));
-  subBtn.addEventListener("click", () => toggleDropdown("subagents", subBtn));
-  jobBtn.addEventListener("click", () => toggleDropdown("jobs", jobBtn));
+  agentsBtn.addEventListener("click", () => toggle());
 
-  // Keep open popovers ticking in real time for elapsed timers!
+  // Keep the open list ticking while something works (elapsed times).
   const timer = window.setInterval(() => {
-    if (!openKind) return;
-    const anyLive =
-      state.subagents.some((s) => s.running) || state.jobs.some((j) => j.status === "running");
-    if (anyLive) renderPopoverContent();
+    if (!activePopover) return;
+    if (state.subagents.some((s) => s.running) || state.jobs.some((j) => j.status === "running")) renderPopoverContent();
   }, 1000);
 
   function renderPills(): void {
     const { subagents, jobs, hasConversation } = state;
     const runningSubs = subagents.filter((s) => s.running).length;
     const runningJobs = jobs.filter((j) => j.status === "running").length;
+    const live = runningSubs + runningJobs > 0;
 
-    teamDot.classList.toggle("hidden", runningSubs === 0);
-    teamBtn.classList.toggle("is-live", runningSubs > 0);
+    subCount.textContent = String(subagents.length);
+    subCount.classList.toggle("hidden", subagents.length === 0);
+    jobPart.replaceChildren(iconSvg("terminal", 12), h("span", {}, String(jobs.length)));
+    jobPart.classList.toggle("hidden", jobs.length === 0);
+    dot.classList.toggle("hidden", !live);
+    agentsBtn.classList.toggle("is-live", live);
 
-    subLabel.textContent =
-      runningSubs > 0
-        ? `${runningSubs}/${subagents.length} subagent${subagents.length === 1 ? "" : "s"}`
-        : `${subagents.length} subagent${subagents.length === 1 ? "" : "s"}`;
-    subDot.classList.toggle("hidden", runningSubs === 0);
-    subBtn.classList.toggle("is-live", runningSubs > 0);
-    subBtn.classList.toggle("hidden", !hasConversation && subagents.length === 0);
-
-    jobLabel.textContent =
-      runningJobs > 0
-        ? `${runningJobs}/${jobs.length} background job${jobs.length === 1 ? "" : "s"}`
-        : `${jobs.length} background job${jobs.length === 1 ? "" : "s"}`;
-    jobDot.classList.toggle("hidden", runningJobs === 0);
-    jobBtn.classList.toggle("is-live", runningJobs > 0);
-    jobBtn.classList.toggle("hidden", !hasConversation && jobs.length === 0);
+    const parts: string[] = [];
+    if (subagents.length) parts.push(runningSubs ? `${runningSubs} of ${plural(subagents.length, "subagent")} working` : plural(subagents.length, "subagent"));
+    if (jobs.length) parts.push(runningJobs ? `${runningJobs} of ${plural(jobs.length, "background job")} running` : plural(jobs.length, "background job"));
+    agentsBtn.title = parts.length ? `Agents: ${parts.join(", ")}` : "Agents";
 
     subnav.classList.toggle("hidden", !hasConversation);
   }
@@ -923,119 +806,11 @@ export function createHarnessHeader(
     update(next) {
       state = next;
       renderPills();
-      if (openKind) renderPopoverContent();
+      if (activePopover) renderPopoverContent();
     },
     dispose() {
       window.clearInterval(timer);
       activePopover?.close();
-    },
-  };
-}
-
-export interface ActivityStrip {
-  el: HTMLElement;
-  update(subagents: SubagentSummary[], jobs: BackgroundJob[], readOnly: boolean, isAdmin: boolean): void;
-  dispose(): void;
-}
-
-/** Compact live collapsible strip above the composer whenever subagents or background jobs exist. */
-export function createActivityStrip(cb: ActivityCallbacks): ActivityStrip {
-  let subagents: SubagentSummary[] = [];
-  let jobs: BackgroundJob[] = [];
-  let readOnly = false;
-  let isAdmin = false;
-  let expanded = false;
-  let userToggled = false;
-  const expandedJobs = new Set<string>();
-
-  const summaryEl = h("span", { class: "ai-act-summary" });
-  const toggleIcon = h("span", { class: "ai-act-chev" }, iconSvg("chevronRight", 13));
-  const toggleBtn = h(
-    "button",
-    {
-      class: "ai-act-bar-toggle",
-      type: "button",
-      onClick: () => {
-        userToggled = true;
-        expanded = !expanded;
-        render();
-      },
-    },
-    iconSvg("activity", 14),
-    summaryEl,
-    toggleIcon,
-  );
-  const panelBtn = h(
-    "button",
-    {
-      class: "btn btn-ghost btn-sm",
-      type: "button",
-      title: "Open live Agents & Jobs monitor in the side panel",
-      onClick: () => cb.onOpenPanel(),
-    },
-    iconSvg("layers", 13),
-    h("span", {}, "Live panel"),
-  );
-  const bar = h("div", { class: "ai-act-bar" }, toggleBtn, panelBtn);
-  const body = h("div", { class: "ai-act-list" });
-  const el = h("section", { class: "ai-activity hidden", ariaLabel: "Subagents and background processes" }, bar, body);
-
-  const timer = window.setInterval(() => {
-    const anyRunning = subagents.some((s) => s.running) || jobs.some((j) => j.status === "running");
-    if (anyRunning && !el.classList.contains("hidden")) render();
-  }, 1000);
-
-  function render(): void {
-    const total = subagents.length + jobs.length;
-    el.classList.toggle("hidden", total === 0);
-    if (total === 0) return;
-
-    const runningAgents = subagents.filter((s) => s.running).length;
-    const runningJobs = jobs.filter((j) => j.status === "running").length;
-    const isLive = runningAgents + runningJobs > 0;
-    if (!userToggled) expanded = isLive;
-
-    const parts: string[] = [];
-    if (subagents.length > 0) {
-      parts.push(
-        runningAgents > 0
-          ? `${runningAgents}/${subagents.length} subagent${subagents.length === 1 ? "" : "s"} running`
-          : `${subagents.length} subagent${subagents.length === 1 ? "" : "s"}`,
-      );
-    }
-    if (jobs.length > 0) {
-      parts.push(
-        runningJobs > 0
-          ? `${runningJobs}/${jobs.length} background job${jobs.length === 1 ? "" : "s"} running`
-          : `${jobs.length} background job${jobs.length === 1 ? "" : "s"}`,
-      );
-    }
-    summaryEl.textContent = parts.join(" · ");
-    el.classList.toggle("is-live", isLive);
-    el.classList.toggle("is-collapsed", !expanded);
-    toggleIcon.replaceChildren(iconSvg(expanded ? "chevronDown" : "chevronRight", 13));
-
-    if (!expanded) {
-      body.replaceChildren();
-      return;
-    }
-    const items: HTMLElement[] = [];
-    for (const sub of subagents) items.push(renderSubagentItem(sub, readOnly, isAdmin, cb));
-    for (const job of jobs) items.push(renderJobItem(job, readOnly, cb, expandedJobs, () => render()));
-    body.replaceChildren(...items);
-  }
-
-  return {
-    el,
-    update(nextSubs, nextJobs, ro, admin) {
-      subagents = nextSubs;
-      jobs = nextJobs;
-      readOnly = ro;
-      isAdmin = admin;
-      render();
-    },
-    dispose() {
-      window.clearInterval(timer);
     },
   };
 }

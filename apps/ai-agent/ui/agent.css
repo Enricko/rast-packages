@@ -5164,6 +5164,16 @@ button.ai-artifact-card:hover {
   flex-shrink: 0;
 }
 
+.ai-list-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.ai-list-pill svg {
+  opacity: 0.85;
+}
+
 .ai-list-pill.is-running {
   background: color-mix(in srgb, var(--accent) 20%, transparent);
   color: var(--accent);
@@ -5319,54 +5329,11 @@ button.ai-artifact-card:hover {
   text-overflow: ellipsis;
 }
 
-.ai-activity {
-  margin: 0 auto 6px;
-  width: min(100% - 24px, 820px);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--surface, var(--bg));
-  overflow: hidden;
-}
 
-.ai-activity.is-live {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
-}
 
-.ai-act-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
-  background: rgba(127, 127, 127, 0.06);
-}
 
-.ai-act-bar-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  border: 0;
-  background: transparent;
-  color: var(--text);
-  font-size: 12.5px;
-  font-weight: 600;
-  cursor: pointer;
-  padding: 2px 4px;
-}
 
-.ai-act-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
-  max-height: 220px;
-  overflow-y: auto;
-  border-top: 1px solid var(--border);
-}
 
-.ai-activity.is-collapsed .ai-act-list {
-  display: none;
-}
 
 .ai-act-card {
   display: flex;
@@ -5555,8 +5522,7 @@ button.ai-artifact-card:hover {
    DeepSeek Harness Header Pills, Sub-Navigation, Live Views & Modals
    ------------------------------------------------------------------------ */
 
-.ai-composer.is-tab-hidden,
-.ai-activity.is-tab-hidden {
+.ai-composer.is-tab-hidden {
   display: none !important;
 }
 
@@ -5590,6 +5556,27 @@ button.ai-artifact-card:hover {
 .ai-harness-pill[aria-expanded="true"] {
   background: color-mix(in srgb, var(--text) 7%, transparent);
   color: var(--text);
+}
+
+/* The Agents button's counts: subagents, then background jobs. */
+.ai-pill-count {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+}
+
+.ai-pill-jobs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11.5px;
 }
 
 .ai-harness-pill.is-live {
@@ -6192,7 +6179,7 @@ button.ai-artifact-card:hover {
 }
 
 @container win (max-width: 720px) {
-  .ai-harness-pills {
+  .ai-pill-label {
     display: none;
   }
 }

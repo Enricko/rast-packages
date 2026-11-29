@@ -16,7 +16,6 @@ import { confirmDialog, contextMenu, copyText, dialogOpen, errorMessage, promptD
 import { agentAvatar, providerMark } from "./marks";
 import {
   createActivityPanelView,
-  createActivityStrip,
   createArtifactsHub,
   createHarnessHeader,
   createSubagentPanelView,
@@ -583,7 +582,6 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     const isChat = tab === "chat";
     scrollArea.classList.toggle("hidden", !isChat);
     composer.classList.toggle("is-tab-hidden", !isChat);
-    activityStrip.el.classList.toggle("is-tab-hidden", !isChat);
     trajectoryView.el.classList.toggle("hidden", tab !== "trajectory");
     statisticsView.el.classList.toggle("hidden", tab !== "statistics");
     if (tab === "trajectory") trajectoryView.update(current, isAdmin);
@@ -597,7 +595,6 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   headPillsSlot.replaceWith(harnessHeader.pills);
   const trajectoryView = createTrajectoryView(activityCallbacks);
   const statisticsView = createStatisticsView();
-  const activityStrip = createActivityStrip(activityCallbacks);
   const main = h(
     "section",
     { class: "ai-main" },
@@ -607,7 +604,6 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     scrollArea,
     trajectoryView.el,
     statisticsView.el,
-    activityStrip.el,
     composer,
     dropHint,
   );
@@ -717,7 +713,6 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       readOnly: ro,
       isAdmin,
     });
-    activityStrip.update(subs, jobs, ro, isAdmin);
     const view = panel.get("activity") as ActivityPanelView | undefined;
     if (view) view.update(subs, jobs, mainAgents, ro, isAdmin);
     for (const sub of subs) {
@@ -1677,13 +1672,28 @@ function mountAgentApp(ctx: AppContext): AppInstance {
         const expanded = expandedParents.has(item.id) || isSubOpen || activeSubs > 0;
 
         const badges: Array<HTMLElement | null> = [];
-        if (activeSubs > 0) {
-          badges.push(h("span", { class: "ai-list-pill is-running", title: `${activeSubs} subagent(s) running` }, `${activeSubs} ag`));
-        } else if (hasSubs) {
-          badges.push(h("span", { class: "ai-list-pill", title: `${subs.length} subagent(s)` }, `${subs.length} ag`));
+        if (hasSubs) {
+          badges.push(
+            h(
+              "span",
+              {
+                class: activeSubs > 0 ? "ai-list-pill is-running" : "ai-list-pill",
+                title: activeSubs > 0 ? `${activeSubs} of ${subs.length} subagents working` : `${subs.length} subagent${subs.length === 1 ? "" : "s"}`,
+              },
+              iconSvg("users", 11),
+              String(subs.length),
+            ),
+          );
         }
         if (activeJobs > 0) {
-          badges.push(h("span", { class: "ai-list-pill is-running", title: `${activeJobs} background process(es) running` }, `${activeJobs} bg`));
+          badges.push(
+            h(
+              "span",
+              { class: "ai-list-pill is-running", title: `${activeJobs} background job${activeJobs === 1 ? "" : "s"} running` },
+              iconSvg("terminal", 11),
+              String(activeJobs),
+            ),
+          );
         }
 
         const expandBtn = hasSubs
@@ -2869,7 +2879,6 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     quotaRefresh.cancel();
     searchRefresh.cancel();
     if (activityFrame) window.cancelAnimationFrame(activityFrame);
-    activityStrip.dispose();
     harnessHeader.dispose();
     trajectoryView.dispose();
     statisticsView.dispose();

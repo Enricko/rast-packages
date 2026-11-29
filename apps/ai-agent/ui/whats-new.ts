@@ -16,7 +16,7 @@ export const WHATS_NEW: Release[] = [
     items: [
       "Main vs. Temporary Subagents & Promotion: spawn either a configured Main Agent or a Temporary ad-hoc specialist with custom instructions, and promote any temporary subagent into a permanent Main Agent.",
       "Spawn Subagents from the UI: launch Main or Temporary subagents directly from any chat and inspect live messages, artifacts, and controls in the dedicated Subagent side panel.",
-      "Live Trajectory & Statistics views: switch between Chat, Trajectory, and Statistics in the header with live Team, Subagents, and Jobs dropdown pills.",
+      "Live Trajectory & Statistics views: switch between Chat, Trajectory, and Statistics under the chat's title. The Agents button beside it lists the chat's subagents, background jobs and Main Agents.",
     ],
   },
   {
