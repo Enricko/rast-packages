@@ -1514,6 +1514,22 @@ function mountAgentApp(ctx: AppContext): AppInstance {
         : ["search", "Find a file", "Find the files in my folders whose name mentions \"invoice\"."],
       ["external", "Read a web page", "Summarize this page for me: https://"],
     ];
+    // Sandbox Studio, for accounts that may open it: an app, or a site
+    // deployed at /app/<name> (the agent asks what it needs first).
+    if (ctx.desktop.apps().some((app) => app.id === "studio")) {
+      suggestions.push(
+        [
+          "studio",
+          "Build an app with Studio",
+          "Build me an app in Sandbox Studio: write its files in a new folder under /projects, create a Studio project for that folder and start its preview. The app: ",
+        ],
+        [
+          "upload",
+          "Build and deploy a site",
+          "Build a website and deploy it: ask me first what you need (its name and address, style, sections), write its files in a new folder under /projects, create a Sandbox Studio project for it, deploy it to /app/<name> and give me its address. The site: ",
+        ],
+      );
+    }
     const orb = h("div", { class: "ai-orb" }, who ? who.picture(60) : agentAvatar("AI", 60));
     return h(
       "div",

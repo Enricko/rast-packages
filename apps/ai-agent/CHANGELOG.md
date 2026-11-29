@@ -30,6 +30,12 @@ to people is also in `ui/whats-new.ts`, shown once per version.
   one choice or by several (choice questions also take an answer of the
   person's own). The chat shows them as a form; the answers (or skipping
   them) are the call's result and the reply goes on.
+- **Two more tiles in a new chat, for administrators:** "Build an app with
+  Studio" and "Build and deploy a site". They fill the message box with a
+  prompt that has the agent write the files in a folder under `/projects`,
+  make a Sandbox Studio project of it (preview, or deploy to
+  `/app/<name>`), and ask first what it needs; the person finishes the
+  sentence with what they want.
 - **What to ask next.** After each finished reply the same model is asked,
   in a short request of its own, for three follow-up prompts; they show as
   buttons under the latest reply, and a click sends one. Counted in usage
