@@ -11,6 +11,17 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.15.0",
+    date: "2026-11-29",
+    items: [
+      "AI Agent remembers you between chats: who you are, how you like to work, your projects and setup. It saves short notes as you chat and reads them at the start of every chat; type /remember to save what matters from a chat.",
+      "Settings → Memory lists what it remembers, with the chat each note came from: add, change or forget a note, or everything. Two switches turn remembering and looking up your earlier chats on or off for your account.",
+      "When you refer to an earlier chat (\"like last time\"), the agent finds and reads it.",
+      "Tool steps take one line each: a click shows what ran and what came back, and three or more steps in a row fold into one line. Steps that need your OK keep their Allow / Deny card.",
+      "Allow everything also covers background processes and the steps of the chat's subagents.",
+    ],
+  },
+  {
     version: "1.14.0",
     date: "2026-11-29",
     items: [
