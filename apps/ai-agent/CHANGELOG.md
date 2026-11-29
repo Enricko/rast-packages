@@ -44,6 +44,17 @@ to people is also in `ui/whats-new.ts`, shown once per version.
   read the memory and leave saving to their chat. A removed account's
   memory goes with it.
 
+### Changed
+- **Tool calls take one line each.** A finished call is a single line:
+  icon, what it did, its argument, a check, and any action (View, Open,
+  Processes). A click opens what ran and what came back; a command opens
+  as a terminal shows it (`$ command`, then its output), with the command
+  written out once. A failed call opens at once with why. Three or more
+  calls in a row with nothing said between them fold into one line
+  ("Ran 3 commands, read a file and opened a page"; "1 failed" in red; while
+  it works, the step it is on), which opens to the calls. Calls that wait
+  for an answer keep their card with Allow / Deny.
+
 ### Fixed
 - **Allow everything covers background processes and subagents.** With
   commands allowed in a chat, `start_background` and `job_kill` run

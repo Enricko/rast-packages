@@ -2112,6 +2112,114 @@ function mountAgentApp(ctx: AppContext): AppInstance {
    * streaming reply redraws only what grew (and a selection in an earlier
    * part survives). */
   const shownParts = new WeakMap<HTMLElement, Map<number, { sig: string; el: HTMLElement }>>();
+  /** A reply's folded runs of calls, by their first call. */
+  const shownGroups = new WeakMap<HTMLElement, Map<string, StepGroup>>();
+  interface StepGroup {
+    el: HTMLDetailsElement;
+    head: HTMLElement;
+    list: HTMLElement;
+    sig: string;
+  }
+  /** Calls in a row, nothing said between them, from this many on, fold
+   * into one line that opens to them. */
+  const FOLD_STEPS = 3;
+  const STEP_WORDS: Record<string, [string, string, string]> = {
+    run_command: ["Ran", "a command", "commands"],
+    start_background: ["Started", "a background process", "background processes"],
+    read_file: ["Read", "a file", "files"],
+    read_server_file: ["Read", "a server file", "server files"],
+    write_file: ["Wrote", "a file", "files"],
+    create_folder: ["Made", "a folder", "folders"],
+    list_files: ["Listed", "a folder", "folders"],
+    list_server_files: ["Listed", "a server folder", "server folders"],
+    search_files: ["Searched", "files", "files"],
+    web_search: ["Searched", "the web", "the web"],
+    fetch_url: ["Opened", "a page", "pages"],
+    browser: ["Took", "a browser step", "browser steps"],
+    use_app: ["Worked", "in an app", "in apps"],
+    search_chats: ["Searched", "earlier chats", "earlier chats"],
+    read_chat: ["Read", "an earlier chat", "earlier chats"],
+    memory: ["Updated", "memory", "memory"],
+  };
+
+  /** "Ran 3 commands, read a file and 2 more steps". */
+  function stepsSummary(names: string[]): string {
+    const counts = new Map<string, number>();
+    for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+    const phrases: string[] = [];
+    let rest = 0;
+    for (const [name, n] of counts) {
+      const words = STEP_WORDS[name];
+      if (!words || phrases.length === 3) {
+        rest += n;
+        continue;
+      }
+      const [verb, one, many] = words;
+      const what = n === 1 ? one : many === one ? many : `${n} ${many}`;
+      phrases.push(`${phrases.length ? verb.toLowerCase() : verb} ${what}`);
+    }
+    if (rest) phrases.push(phrases.length ? `${rest} more step${rest === 1 ? "" : "s"}` : `${rest} step${rest === 1 ? "" : "s"}`);
+    return phrases.length > 1 ? `${phrases.slice(0, -1).join(", ")} and ${phrases[phrases.length - 1]}` : (phrases[0] ?? "");
+  }
+
+  /** Fold each run of FOLD_STEPS or more one-line calls into a group. */
+  function foldSteps(body: HTMLElement, parts: HTMLElement[], opened: Map<string, boolean>): HTMLElement[] {
+    const before = shownGroups.get(body) ?? new Map<string, StepGroup>();
+    const now = new Map<string, StepGroup>();
+    const out: HTMLElement[] = [];
+    for (let i = 0; i < parts.length; ) {
+      if (!parts[i]!.classList.contains("ai-step")) {
+        out.push(parts[i]!);
+        i += 1;
+        continue;
+      }
+      let j = i;
+      while (j < parts.length && parts[j]!.classList.contains("ai-step")) j += 1;
+      const run = parts.slice(i, j);
+      i = j;
+      if (run.length < FOLD_STEPS) {
+        out.push(...run);
+        continue;
+      }
+      const first = run[0]!.dataset.call ?? String(i);
+      const key = `steps:${first}`;
+      const group =
+        before.get(first) ??
+        (() => {
+          const el = h("details", { class: "ai-steps", dataset: { key } }) as HTMLDetailsElement;
+          const head = h("summary", { class: "ai-step-head ai-steps-head" });
+          const list = h("div", { class: "ai-steps-list" });
+          el.append(head, list);
+          return { el, head, list, sig: "" };
+        })();
+      group.el.open = opened.get(key) ?? group.el.open;
+      const names = run.map((step) => step.dataset.name ?? "");
+      const failed = run.filter((step) => step.classList.contains("is-error")).length;
+      const working = run.some((step) => step.classList.contains("is-running") || step.classList.contains("is-allowed"));
+      const sig = `${run.map((step) => step.className).join("|")}`;
+      if (group.sig !== sig) {
+        group.sig = sig;
+        const [icon, tone] = working ? ["refresh", "is-running"] : failed ? ["warning", "is-error"] : ["check", "is-done"];
+        group.el.className = `ai-steps ${tone}`;
+        // While it works: the step it is on.
+        const on = working ? [...run].reverse().find((step) => step.classList.contains("is-running") || step.classList.contains("is-allowed")) : undefined;
+        const onNow = on ? `${on.querySelector(".ai-step-label")?.textContent ?? ""} · ${on.querySelector(".ai-step-arg")?.textContent ?? ""}` : "";
+        group.head.replaceChildren(
+          h("span", { class: "ai-step-icon" }, iconSvg("list", 13)),
+          h("span", { class: "ai-step-label" }, stepsSummary(names)),
+          h("span", { class: "ai-step-arg", title: onNow }, onNow),
+          h("span", { class: "ai-step-state", title: failed ? `${failed} failed` : working ? "Working" : "Done" }, iconSvg(icon, 12), failed ? h("span", {}, `${failed} failed`) : null),
+          h("span", { class: "ai-step-chev", ariaHidden: true }, iconSvg("chevronRight", 12)),
+        );
+      }
+      const same = group.list.children.length === run.length && run.every((step, n) => group.list.children[n] === step);
+      if (!same) group.list.replaceChildren(...run);
+      now.set(first, group);
+      out.push(group.el);
+    }
+    shownGroups.set(body, now);
+    return out;
+  }
 
   function fillReply(body: HTMLElement, message: Message): void {
     const text = messageText(message);
@@ -2257,9 +2365,10 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     const next = message.status === "done" && !current?.readOnly ? nextPrompts(message) : [];
     if (next.length) parts.push(reuse(-5, `next|${next.join("\n")}`, () => nextEl(next)));
     shownParts.set(body, now);
+    const shown = foldSteps(body, parts, opened);
     // Only what changed is put in again.
-    const same = parts.length === body.children.length && parts.every((part, i) => body.children[i] === part);
-    if (!same) body.replaceChildren(...parts);
+    const same = shown.length === body.children.length && shown.every((part, i) => body.children[i] === part);
+    if (!same) body.replaceChildren(...shown);
   }
 
   /** Suggested prompts: a click sends one (or, with a draft in the box,
@@ -2292,30 +2401,10 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     );
   }
 
-  function toolCard(message: Message, block: ToolBlock, opened: Map<string, boolean>): HTMLElement {
-    const info = TOOL_INFO[block.name];
-    const arg = toolArgument(block, appName);
-    const waiting = message.status === "waiting" && block.status === "pending";
-    const canAnswer = waiting && !current?.readOnly;
-    const state: Record<ToolBlock["status"], [string, string]> = {
-      pending: ["clock", "Asks first"],
-      allowed: ["clock", "Allowed"],
-      running: ["refresh", "Running"],
-      done: ["check", "Done"],
-      error: ["warning", "Failed"],
-      denied: ["close", "Not allowed"],
-      skipped: ["close", "Not run"],
-    };
-    const [icon, label] = state[block.status] ?? ["info", block.status];
-    const card = h(
-      "div",
-      { class: `ai-tool is-${block.status}`, dataset: { call: block.id } },
-      h(
-        "div",
-        { class: "ai-tool-head" },
-        h("span", { class: "ai-tool-icon" }, iconSvg(info?.icon ?? "apps", 14)),
-        h("span", { class: "ai-tool-label" }, info?.label ?? block.name),
-        h("span", { class: "ai-tool-arg", title: arg }, arg),
+  /** What a call offers next to its name: open the app, the subagent's
+   * chat, the processes, the file. */
+  function toolActions(block: ToolBlock): Array<HTMLElement | null> {
+    return [
         block.name === "open_app" && block.status === "done"
           ? h(
               "button",
@@ -2385,6 +2474,108 @@ function mountAgentApp(ctx: AppContext): AppInstance {
               h("span", {}, "View"),
             )
           : null,
+    ];
+  }
+
+  /** A call: a card while it waits for an answer (what exactly would run,
+   * Allow / Deny), else one line that opens to what ran and what came back. */
+  function toolCard(message: Message, block: ToolBlock, opened: Map<string, boolean>): HTMLElement {
+    const waiting = message.status === "waiting" && block.status === "pending";
+    return waiting || block.status === "pending" ? waitingCard(message, block, opened) : toolStep(block, opened);
+  }
+
+  function toolStep(block: ToolBlock, opened: Map<string, boolean>): HTMLElement {
+    const info = TOOL_INFO[block.name];
+    const arg = toolArgument(block, appName);
+    const input = (typeof block.input === "object" && block.input ? block.input : {}) as Record<string, unknown>;
+    const state: Record<string, [string, string]> = {
+      allowed: ["refresh", "Running"],
+      running: ["refresh", "Running"],
+      done: ["check", ""],
+      error: ["warning", "Failed"],
+      denied: ["close", "Not allowed"],
+      skipped: ["close", "Not run"],
+    };
+    const [icon, label] = state[block.status] ?? ["info", block.status];
+
+    // What opens under the line: the command and its output as a terminal
+    // shows them, a written file's content, the result, a picture.
+    const inside: HTMLElement[] = [];
+    const command = typeof input.command === "string" ? input.command : "";
+    if ((block.name === "run_command" || block.name === "start_background") && command) {
+      const out = block.status === "done" && block.output ? `\n${block.output}` : "";
+      // The line shows a short command whole: only what it printed opens.
+      if (out || command.length > 60 || command.includes("\n")) {
+        inside.push(h("pre", { class: "ai-tool-code ai-step-term" }, h("span", { class: "ai-step-prompt" }, `$ ${command}`), out));
+      }
+    } else {
+      if (block.name === "write_file" && typeof input.content === "string") {
+        const size = new TextEncoder().encode(input.content).length;
+        inside.push(h("div", { class: "ai-step-caption small faint" }, `${size.toLocaleString()} bytes written`), h("pre", { class: "ai-tool-code" }, input.content));
+      } else if (block.status === "done" && block.output) {
+        inside.push(h("pre", { class: "ai-tool-code" }, block.output));
+      }
+    }
+    if (block.status === "error" && block.error) inside.push(h("p", { class: "ai-tool-error small" }, block.error));
+    if (block.image) {
+      inside.push(
+        h(
+          "a",
+          { class: "ai-tool-shot", href: fileUrl(block.image.id), target: "_blank", rel: "noopener", title: "Open the screenshot" },
+          picture(fileUrl(block.image.id), block.name === "use_app" ? `The window: ${arg}` : `The page after: ${arg}`),
+        ),
+      );
+    }
+    if (block.outputCut) inside.push(h("p", { class: "ai-tool-note small muted" }, "Shortened while the reply runs: open the chat again for all of it."));
+
+    const key = `step:${block.id}`;
+    const step = h("details", { class: `ai-step is-${block.status}`, dataset: { key, call: block.id, name: block.name } }) as HTMLDetailsElement;
+    // A failure shows why at once; the rest open on a click.
+    step.open = inside.length > 0 && (opened.get(key) ?? block.status === "error");
+    const head = h(
+      "summary",
+      { class: inside.length ? "ai-step-head" : "ai-step-head is-plain", title: block.status === "error" && block.error ? block.error : undefined },
+      h("span", { class: "ai-step-icon" }, iconSvg(info?.icon ?? "apps", 13)),
+      h("span", { class: "ai-step-label" }, info?.label ?? block.name),
+      h("span", { class: "ai-step-arg", title: arg }, arg),
+      ...toolActions(block),
+      h("span", { class: "ai-step-state", title: label || "Done" }, iconSvg(icon, 12), label ? h("span", {}, label) : null),
+      inside.length ? h("span", { class: "ai-step-chev", ariaHidden: true }, iconSvg("chevronRight", 12)) : null,
+    );
+    // Its buttons act; they leave the line as it is.
+    head.addEventListener("click", (event) => {
+      if (!inside.length || (event.target as Element).closest("button, a")) event.preventDefault();
+    });
+    step.append(head);
+    if (inside.length) step.append(h("div", { class: "ai-step-body" }, ...inside));
+    return step;
+  }
+
+  function waitingCard(message: Message, block: ToolBlock, opened: Map<string, boolean>): HTMLElement {
+    const info = TOOL_INFO[block.name];
+    const arg = toolArgument(block, appName);
+    const waiting = message.status === "waiting" && block.status === "pending";
+    const canAnswer = waiting && !current?.readOnly;
+    const state: Record<ToolBlock["status"], [string, string]> = {
+      pending: ["clock", "Asks first"],
+      allowed: ["clock", "Allowed"],
+      running: ["refresh", "Running"],
+      done: ["check", "Done"],
+      error: ["warning", "Failed"],
+      denied: ["close", "Not allowed"],
+      skipped: ["close", "Not run"],
+    };
+    const [icon, label] = state[block.status] ?? ["info", block.status];
+    const card = h(
+      "div",
+      { class: `ai-tool is-${block.status}`, dataset: { call: block.id } },
+      h(
+        "div",
+        { class: "ai-tool-head" },
+        h("span", { class: "ai-tool-icon" }, iconSvg(info?.icon ?? "apps", 14)),
+        h("span", { class: "ai-tool-label" }, info?.label ?? block.name),
+        h("span", { class: "ai-tool-arg", title: arg }, arg),
+        ...toolActions(block),
         h("span", { class: "ai-tool-state small" }, iconSvg(icon, 12), h("span", {}, label)),
       ),
     );

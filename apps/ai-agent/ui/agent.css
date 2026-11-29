@@ -6334,3 +6334,204 @@ button.ai-artifact-card:hover {
 .ai-mem-count {
   text-align: right;
 }
+
+/* ------------------------------------------------------------------------
+   A finished call: one line (icon, what, its argument, a check), opening
+   to what ran and what came back. Calls that wait for an answer keep the
+   card above (.ai-tool).
+   ------------------------------------------------------------------------ */
+.ai-step {
+  min-width: 0;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  font-size: var(--font-size-sm);
+}
+
+.ai-step + .ai-step {
+  margin-top: -6px;
+}
+
+.ai-step[open] {
+  border-color: var(--border);
+  background: var(--ai-tint);
+}
+
+.ai-step-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 30px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  color: var(--text-dim);
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+
+.ai-step-head::-webkit-details-marker {
+  display: none;
+}
+
+.ai-step-head:hover {
+  background: var(--ai-tint);
+}
+
+.ai-step-head.is-plain {
+  cursor: default;
+}
+
+.ai-step-head.is-plain:hover {
+  background: none;
+}
+
+.ai-step-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  color: var(--text-faint);
+}
+
+.ai-step-label {
+  flex: none;
+  color: var(--text);
+  font-weight: 550;
+}
+
+.ai-step-arg {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-step .ai-tool-view {
+  height: 22px;
+  padding: 0 6px;
+  font-size: 11.5px;
+}
+
+.ai-step-state {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-faint);
+  font-size: 11.5px;
+}
+
+.ai-step.is-done .ai-step-state {
+  color: var(--ok);
+}
+
+.ai-step.is-error .ai-step-state,
+.ai-step.is-error .ai-step-label {
+  color: var(--danger);
+}
+
+.ai-step.is-running .ai-step-state,
+.ai-step.is-allowed .ai-step-state {
+  color: var(--accent);
+}
+
+.ai-step.is-running .ai-step-state svg,
+.ai-step.is-allowed .ai-step-state svg {
+  animation: ai-spin 1s linear infinite;
+}
+
+.ai-step.is-denied,
+.ai-step.is-skipped {
+  opacity: 0.7;
+}
+
+.ai-step-chev {
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--text-faint);
+  transition: transform 0.15s ease;
+}
+
+.ai-step[open] .ai-step-chev {
+  transform: rotate(90deg);
+}
+
+.ai-step-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px 8px 8px 34px;
+}
+
+.ai-step-body .ai-tool-shot {
+  margin-top: 0;
+}
+
+.ai-step-term .ai-step-prompt {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.ai-step-caption {
+  margin: 0;
+}
+
+/* A run of calls in a row, folded into one line. */
+.ai-steps {
+  min-width: 0;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  font-size: var(--font-size-sm);
+}
+
+.ai-steps[open] {
+  border-color: color-mix(in srgb, var(--border) 80%, transparent);
+}
+
+.ai-steps-head .ai-step-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.ai-steps-head .ai-step-arg {
+  flex: 1 0 0;
+}
+
+.ai-steps.is-done > .ai-steps-head .ai-step-state {
+  color: var(--ok);
+}
+
+.ai-steps.is-error > .ai-steps-head .ai-step-state {
+  color: var(--danger);
+}
+
+.ai-steps.is-running > .ai-steps-head .ai-step-state {
+  color: var(--accent);
+}
+
+.ai-steps.is-running > .ai-steps-head .ai-step-state svg {
+  animation: ai-spin 1s linear infinite;
+}
+
+.ai-steps[open] > .ai-steps-head .ai-step-chev {
+  transform: rotate(90deg);
+}
+
+.ai-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 4px 6px 16px;
+}
+
+.ai-steps-list .ai-step + .ai-step {
+  margin-top: 0;
+}
