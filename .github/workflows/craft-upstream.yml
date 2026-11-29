@@ -1,0 +1,127 @@
+name: Craft upstream releases
+
+# ArtCraft releases its Craft apps often. Every hour this looks at each app's
+# latest stable upstream release (the repositories apps/craft-web/crafts.json
+# names; nightlies are left out). A newer one is downloaded and verified as
+# the craft-web workflow does (ArtCraft's signed SHA256SUMS.txt, GitHub's
+# digest), then run as RAST shows it, in headless Chrome with RAST's own page
+# scripts (apps/craft-web/smoke.mjs): it must start, and still take RAST
+# documents and commands where crafts.json says so.
+#
+# The versions that pass are set in crafts.json on main, released by the
+# craft-web workflow (called with that commit) and listed by the catalog
+# workflow, so App Center offers the update within the hour. A version that
+# fails is held: App Center keeps the version before it, and an issue says
+# why (one per version; closed once a later run releases the app).
+
+on:
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: craft-upstream
+  cancel-in-progress: false
+
+env:
+  # RAST's page scripts for the smoke test: what RAST's web page windows run.
+  RAST_PAGE_REF: main
+
+jobs:
+  detect:
+    name: Newer upstream releases
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      packages: ${{ steps.commit.outputs.packages }}
+      ref: ${{ steps.commit.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: RAST's page scripts
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rast-page"
+          for file in web_bridge.js web_storage.js proxy.rs; do
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/rast-page/$file" \
+              "https://raw.githubusercontent.com/Enricko/rast/${RAST_PAGE_REF}/src/apphost/$file"
+          done
+      - name: Try each newer release (download, verify, smoke test)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I apps/craft-web/package.py update "$RUNNER_TEMP/rast-page" "$RUNNER_TEMP/update.json"
+      - name: Set the versions that passed on main
+        id: commit
+        run: |
+          set -euo pipefail
+          read -r packages names < <(python3 -I -c '
+          import json, sys
+          released = json.load(open(sys.argv[1]))["released"]
+          print(json.dumps([r["package"] for r in released], separators=(",", ":")),
+                ", ".join(r["name"] + " " + r["to"] for r in released))
+          ' "$RUNNER_TEMP/update.json")
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+          if [[ "$packages" == "[]" ]]; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add apps/craft-web/crafts.json
+          git commit -q -m "chore(craft-web): $names from upstream" \
+            -m "ArtCraft's latest stable releases, verified against their signed checksums and smoke tested as RAST shows them by the craft-upstream workflow ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+          for attempt in 1 2 3; do
+            if git push -q origin HEAD:main; then
+              break
+            fi
+            [[ "$attempt" == 3 ]] && exit 1
+            git pull -q --rebase origin main
+          done
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Summary and issues for held versions
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ -f "$RUNNER_TEMP/update.json" ]]; then
+            python3 -I apps/craft-web/package.py tell "$RUNNER_TEMP/update.json" \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          fi
+
+  release:
+    name: Release
+    needs: detect
+    if: needs.detect.outputs.packages != '' && needs.detect.outputs.packages != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.detect.outputs.packages) }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/craft-web.yml
+    with:
+      package: ${{ matrix.package }}
+      ref: ${{ needs.detect.outputs.ref }}
+
+  catalog:
+    name: Publish the catalog
+    needs: [detect, release]
+    if: ${{ !cancelled() && needs.detect.outputs.packages != '' && needs.detect.outputs.packages != '[]' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Run the catalog workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run catalog.yml -R "$GITHUB_REPOSITORY" --ref main

@@ -9,7 +9,12 @@ name: Craft web apps
 # (packages.<id>.releaseRepos), verifies them and lists them.
 #
 # Release one app: set its `version` in apps/craft-web/crafts.json, then push
-# the tag `<id>-v<that version>` (or run this workflow by hand for <id>).
+# the tag `<id>-v<that version>` (or run this workflow by hand for <id>). The
+# craft-upstream workflow does this by itself for ArtCraft's new releases
+# (it calls this one with `package` and the commit `ref` that set the
+# version). A build is published only when it passes its smoke test: run as
+# RAST shows it (apps/craft-web/smoke.mjs, with RAST's page scripts), it
+# starts and takes RAST documents and commands as crafts.json says.
 
 on:
   push:
@@ -40,6 +45,17 @@ on:
       - "apps/craft-web/**"
       - "icons/*.png"
       - ".github/workflows/craft-web.yml"
+  workflow_call:
+    inputs:
+      package:
+        description: "The app to release (its version comes from crafts.json at ref)"
+        required: true
+        type: string
+      ref:
+        description: "The commit to release from (default: the caller's)"
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       package:
@@ -71,6 +87,10 @@ concurrency:
   group: craft-web-${{ github.ref }}-${{ inputs.package }}
   cancel-in-progress: false
 
+env:
+  # RAST's page scripts for the smoke test: what RAST's web page windows run.
+  RAST_PAGE_REF: main
+
 jobs:
   check:
     name: Check
@@ -83,15 +103,20 @@ jobs:
       repo: ${{ steps.what.outputs.repo }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - name: crafts.json, the pinned key and the icons
         run: python3 -I apps/craft-web/package.py check
+      - name: package.py's tests
+        run: python3 -I -m unittest discover -s apps/craft-web -p "test_*.py" -v
       - name: What to release
         id: what
         env:
           INPUT_PACKAGE: ${{ inputs.package }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+          if [[ -n "$INPUT_PACKAGE" ]]; then
+            # Run by hand, or by the craft-upstream workflow.
             package="$INPUT_PACKAGE"
             wanted=""
           elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
@@ -132,10 +157,23 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v5
-      - name: Download, verify and package the upstream web build
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: RAST's page scripts
+        run: |
+          set -euo pipefail
+          mkdir -p rast-page
+          for file in web_bridge.js web_storage.js proxy.rs; do
+            curl -fsSL --retry 3 -o "rast-page/$file" \
+              "https://raw.githubusercontent.com/Enricko/rast/${RAST_PAGE_REF}/src/apphost/$file"
+          done
+      - name: Download, verify, smoke test and package the upstream web build
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I apps/craft-web/package.py build "${{ needs.check.outputs.package }}" dist
+        run: python3 -I apps/craft-web/package.py build "${{ needs.check.outputs.package }}" dist --smoke rast-page
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
@@ -154,4 +192,4 @@ jobs:
           tag="$package-v$version"
           notes="$name $version for RAST's App Center (package $package): ArtCraft's web build, unmodified, from https://github.com/storytold/$repo/releases/tag/v$version (verified against upstream's signed SHA256SUMS.txt). Installed and updated from App Center."
           gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "$name $version" --notes "$notes" --latest=false
+            --target "${{ inputs.ref || github.sha }}" --title "$name $version" --notes "$notes" --latest=false
