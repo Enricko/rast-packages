@@ -1180,7 +1180,7 @@ export const PERMISSION_MODES: readonly PermissionMode[] = [
   { id: "read", label: "Allow reading files", short: "Reads freely", hint: "Lists, reads and searches your files and the server's without asking", tools: READ_TOOLS },
   { id: "edit", label: "Allow file changes", short: "Edits freely", hint: "Also writes files and makes folders without asking", tools: EDIT_TOOLS },
   { id: "act", label: "Allow files, the web and apps", short: "Acts freely", hint: "Also searches the web, uses the browser and works in apps without asking", tools: [...EDIT_TOOLS, "web_search", "fetch_url", "browser", "use_app"] },
-  { id: "all", label: "Allow everything", short: "Runs freely", hint: "Also runs commands without asking", tools: [...EDIT_TOOLS, "web_search", "fetch_url", "browser", "use_app", "run_command"] },
+  { id: "all", label: "Allow everything", short: "Runs freely", hint: "Also runs commands, background processes and subagents' steps without asking", tools: [...EDIT_TOOLS, "web_search", "fetch_url", "browser", "use_app", "run_command"] },
 ];
 
 /** The preset a chat's allowed tools match, or null (allowed one by one). */

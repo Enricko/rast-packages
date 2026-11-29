@@ -27,6 +27,13 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+### Fixed
+- **Allow everything covers background processes and subagents.** With
+  commands allowed in a chat, `start_background` and `job_kill` run
+  without asking too (they are commands), also in chats set that way
+  before. A subagent runs as freely as the chats above it do now, not as
+  they did when it was spawned.
+
 ## [1.12.1] - 2026-11-29
 
 ### Changed

@@ -1689,6 +1689,22 @@ async fn reply_job(
     if let Some(scope) = &available.workspace {
         system.push_str(&ai::workspace::context(state, user, scope, &available).await);
     }
+    // A subagent runs as freely as the chats above it do now (their
+    // choice may have changed since it was spawned).
+    let mut allowed_tools = conversation.allowed_tools.clone();
+    let mut above = conversation.parent_id.clone();
+    for _ in 0..=ai::subagents::MAX_DEPTH {
+        let Some(id) = above.take() else { break };
+        let Some(parent) = ai::conversation(&state.db, &id).await? else {
+            break;
+        };
+        for tool in &parent.allowed_tools {
+            if !allowed_tools.contains(tool) {
+                allowed_tools.push(tool.clone());
+            }
+        }
+        above = parent.parent_id;
+    }
     let mut messages = ai::history(&earlier);
     ai::files::load(state.data_dir(), conversation.user_id, &mut messages).await;
     let request = provider::ChatRequest {
@@ -1716,7 +1732,7 @@ async fn reply_job(
         model: resolved.model,
         request,
         tools: available,
-        allowed_tools: conversation.allowed_tools.clone(),
+        allowed_tools,
         blocks,
         limits,
         tokens,

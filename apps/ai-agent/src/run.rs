@@ -446,8 +446,7 @@ async fn reply(state: &Agent, runs: &Runs, run: &Arc<Active>, mut job: ReplyJob)
                         let status = if !job.tools.has(&call.name) {
                             "error"
                         } else if !tools::asks_first(&call.name, &call.input)
-                            || (tools::may_skip_asking(&call.name)
-                                && job.allowed_tools.iter().any(|t| t == &call.name))
+                            || tools::allowed_in(&call.name, &job.allowed_tools)
                         {
                             "allowed"
                         } else {

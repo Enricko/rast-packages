@@ -204,6 +204,17 @@ pub fn may_skip_asking(name: &str) -> bool {
     ALL.contains(&name)
 }
 
+/// Whether a chat's tools that run without asking (`allowed`) let `name`
+/// run: the tool itself, and with commands allowed ("Allow everything")
+/// also the background commands and stopping them, which are commands too.
+pub fn allowed_in(name: &str, allowed: &[String]) -> bool {
+    if !may_skip_asking(name) {
+        return false;
+    }
+    let has = |tool: &str| allowed.iter().any(|a| a == tool);
+    has(name) || (matches!(name, START_BACKGROUND | JOB_KILL) && has(RUN_COMMAND))
+}
+
 /// Where commands run for an account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shell {
@@ -2291,6 +2302,22 @@ fn decode_entities(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allowing_commands_allows_background_commands_too() {
+        let all: Vec<String> = ["read_file", "write_file", "run_command"]
+            .map(String::from)
+            .to_vec();
+        assert!(allowed_in(START_BACKGROUND, &all));
+        assert!(allowed_in(JOB_KILL, &all));
+        assert!(allowed_in(WRITE_FILE, &all));
+        assert!(!allowed_in(BROWSER, &all));
+        let edit: Vec<String> = ["read_file", "write_file"].map(String::from).to_vec();
+        assert!(!allowed_in(START_BACKGROUND, &edit));
+        assert!(!allowed_in(RUN_COMMAND, &edit));
+        // The person's questions always wait for them.
+        assert!(!allowed_in(ASK, &[ASK.to_string()]));
+    }
 
     #[test]
     fn artifacts_are_checked() {
