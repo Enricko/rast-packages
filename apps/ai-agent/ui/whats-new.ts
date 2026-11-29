@@ -11,6 +11,14 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.11.0",
+    date: "2026-11-29",
+    items: [
+      "Replies keep going when RAST restarts: after a deploy or an update, a reply that was being written goes on by itself from where it was, with no need to say \"go on\". A reply that asked you something still waits for your answer.",
+      "A command that was running while RAST restarted finishes, and the reply gets its output: the agent can deploy RAST itself and carry on with what the deploy said.",
+    ],
+  },
+  {
     version: "1.10.0",
     date: "2026-11-28",
     items: [

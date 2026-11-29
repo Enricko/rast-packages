@@ -7,6 +7,8 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-11-29
+
 ### Added
 
 - **Replies go on by themselves after RAST restarts.** RAST runs AI
