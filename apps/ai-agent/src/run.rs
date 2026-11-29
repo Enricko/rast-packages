@@ -254,6 +254,8 @@ impl Drop for Reservation {
 pub struct ReplyJob {
     pub owner: AuthUser,
     pub conversation_id: String,
+    /// Present when this conversation is a child subagent of a parent chat.
+    pub parent_id: Option<String>,
     pub message_id: i64,
     pub provider_id: String,
     /// The provider's account answering (the provider itself, or one of
@@ -366,7 +368,9 @@ async fn reply(state: &Agent, runs: &Runs, run: &Arc<Active>, mut job: ReplyJob)
         let mut notices = state.jobs.drain_notices(&job.conversation_id);
         notices.extend(state.subagents.drain_notices(&job.conversation_id));
         if !notices.is_empty() {
-            request.system.push_str("\n\n# Background Updates Since Last Step\n");
+            request
+                .system
+                .push_str("\n\n# Background Updates Since Last Step\n");
             for note in notices {
                 request.system.push_str("- ");
                 request.system.push_str(&note);
@@ -609,8 +613,8 @@ async fn run_allowed_tools(
 
         if batch.len() == 1 {
             let (at, name, input, call_id, kept) = batch.into_iter().next().unwrap();
-            let page =
-                (name == tools::USE_APP && job.tools.has(tools::USE_APP) && !on_server).then(|| {
+            let page = (name == tools::USE_APP && job.tools.has(tools::USE_APP) && !on_server)
+                .then(|| {
                     state
                         .ai
                         .pages
@@ -687,7 +691,16 @@ async fn run_allowed_tools(
                 let input = input.clone();
                 let kept = kept.clone();
                 async move {
-                    tools::execute_kept(&state, &owner, &avail, &conv, &name, &input, kept.as_deref()).await
+                    tools::execute_kept(
+                        &state,
+                        &owner,
+                        &avail,
+                        &conv,
+                        &name,
+                        &input,
+                        kept.as_deref(),
+                    )
+                    .await
                 }
             });
             let outcomes = tokio::select! {
@@ -776,11 +789,12 @@ async fn stream_step(
             s.seq += 1;
             s.seq
         });
-        state.host.publish_user(
+        state.host.publish_user_and_admin(
             "ai.delta",
             job.owner.id,
             json!({
                 "conversationId": job.conversation_id,
+                "parentId": job.parent_id,
                 "messageId": job.message_id,
                 "seq": seq,
                 "text": pending_text,
@@ -1006,8 +1020,20 @@ async fn publish_message(
         state.host.publish_user_and_admin(
             "ai.message",
             job.owner.id,
-            json!({"conversationId": job.conversation_id, "message": message, "running": running, "seq": seq}),
+            json!({
+                "conversationId": job.conversation_id,
+                "parentId": job.parent_id,
+                "message": message,
+                "running": running,
+                "seq": seq,
+            }),
         );
+        if running && job.parent_id.is_some() {
+            if let Ok(Some(conv)) = super::conversation(&state.db, &job.conversation_id).await {
+                let summary = super::subagents::summarize_child(state, &conv).await;
+                super::subagents::publish_subagent(state, job.owner.id, &summary);
+            }
+        }
     }
 }
 

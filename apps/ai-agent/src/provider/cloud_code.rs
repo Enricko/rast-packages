@@ -966,7 +966,7 @@ fn usable_model(id: &str) -> bool {
         return false;
     }
     let lower = id.to_ascii_lowercase();
-    if lower.starts_with("tab_")
+    !(lower.starts_with("tab_")
         || lower
             .strip_prefix("chat_")
             .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
@@ -974,11 +974,7 @@ fn usable_model(id: &str) -> bool {
         || lower.contains("-image")
         || lower.contains("-tts")
         || lower.contains("imagen")
-        || lower.contains("embed")
-    {
-        return false;
-    }
-    true
+        || lower.contains("embed"))
 }
 
 fn push_unique(out: &mut Vec<String>, id: &str) {

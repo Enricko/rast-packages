@@ -5,6 +5,16 @@ app id `agent`). Versions follow `VERSION` in `src/app.rs`; each release is
 the tag `ai-agent-v<version>` in this repository. What each version brings
 to people is also in `ui/whats-new.ts`, shown once per version.
 
+## [1.14.0] - 2026-11-29
+
+### Added
+- **Main vs. Temporary Subagents & Promotion (`migrations/0007_subagent_profiles.sql`):** Track subagents as either `temporary` (ad-hoc specialist with optional custom `system_prompt`) or `main` (backed by a configured `ai_agents` profile). Enabled Main Agents are automatically listed in the system prompt when `spawn_agent` is available, and administrators can save any temporary subagent as a permanent Main Agent via `POST /api/ai/conversations/{id}/subagents/{sub_id}/promote` (audited as `ai.agent.promote`).
+- **Manual Subagent Spawning from UI:** Added `POST /api/ai/conversations/{id}/subagents` and a **Spawn Subagent** modal to launch a Main or Temporary subagent directly from any chat.
+- **Live Harness Views (`Chat | Trajectory | Statistics`):** Added a real-time header switcher with Trajectory and Statistics views (`ui/harness-views.ts`), live Team/Subagents/Jobs header pills and dropdown popovers, and a dedicated Subagent side-panel inspector (`SubagentPanelView`).
+
+### Changed
+- **Terminal Background Job Output:** `ai.job` events now include full output automatically when a background job reaches a terminal state (`done`, `error`, or `stopped`).
+
 ## [1.13.0] — 2026-11-29
 
 ### Added

@@ -74,10 +74,26 @@ pub fn routes() -> Router<Agent> {
         )
         .route("/api/ai/artifacts", get(list_artifacts))
         .route("/api/ai/conversations/{id}/jobs", get(list_jobs))
-        .route("/api/ai/conversations/{id}/jobs/{job_id}/stop", post(stop_job))
-        .route("/api/ai/conversations/{id}/subagents", get(list_subagents))
-        .route("/api/ai/conversations/{id}/subagents/{sub_id}/stop", post(stop_subagent))
-        .route("/api/ai/conversations/{id}/subagents/{sub_id}/message", post(message_subagent))
+        .route(
+            "/api/ai/conversations/{id}/jobs/{job_id}/stop",
+            post(stop_job),
+        )
+        .route(
+            "/api/ai/conversations/{id}/subagents",
+            get(list_subagents).post(spawn_subagent),
+        )
+        .route(
+            "/api/ai/conversations/{id}/subagents/{sub_id}/stop",
+            post(stop_subagent),
+        )
+        .route(
+            "/api/ai/conversations/{id}/subagents/{sub_id}/message",
+            post(message_subagent),
+        )
+        .route(
+            "/api/ai/conversations/{id}/subagents/{sub_id}/promote",
+            post(promote_subagent),
+        )
         .route(
             "/api/ai/conversations/{id}/tools/{call_id}",
             post(decide_tool),
@@ -469,7 +485,8 @@ async fn list_conversations(
     .fetch_all(&state.db)
     .await?;
 
-    let mut children_by_parent: std::collections::HashMap<String, Vec<ai::Conversation>> = std::collections::HashMap::new();
+    let mut children_by_parent: std::collections::HashMap<String, Vec<ai::Conversation>> =
+        std::collections::HashMap::new();
     for row in &child_rows {
         let child = ai::conversation_from_row(row);
         if let Some(pid) = child.parent_id.clone() {
@@ -482,7 +499,10 @@ async fn list_conversations(
         let c = ai::conversation_from_row(row);
         let running = state.ai.running(&c.id);
         let mut v = c.json(None, running);
-        let subs = children_by_parent.get(&c.id).map(Vec::as_slice).unwrap_or(&[]);
+        let subs = children_by_parent
+            .get(&c.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut active_subagents = 0usize;
         let mut sub_items = Vec::with_capacity(subs.len());
         for sub in subs {
@@ -494,6 +514,7 @@ async fn list_conversations(
                 "id": sub.id,
                 "name": if sub.subagent_name.is_empty() { &sub.title } else { &sub.subagent_name },
                 "task": sub.subagent_task,
+                "kind": if sub.subagent_kind == "main" || sub.promoted_agent_id.is_some() { "main" } else { "temporary" },
                 "running": sub_running,
                 "waiting": sub.waiting && !sub_running,
                 "updatedAt": sub.updated_at,
@@ -579,6 +600,9 @@ async fn create_conversation(
         subagent_name: String::new(),
         subagent_task: String::new(),
         subagent_depth: 0,
+        subagent_kind: "temporary".to_string(),
+        subagent_prompt: String::new(),
+        promoted_agent_id: None,
         created_at: now,
         updated_at: now,
     };
@@ -1636,6 +1660,32 @@ async fn reply_job(
     available.pictures = ai::context::sees_images(&resolved.model);
     let today = chrono::Local::now().format("%A, %-d %B %Y").to_string();
     let mut system = ai::system_prompt(resolved.agent.as_ref(), &skills, user, &today, &available);
+    if available.has(tools::SPAWN_AGENT) {
+        if let Ok(all_agents) = ai::agents(&state.db).await {
+            let main_agents: Vec<&ai::Agent> = all_agents.iter().filter(|a| a.enabled).collect();
+            if !main_agents.is_empty() {
+                system.push_str(
+                    "\n\n## Available Main Agents (reusable via spawn_agent mode=\"main\")\n",
+                );
+                for a in main_agents {
+                    let desc = a.description.trim();
+                    let model_note = if a.model.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [model: {}]", a.model.trim())
+                    };
+                    if desc.is_empty() {
+                        system.push_str(&format!("- `{}` — **{}**{}\n", a.id, a.name, model_note));
+                    } else {
+                        system.push_str(&format!(
+                            "- `{}` — **{}**{}: {}\n",
+                            a.id, a.name, model_note, desc
+                        ));
+                    }
+                }
+            }
+        }
+    }
     if let Some(scope) = &available.workspace {
         system.push_str(&ai::workspace::context(state, user, scope, &available).await);
     }
@@ -1658,6 +1708,7 @@ async fn reply_job(
     Ok(ReplyJob {
         owner: user.clone(),
         conversation_id: conversation.id.clone(),
+        parent_id: conversation.parent_id.clone(),
         message_id,
         provider_id: resolved.provider.id.clone(),
         account_id,
@@ -1716,6 +1767,12 @@ pub(crate) async fn build_subagent_job(
     } else {
         conversation.subagent_name.as_str()
     };
+    if !conversation.subagent_prompt.trim().is_empty() && conversation.agent_id.is_none() {
+        job.request.system.push_str(&format!(
+            "\n\n# Specialist Instructions ({role_name})\n{}",
+            conversation.subagent_prompt.trim()
+        ));
+    }
     job.request.system.push_str(&format!(
         "\n\n# Subagent Role: {role_name}\nYou are a parallel worker subagent spawned by a parent AI Agent to complete a focused task independently. Be concise, thorough, and produce clear findings, file edits, or artifacts (using the `artifact` tool when appropriate) so the parent agent and user can use your work immediately."
     ));
@@ -1833,6 +1890,98 @@ async fn message_subagent(
     .await
     .map_err(AppError::bad_request)?;
     Ok(Json(json!({ "subagent": summary.json() })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SpawnSubagentBody {
+    mode: Option<String>,
+    agent_id: Option<String>,
+    name: Option<String>,
+    task: String,
+    system_prompt: Option<String>,
+    context: Option<String>,
+    model: Option<String>,
+}
+
+/// POST /api/ai/conversations/{id}/subagents — manually spawn a Main or Temporary subagent in this chat.
+async fn spawn_subagent(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<SpawnSubagentBody>,
+) -> AppResult<Json<Value>> {
+    let conversation = owned(&state, &user, &id, true).await?;
+    let summary = ai::subagents::spawn(
+        &state,
+        &user,
+        &conversation.id,
+        body.name,
+        body.task,
+        body.context,
+        body.mode,
+        body.agent_id,
+        body.system_prompt,
+        body.model,
+        true,
+        180,
+    )
+    .await
+    .map_err(AppError::bad_request)?;
+    Ok(Json(json!({ "subagent": summary.json() })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PromoteSubagentBody {
+    name: Option<String>,
+    description: Option<String>,
+    system_prompt: Option<String>,
+    provider_id: Option<String>,
+    model: Option<String>,
+}
+
+/// POST /api/ai/conversations/{id}/subagents/{sub_id}/promote — save a temporary subagent as a permanent Main Agent.
+async fn promote_subagent(
+    State(state): State<Agent>,
+    user: AuthUser,
+    ip: ClientIp,
+    Path((id, sub_id)): Path<(String, String)>,
+    Json(body): Json<PromoteSubagentBody>,
+) -> AppResult<Json<Value>> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "only administrators can add Main Agents",
+        ));
+    }
+    let conversation = owned(&state, &user, &id, true).await?;
+    let (agent, summary) = ai::subagents::promote_to_main(
+        &state,
+        &user,
+        &conversation.id,
+        &sub_id,
+        body.name,
+        body.description,
+        body.system_prompt,
+        body.provider_id,
+        body.model,
+    )
+    .await
+    .map_err(AppError::bad_request)?;
+    audit_admin(
+        &state,
+        &user,
+        &ip,
+        "ai.agent.promote",
+        "ai_agent",
+        &agent.id,
+        &agent.name,
+    )
+    .await;
+    Ok(Json(json!({
+        "agent": agent,
+        "subagent": summary.json(),
+    })))
 }
 
 async fn last_message(state: &Agent, conversation_id: &str) -> AppResult<Option<ai::Message>> {

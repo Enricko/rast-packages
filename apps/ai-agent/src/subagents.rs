@@ -1,10 +1,13 @@
 //! Simultaneous multi-agent (subagent) orchestration, inspired by DeepSeek
 //! Harness's `dsh-subagent` + `dsh-tool-subagent`.
 //!
-//! Each subagent is a real persisted conversation (`ai_conversations` with
-//! `parent_id`), so it keeps full message history, reasoning/tool steps,
-//! live streaming, and its own artifacts. Multiple subagents run concurrently
-//! in Tokio tasks while the parent conversation continues or awaits them.
+//! Subagents can be:
+//! - **Main Agent subagents** (`subagent_kind = "main"`): backed by one of the
+//!   reusable persistent agents in `ai_agents`.
+//! - **Temporary subagents** (`subagent_kind = "temporary"`): ad-hoc workers
+//!   created for a single conversation with an optional custom system prompt;
+//!   users can promote any temporary subagent into a permanent Main Agent so it
+//!   can be reused across all other conversations.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -21,13 +24,9 @@ use super::host::Agent;
 use super::tools;
 use crate::{auth::AuthUser, db::now_ms};
 
-/// Maximum nesting depth for subagent delegation (root = 0, child = 1, grandchild = 2).
 pub const MAX_DEPTH: i64 = 2;
-/// Maximum simultaneously running subagents under one parent conversation.
 pub const MAX_ACTIVE_PER_PARENT: usize = 8;
 
-/// Safe read-only & coordination tools automatically allowed for subagents so
-/// parallel workers do not stall waiting on manual read approvals.
 const SUBAGENT_AUTO_TOOLS: &[&str] = &[
     tools::LIST_FILES,
     tools::READ_FILE,
@@ -45,9 +44,7 @@ const SUBAGENT_AUTO_TOOLS: &[&str] = &[
 
 #[derive(Debug, Default)]
 struct Inner {
-    /// parent_conversation_id -> Notify fired whenever any child finishes or updates.
     notifiers: HashMap<String, Arc<Notify>>,
-    /// parent_conversation_id -> completion notices waiting to be delivered on next step.
     notices: HashMap<String, VecDeque<String>>,
 }
 
@@ -70,7 +67,6 @@ impl Subagents {
             .clone()
     }
 
-    /// Called by `run.rs` whenever a child conversation's reply finishes.
     pub fn notify_finished(
         &self,
         parent_id: &str,
@@ -82,7 +78,9 @@ impl Subagents {
         let notify = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let notice = if snippet.is_empty() {
-                format!("Subagent \"{subagent_name}\" ({subagent_id}) finished with status: {status}.")
+                format!(
+                    "Subagent \"{subagent_name}\" ({subagent_id}) finished with status: {status}."
+                )
             } else {
                 format!(
                     "Subagent \"{subagent_name}\" ({subagent_id}) finished ({status}): {snippet}"
@@ -110,13 +108,17 @@ impl Subagents {
     }
 }
 
-/// Summary of one subagent conversation (for tools, API responses, and live UI).
 #[derive(Debug, Clone)]
 pub struct SubagentSummary {
     pub id: String,
     pub parent_id: String,
     pub name: String,
     pub task: String,
+    pub kind: String,
+    pub agent_id: Option<String>,
+    pub agent_name: String,
+    pub system_prompt: String,
+    pub promoted_agent_id: Option<String>,
     pub status: String,
     pub running: bool,
     pub waiting: bool,
@@ -124,9 +126,17 @@ pub struct SubagentSummary {
     pub depth: i64,
     pub created_at: i64,
     pub updated_at: i64,
+    pub elapsed_ms: i64,
     pub message_count: i64,
     pub artifact_count: usize,
+    pub tool_count: usize,
+    pub active_tool: Option<String>,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub estimated_cost: i64,
     pub output_preview: String,
+    pub reasoning_preview: String,
     pub full_output: String,
     pub error: String,
     pub artifacts: Vec<Value>,
@@ -140,6 +150,11 @@ impl SubagentSummary {
             "parentId": self.parent_id,
             "name": self.name,
             "task": self.task,
+            "kind": self.kind,
+            "agentId": self.agent_id,
+            "agentName": self.agent_name,
+            "systemPrompt": self.system_prompt,
+            "promotedAgentId": self.promoted_agent_id,
             "status": self.status,
             "running": self.running,
             "waiting": self.waiting,
@@ -147,16 +162,38 @@ impl SubagentSummary {
             "depth": self.depth,
             "createdAt": self.created_at,
             "updatedAt": self.updated_at,
+            "elapsedMs": self.elapsed_ms,
             "messageCount": self.message_count,
             "artifactCount": self.artifact_count,
+            "toolCount": self.tool_count,
+            "activeTool": self.active_tool,
+            "inputTokens": self.input_tokens,
+            "outputTokens": self.output_tokens,
+            "cacheReadTokens": self.cache_read_tokens,
+            "estimatedCost": self.estimated_cost,
             "preview": self.output_preview,
+            "reasoningPreview": self.reasoning_preview,
             "error": self.error,
             "artifacts": self.artifacts,
         })
     }
 }
 
-/// Inspect a single child conversation and build its summary (including artifacts).
+fn extract_reasoning(blocks: &[Value]) -> String {
+    let mut out = String::new();
+    for b in blocks {
+        if b["type"] == "reasoning" {
+            if let Some(t) = b["text"].as_str() {
+                if !out.is_empty() && !t.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(t);
+            }
+        }
+    }
+    out
+}
+
 pub async fn summarize_child(state: &Agent, child: &super::Conversation) -> SubagentSummary {
     let running = state.ai.running(&child.id);
     let msgs = super::messages(&state.db, &child.id)
@@ -164,21 +201,117 @@ pub async fn summarize_child(state: &Agent, child: &super::Conversation) -> Suba
         .unwrap_or_default();
     let live_blocks = state.ai.get(&child.id).map(|r| r.snapshot().blocks);
 
+    let mut input_tokens = 0i64;
+    let mut output_tokens = 0i64;
+    let mut cache_read_tokens = 0i64;
+    let mut estimated_cost = 0i64;
+    let mut tool_count = 0usize;
+    let mut active_tool: Option<String> = None;
+    let mut finished_at: Option<i64> = None;
+
+    for m in &msgs {
+        if m.role == "assistant" {
+            input_tokens += m.input_tokens;
+            output_tokens += m.output_tokens;
+            cache_read_tokens += m.cache_read_tokens;
+            estimated_cost += m.estimated_cost;
+            if let Some(f) = m.finished_at {
+                finished_at = Some(f);
+            }
+            if let Some(arr) = m.content.as_array() {
+                for b in arr {
+                    if super::is_tool_block(b) {
+                        tool_count += 1;
+                        let st = b["status"].as_str().unwrap_or("");
+                        if st == "running" || st == "pending" || st == "allowed" {
+                            active_tool = b["name"].as_str().map(str::to_string);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref blocks) = live_blocks {
+        let mut live_tools = 0usize;
+        let mut live_active: Option<String> = None;
+        for b in blocks {
+            if super::is_tool_block(b) {
+                live_tools += 1;
+                let st = b["status"].as_str().unwrap_or("");
+                if st == "running" || st == "pending" || st == "allowed" {
+                    live_active = b["name"].as_str().map(str::to_string);
+                }
+            }
+        }
+        if live_tools > tool_count {
+            tool_count = live_tools;
+        }
+        if live_active.is_some() {
+            active_tool = live_active;
+        }
+    }
+
     let last_assistant = msgs.iter().rev().find(|m| m.role == "assistant");
-    let (status, error, full_output) = if running {
+    let (status, error, full_output, reasoning_text) = if running {
         let text = live_blocks
             .as_ref()
             .map(|b| super::text_of(&Value::Array(b.clone())))
             .unwrap_or_default();
-        ("running".to_string(), String::new(), text)
+        let reasoning = live_blocks
+            .as_ref()
+            .map(|b| extract_reasoning(b))
+            .unwrap_or_default();
+        ("running".to_string(), String::new(), text, reasoning)
     } else if let Some(msg) = last_assistant {
-        (msg.status.clone(), msg.error.clone(), msg.text())
+        let reasoning = msg
+            .content
+            .as_array()
+            .map(|b| extract_reasoning(b))
+            .unwrap_or_default();
+        (msg.status.clone(), msg.error.clone(), msg.text(), reasoning)
     } else {
-        ("idle".to_string(), String::new(), String::new())
+        (
+            "idle".to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+        )
     };
 
-    let artifacts = extract_artifacts_from_messages(&child.id, &child.title, &child.subagent_name, &msgs);
-    let preview = compact_preview(&full_output, 320);
+    let linked_agent = match child.agent_id.as_deref() {
+        Some(aid) => super::agent(&state.db, aid).await.ok().flatten(),
+        None => None,
+    };
+    let agent_name = linked_agent
+        .as_ref()
+        .map(|a| a.name.clone())
+        .unwrap_or_default();
+    let kind = if child.subagent_kind == "main" || child.promoted_agent_id.is_some() {
+        "main".to_string()
+    } else {
+        "temporary".to_string()
+    };
+    let system_prompt = if !child.subagent_prompt.trim().is_empty() {
+        child.subagent_prompt.clone()
+    } else {
+        linked_agent
+            .as_ref()
+            .map(|a| a.system_prompt.clone())
+            .unwrap_or_default()
+    };
+
+    let end_ts = if running {
+        now_ms()
+    } else {
+        finished_at.unwrap_or(child.updated_at)
+    };
+    let elapsed_ms = end_ts.saturating_sub(child.created_at).max(0);
+
+    let artifacts =
+        extract_artifacts_from_messages(&child.id, &child.title, &child.subagent_name, &msgs);
+    let preview = compact_preview(&full_output, 360);
+    let reasoning_preview = compact_preview(&reasoning_text, 220);
 
     SubagentSummary {
         id: child.id.clone(),
@@ -189,6 +322,11 @@ pub async fn summarize_child(state: &Agent, child: &super::Conversation) -> Suba
             child.subagent_name.clone()
         },
         task: child.subagent_task.clone(),
+        kind,
+        agent_id: child.agent_id.clone(),
+        agent_name,
+        system_prompt,
+        promoted_agent_id: child.promoted_agent_id.clone(),
         status: status.clone(),
         running,
         waiting: status == "waiting" && !running,
@@ -196,17 +334,27 @@ pub async fn summarize_child(state: &Agent, child: &super::Conversation) -> Suba
         depth: child.subagent_depth,
         created_at: child.created_at,
         updated_at: child.updated_at,
+        elapsed_ms,
         message_count: msgs.len() as i64,
         artifact_count: artifacts.len(),
+        tool_count,
+        active_tool,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        estimated_cost,
         output_preview: preview,
+        reasoning_preview,
         full_output,
         error,
         artifacts,
     }
 }
 
-/// List all direct child subagents for `parent_id`.
-pub async fn list_for_parent(state: &Agent, parent_id: &str) -> Result<Vec<SubagentSummary>, String> {
+pub async fn list_for_parent(
+    state: &Agent,
+    parent_id: &str,
+) -> Result<Vec<SubagentSummary>, String> {
     let rows = sqlx::query(
         "SELECT c.*, (SELECT status FROM ai_messages m WHERE m.conversation_id = c.id
                       ORDER BY m.id DESC LIMIT 1) AS last_status
@@ -227,7 +375,6 @@ pub async fn list_for_parent(state: &Agent, parent_id: &str) -> Result<Vec<Subag
     Ok(out)
 }
 
-/// Publish a live `ai.subagent` event to the owner and administrators.
 pub fn publish_subagent(state: &Agent, owner_id: i64, summary: &SubagentSummary) {
     state.host.publish_user_and_admin(
         "ai.subagent",
@@ -239,25 +386,58 @@ pub fn publish_subagent(state: &Agent, owner_id: i64, summary: &SubagentSummary)
     );
 }
 
-/// Spawn a new subagent conversation and start its reply concurrently.
+async fn find_main_agent(
+    pool: &SqlitePool,
+    owner: &AuthUser,
+    query: &str,
+) -> Result<Option<super::Agent>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(None);
+    }
+    let all = super::agents(pool).await.map_err(|e| e.to_string())?;
+    let found = all
+        .into_iter()
+        .find(|a| (a.enabled || owner.is_admin()) && (a.id == q || a.name.eq_ignore_ascii_case(q)));
+    Ok(found)
+}
+
+async fn effective_parent_model(
+    pool: &SqlitePool,
+    parent: &super::Conversation,
+) -> (Option<String>, String) {
+    let mut provider_id = parent.provider_id.clone().filter(|s| !s.trim().is_empty());
+    let mut model = parent.model.trim().to_string();
+    if (provider_id.is_none() || model.is_empty()) && parent.agent_id.is_some() {
+        if let Ok(Some(agent)) = super::agent(pool, parent.agent_id.as_deref().unwrap_or("")).await
+        {
+            if provider_id.is_none() {
+                provider_id = agent.provider_id.filter(|s| !s.trim().is_empty());
+            }
+            if model.is_empty() {
+                model = agent.model.trim().to_string();
+            }
+        }
+    }
+    (provider_id, model)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn(
     state: &Agent,
     owner: &AuthUser,
     parent_id: &str,
-    name: String,
+    name: Option<String>,
     task: String,
     context: Option<String>,
+    mode: Option<String>,
     agent_id_override: Option<String>,
+    system_prompt: Option<String>,
     model_override: Option<String>,
     background: bool,
     timeout_secs: u32,
 ) -> Result<SubagentSummary, String> {
-    let name = name.trim().to_string();
     let task = task.trim().to_string();
-    if name.is_empty() {
-        return Err("give the subagent a short name".into());
-    }
     if task.is_empty() {
         return Err("give the subagent a task to work on".into());
     }
@@ -273,7 +453,6 @@ pub async fn spawn(
         ));
     }
 
-    // Check active subagent count for this parent.
     let existing = list_for_parent(state, parent_id).await?;
     let active_count = existing.iter().filter(|s| s.running).count();
     if active_count >= MAX_ACTIVE_PER_PARENT {
@@ -282,7 +461,6 @@ pub async fn spawn(
         ));
     }
 
-    // Inherit parent's auto-approved tools + safe read-only/coordination tools.
     let mut allowed_set: HashSet<String> = parent.allowed_tools.iter().cloned().collect();
     for tool in SUBAGENT_AUTO_TOOLS {
         allowed_set.insert((*tool).to_string());
@@ -290,20 +468,116 @@ pub async fn spawn(
     let mut allowed_tools: Vec<String> = allowed_set.into_iter().collect();
     allowed_tools.sort();
 
-    // Determine agent / provider / model (inherit from parent unless overridden).
-    let child_agent_id = agent_id_override
+    let (parent_provider_id, parent_model) = effective_parent_model(&state.db, &parent).await;
+
+    let explicit_mode = mode
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| parent.agent_id.clone());
-    let child_provider_id = parent.provider_id.clone();
-    let child_model = model_override
+        .map(str::to_lowercase);
+    let agent_ref = agent_id_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let name_clean = name
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| parent.model.clone());
+        .map(str::to_string);
+
+    let want_main = explicit_mode.as_deref() == Some("main")
+        || (explicit_mode.is_none() && agent_ref.is_some());
+
+    let resolved_main: Option<super::Agent> = if want_main {
+        let lookup = agent_ref.or(name_clean.as_deref()).unwrap_or("");
+        match find_main_agent(&state.db, owner, lookup).await? {
+            Some(a) => Some(a),
+            None => {
+                let avail: Vec<String> = super::agents(&state.db)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| a.enabled || owner.is_admin())
+                    .map(|a| format!("{} ({})", a.name, a.id))
+                    .collect();
+                let hint = if avail.is_empty() {
+                    "No Main Agents are configured yet; use mode: \"temporary\" instead."
+                        .to_string()
+                } else {
+                    format!("Available Main Agents: {}.", avail.join(", "))
+                };
+                return Err(format!("Main Agent {lookup:?} was not found. {hint}"));
+            }
+        }
+    } else {
+        None
+    };
+
+    let (
+        subagent_kind,
+        child_agent_id,
+        child_provider_id,
+        child_model,
+        final_name,
+        subagent_prompt,
+    ) = if let Some(main_agent) = resolved_main {
+        let provider = main_agent
+            .provider_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or(parent_provider_id);
+        let model = model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let m = main_agent.model.trim();
+                if m.is_empty() {
+                    None
+                } else {
+                    Some(m.to_string())
+                }
+            })
+            .unwrap_or(parent_model);
+        let display_name = name_clean.unwrap_or_else(|| main_agent.name.clone());
+        (
+            "main".to_string(),
+            Some(main_agent.id),
+            provider,
+            model,
+            display_name,
+            String::new(),
+        )
+    } else {
+        let display_name =
+            name_clean.ok_or_else(|| "give the temporary subagent a short name".to_string())?;
+        let model = model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(parent_model);
+        let custom_prompt = system_prompt
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if custom_prompt.len() > super::MAX_PROMPT {
+            return Err(format!(
+                "system_prompt is limited to {} KiB",
+                super::MAX_PROMPT / 1024
+            ));
+        }
+        (
+            "temporary".to_string(),
+            None,
+            parent_provider_id,
+            model,
+            display_name,
+            custom_prompt,
+        )
+    };
 
     let child_id = Uuid::new_v4().to_string();
     let now = now_ms();
@@ -313,22 +587,24 @@ pub async fn spawn(
         "INSERT INTO ai_conversations (
             id, user_id, agent_id, provider_id, model, title, allowed_tools, effort,
             workspace_id, parent_id, subagent_name, subagent_task, subagent_depth,
-            created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            subagent_kind, subagent_prompt, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&child_id)
     .bind(owner.id)
     .bind(&child_agent_id)
     .bind(&child_provider_id)
     .bind(&child_model)
-    .bind(&name)
+    .bind(&final_name)
     .bind(&allowed_json)
     .bind(parent.effort.map_or("", super::Effort::as_str))
     .bind(&parent.workspace_id)
     .bind(parent_id)
-    .bind(&name)
+    .bind(&final_name)
     .bind(&task)
     .bind(parent.subagent_depth + 1)
+    .bind(&subagent_kind)
+    .bind(&subagent_prompt)
     .bind(now)
     .bind(now)
     .execute(&state.db)
@@ -352,7 +628,14 @@ pub async fn spawn(
     if background {
         Ok(summary)
     } else {
-        let results = wait_for(state, parent_id, Some(vec![child_id.clone()]), "all", timeout_secs).await?;
+        let results = wait_for(
+            state,
+            parent_id,
+            Some(vec![child_id.clone()]),
+            "all",
+            timeout_secs,
+        )
+        .await?;
         results
             .into_iter()
             .next()
@@ -360,8 +643,152 @@ pub async fn spawn(
     }
 }
 
-/// Send a follow-up message to an existing child subagent, keeping its full
-/// chat history & context.
+#[allow(clippy::too_many_arguments)]
+pub async fn promote_to_main(
+    state: &Agent,
+    owner: &AuthUser,
+    parent_id: &str,
+    subagent_id: &str,
+    name_override: Option<String>,
+    description_override: Option<String>,
+    system_prompt_override: Option<String>,
+    provider_id_override: Option<String>,
+    model_override: Option<String>,
+) -> Result<(super::Agent, SubagentSummary), String> {
+    let child = super::conversation(&state.db, subagent_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no subagent {subagent_id:?}"))?;
+    if child.parent_id.as_deref() != Some(parent_id) {
+        return Err(format!(
+            "subagent {subagent_id:?} does not belong to this conversation"
+        ));
+    }
+
+    let name = name_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if !child.subagent_name.trim().is_empty() {
+                child.subagent_name.trim().to_string()
+            } else {
+                child.title.trim().to_string()
+            }
+        });
+    if name.is_empty() {
+        return Err("give the Main Agent a name".into());
+    }
+    if name.len() > super::MAX_NAME {
+        return Err(format!("name is too long (max {} chars)", super::MAX_NAME));
+    }
+
+    let description = description_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| compact_preview(&child.subagent_task, 180));
+    if description.len() > super::MAX_DESCRIPTION {
+        return Err("description is too long".into());
+    }
+
+    let system_prompt = system_prompt_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if !child.subagent_prompt.trim().is_empty() {
+                child.subagent_prompt.trim().to_string()
+            } else if !child.subagent_task.trim().is_empty() {
+                format!(
+                    "You are {name}, a specialist AI agent.\n\nFocus area and working style:\n{}",
+                    child.subagent_task.trim()
+                )
+            } else {
+                format!("You are {name}, a focused specialist AI agent.")
+            }
+        });
+    if system_prompt.len() > super::MAX_PROMPT {
+        return Err(format!(
+            "system prompt is limited to {} KiB",
+            super::MAX_PROMPT / 1024
+        ));
+    }
+
+    let provider_id = provider_id_override
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| child.provider_id.clone().filter(|s| !s.trim().is_empty()));
+    if let Some(ref pid) = provider_id {
+        if super::provider(&state.db, pid)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err("that provider no longer exists".into());
+        }
+    }
+    let model = model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| child.model.trim().to_string());
+
+    let new_agent_id = super::new_id();
+    let now = now_ms();
+
+    let mut tx = state.db.begin().await.map_err(|e| e.to_string())?;
+    sqlx::query(
+        "INSERT INTO ai_agents (id, name, description, system_prompt, provider_id, model, skills, tools,
+                                temperature, max_output_tokens, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, '[]', NULL, NULL, NULL, 1, ?, ?)",
+    )
+    .bind(&new_agent_id)
+    .bind(&name)
+    .bind(&description)
+    .bind(&system_prompt)
+    .bind(&provider_id)
+    .bind(&model)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| format!("could not save Main Agent: {e}"))?;
+
+    sqlx::query(
+        "UPDATE ai_conversations
+         SET promoted_agent_id = ?, agent_id = ?, subagent_kind = 'main', subagent_prompt = ?, updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(&new_agent_id)
+    .bind(&new_agent_id)
+    .bind(&system_prompt)
+    .bind(now)
+    .bind(&child.id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| format!("could not link subagent to Main Agent: {e}"))?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+
+    let saved_agent = super::agent(&state.db, &new_agent_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "saved Main Agent disappeared".to_string())?;
+    let updated_child = super::conversation(&state.db, &child.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or(child);
+    let summary = summarize_child(state, &updated_child).await;
+
+    state.host.publish("ai.config", json!({ "what": "agents" }));
+    publish_subagent(state, owner.id, &summary);
+
+    Ok((saved_agent, summary))
+}
+
 pub async fn send_followup(
     state: &Agent,
     owner: &AuthUser,
@@ -380,7 +807,9 @@ pub async fn send_followup(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("no subagent {subagent_id:?}"))?;
     if child.parent_id.as_deref() != Some(parent_id) {
-        return Err(format!("subagent {subagent_id:?} does not belong to this conversation"));
+        return Err(format!(
+            "subagent {subagent_id:?} does not belong to this conversation"
+        ));
     }
     if state.ai.running(subagent_id) {
         return Err(format!(
@@ -415,7 +844,6 @@ pub async fn send_followup(
     }
 }
 
-/// Stop a running subagent cleanly.
 pub async fn stop(
     state: &Agent,
     owner_id: i64,
@@ -427,10 +855,11 @@ pub async fn stop(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("no subagent {subagent_id:?}"))?;
     if child.parent_id.as_deref() != Some(parent_id) {
-        return Err(format!("subagent {subagent_id:?} does not belong to this conversation"));
+        return Err(format!(
+            "subagent {subagent_id:?} does not belong to this conversation"
+        ));
     }
     state.ai.stop(subagent_id);
-    // Give the cancelled run a brief moment to record its stopped status.
     tokio::time::sleep(Duration::from_millis(80)).await;
     let updated = super::conversation(&state.db, subagent_id)
         .await
@@ -441,9 +870,6 @@ pub async fn stop(
     Ok(summary)
 }
 
-/// Wait for one, several, or all subagents of `parent_id`.
-/// `mode`: `"all"` (default) waits until every targeted subagent settles;
-/// `"any"` returns as soon as at least one targeted subagent is not running.
 pub async fn wait_for(
     state: &Agent,
     parent_id: &str,
@@ -452,7 +878,8 @@ pub async fn wait_for(
     timeout_secs: u32,
 ) -> Result<Vec<SubagentSummary>, String> {
     let wait_any = mode.eq_ignore_ascii_case("any");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(timeout_secs.min(300)));
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(u64::from(timeout_secs.min(300)));
     let notifier = state.subagents.notifier(parent_id);
 
     loop {
@@ -460,7 +887,11 @@ pub async fn wait_for(
         let target: Vec<SubagentSummary> = match &ids {
             Some(wanted) if !wanted.is_empty() => all
                 .into_iter()
-                .filter(|s| wanted.iter().any(|w| w == &s.id || w.eq_ignore_ascii_case(&s.name)))
+                .filter(|s| {
+                    wanted
+                        .iter()
+                        .any(|w| w == &s.id || w.eq_ignore_ascii_case(&s.name))
+                })
                 .collect(),
             _ => all,
         };
@@ -481,7 +912,6 @@ pub async fn wait_for(
     }
 }
 
-/// Start one assistant reply turn inside a subagent conversation.
 async fn start_subagent_turn(
     state: &Agent,
     owner: &AuthUser,
@@ -538,21 +968,14 @@ async fn start_subagent_turn(
         .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
 
-    let job = super::api::ai::build_subagent_job(
-        state,
-        owner,
-        &child,
-        prepared,
-        reply_id,
-    )
-    .await
-    .map_err(|e| e.public_message())?;
+    let job = super::api::ai::build_subagent_job(state, owner, &child, prepared, reply_id)
+        .await
+        .map_err(|e| e.public_message())?;
 
     reservation.start(state.clone(), job);
     Ok(())
 }
 
-/// Extract all `artifact` tool outputs from a conversation's messages.
 pub fn extract_artifacts_from_messages(
     conversation_id: &str,
     conversation_title: &str,
@@ -599,8 +1022,6 @@ pub fn extract_artifacts_from_messages(
     out
 }
 
-/// List all artifacts across a user's conversations (including subagents),
-/// newest first, for the Artifacts Hub.
 pub async fn list_all_artifacts(
     pool: &SqlitePool,
     user_id: i64,
@@ -633,7 +1054,6 @@ pub async fn list_all_artifacts(
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
 
-    // Track per-(conversation, artifact key) latest version in chronological order first.
     let mut ordered = Vec::with_capacity(rows.len());
     for row in rows.into_iter().rev() {
         let conv_id: String = row.get("conversation_id");
@@ -701,7 +1121,6 @@ pub async fn list_all_artifacts(
         }
     }
 
-    // Return newest first, capped at `limit`.
     results.reverse();
     results.truncate(limit);
     Ok(results)
@@ -737,8 +1156,8 @@ mod tests {
         .unwrap();
 
         sqlx::query(
-            "INSERT INTO ai_conversations (id, user_id, title, parent_id, subagent_name, subagent_task, subagent_depth, created_at, updated_at)
-             VALUES ('sub-1', 1, 'UI Builder', 'parent-1', 'UI Builder', 'Build dashboard', 1, 110, 110)",
+            "INSERT INTO ai_conversations (id, user_id, title, parent_id, subagent_name, subagent_task, subagent_depth, subagent_kind, created_at, updated_at)
+             VALUES ('sub-1', 1, 'UI Builder', 'parent-1', 'UI Builder', 'Build dashboard', 1, 'temporary', 110, 110)",
         )
         .execute(&pool)
         .await

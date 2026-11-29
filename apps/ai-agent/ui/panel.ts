@@ -11,13 +11,15 @@ import { iconSvg } from "../../core/icons";
 import type { Badge, ViewTarget } from "./view";
 
 /** What reopens a tab (kept with the window). */
-export type TabSpec = { t: "artifact"; callId: string } | { t: "view"; target: ViewTarget } | { t: "activity" };
+export type TabSpec = { t: "artifact"; callId: string } | { t: "view"; target: ViewTarget } | { t: "activity" } | { t: "subagent"; id: string };
 
 export interface TabView {
   /** The same key is the same tab: opening it again shows that tab. */
   key: string;
   title: string;
   badge: Badge;
+  /** Live pulsing indicator dot on the tab (for streaming subagents / running jobs). */
+  live?: boolean;
   /** An icon address for the badge (a site's), loaded as a picture. */
   badgeImage?: string;
   /** Where it is (a path or address), for the path bar. */
@@ -158,8 +160,9 @@ export function createSidePanel(ctx: AppContext, hooks: PanelHooks): SidePanel {
     });
     const tab = h(
       "div",
-      { class: "ai-tab", role: "tab", tabIndex: 0, title: view.where || view.title, dataset: { key: view.key } },
+      { class: `ai-tab${view.live ? " is-live" : ""}`, role: "tab", tabIndex: 0, title: view.where || view.title, dataset: { key: view.key } },
       badgeEl(view),
+      view.live ? h("span", { class: "ai-tab-live-dot", ariaHidden: true }) : null,
       h("span", { class: "ai-tab-title" }, view.title),
       close,
     );

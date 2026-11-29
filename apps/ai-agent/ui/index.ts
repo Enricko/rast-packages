@@ -18,8 +18,16 @@ import {
   createActivityPanelView,
   createActivityStrip,
   createArtifactsHub,
+  createHarnessHeader,
+  createSubagentPanelView,
+  openPromoteSubagentModal,
+  openSpawnSubagentModal,
+  type ActivityCallbacks,
   type ActivityPanelView,
+  type HarnessTab,
+  type SubagentPanelView,
 } from "./activity";
+import { createStatisticsView, createTrajectoryView } from "./harness-views";
 import { artifactCard, artifactKey, createArtifactView, type ArtifactView } from "./artifact";
 import { createAttachments, picture, sentFiles } from "./attachments";
 import { askCard } from "./ask";
@@ -67,6 +75,7 @@ import {
   type DeltaEvent,
   type JobEvent,
   type SubagentEvent,
+  type SubagentSummary,
   type Effort,
   type Message,
   type MessageEvent,
@@ -377,19 +386,21 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     { class: "btn btn-ghost btn-icon btn-sm ai-side-toggle", type: "button", title: "Chats", ariaLabel: "Show chats" },
     iconSvg("menu", 16),
   );
-  // Brings back a hidden panel and its tabs.
+  // Toggles the live side panel (Agent Team, Subagent Inspectors, Artifacts, Files).
   const panelButton = h(
     "button",
-    { class: "btn btn-ghost btn-sm ai-panel-show hidden", type: "button", title: "Show the panel", ariaLabel: "Show the panel" },
+    { class: "btn btn-ghost btn-sm ai-panel-show", type: "button", title: "Toggle live side panel", ariaLabel: "Toggle side panel" },
     iconSvg("layers", 15),
-    h("span", { class: "ai-panel-count" }),
+    h("span", { class: "ai-panel-count hidden" }),
   );
+  const headPillsSlot = h("div", { class: "ai-head-pills-slot" });
   const head = h(
     "header",
     { class: "ai-head" },
     sideToggle,
     headAvatar,
     h("div", { class: "ai-head-text" }, titleEl, h("span", { class: "ai-head-sub" }, subEl, ownerEl)),
+    headPillsSlot,
     panelButton,
     menuButton,
   );
@@ -490,21 +501,69 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   );
   const dropHint = h("div", { class: "ai-drop-hint", ariaHidden: true }, iconSvg("attach", 22), h("span", {}, "Drop files to add them"));
   const parentBanner = h("div", { class: "ai-parent-banner hidden" });
-  const activityCallbacks = {
+  const activityCallbacks: ActivityCallbacks = {
+    onInspectSubagent: (sub: SubagentSummary) => openSubagentPanel(sub),
     onOpenSubagent: (subConvId: string) => void openConversation(subConvId),
     onStopSubagent: (subId: string) => {
       if (!current) return;
+      const parentId = current.conversation.parentId || current.conversation.id;
       void ctx.api
-        .post(`/api/ai/conversations/${encodeURIComponent(current.conversation.id)}/subagents/${encodeURIComponent(subId)}/stop`)
+        .post(`/api/ai/conversations/${encodeURIComponent(parentId)}/subagents/${encodeURIComponent(subId)}/stop`)
         .then(() => ctx.toast.info("Subagent stopped."))
         .catch((err) => ctx.toast.error(errorMessage(err)));
     },
     onMessageSubagent: (subId: string, msg: string) => {
       if (!current) return;
+      const parentId = current.conversation.parentId || current.conversation.id;
       void ctx.api
-        .post(`/api/ai/conversations/${encodeURIComponent(current.conversation.id)}/subagents/${encodeURIComponent(subId)}/message`, { message: msg })
+        .post(`/api/ai/conversations/${encodeURIComponent(parentId)}/subagents/${encodeURIComponent(subId)}/message`, { message: msg })
         .then(() => ctx.toast.success("Sent to subagent."))
         .catch((err) => ctx.toast.error(errorMessage(err)));
+    },
+    onPromoteSubagent: (sub: SubagentSummary) => {
+      if (!current || !isAdmin) return;
+      const parentId = sub.parentId || current.conversation.parentId || current.conversation.id;
+      openPromoteSubagentModal(ctx, sub, {
+        onSubmit: async (payload) => {
+          const res = await ctx.api.post<{ agent: { name: string }; subagent: SubagentSummary }>(
+            `/api/ai/conversations/${encodeURIComponent(parentId)}/subagents/${encodeURIComponent(sub.id)}/promote`,
+            payload,
+          );
+          ctx.toast.success(`Saved "${res.agent.name}" to Main Agents — now reusable in all conversations.`);
+          await loadOptions();
+          if (current?.conversation.id === sub.id) {
+            current.conversation.subagentKind = "main";
+            current.conversation.promotedAgentId = res.subagent.promotedAgentId;
+          }
+          syncActivity();
+        },
+      });
+    },
+    onSpawnSubagent: (preset) => {
+      if (!current) {
+        ctx.toast.info("Send a message or open a chat first to spawn subagents.");
+        return;
+      }
+      const targetParent = current.conversation.id;
+      openSpawnSubagentModal(ctx, {
+        agents: options?.agents ?? [],
+        providers: options?.providers ?? [],
+        preset,
+        onSubmit: async (payload) => {
+          const res = await ctx.api.post<{ subagent: SubagentSummary }>(
+            `/api/ai/conversations/${encodeURIComponent(targetParent)}/subagents`,
+            payload,
+          );
+          ctx.toast.success(`Spawned ${res.subagent.kind === "main" ? "Main Agent" : "temporary subagent"} "${res.subagent.name}".`);
+          if (current?.conversation.id === targetParent) {
+            const listSubs = [...(current.subagents ?? [])];
+            if (!listSubs.some((s) => s.id === res.subagent.id)) listSubs.push(res.subagent);
+            current.subagents = listSubs;
+            syncActivity();
+            openSubagentPanel(res.subagent);
+          }
+        },
+      });
     },
     onKillJob: (jobId: string) => {
       if (!current) return;
@@ -519,8 +578,39 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     },
     onOpenPanel: () => openActivityPanel(),
   };
+
+  function syncHarnessTab(tab: HarnessTab): void {
+    const isChat = tab === "chat";
+    scrollArea.classList.toggle("hidden", !isChat);
+    composer.classList.toggle("is-tab-hidden", !isChat);
+    activityStrip.el.classList.toggle("is-tab-hidden", !isChat);
+    trajectoryView.el.classList.toggle("hidden", tab !== "trajectory");
+    statisticsView.el.classList.toggle("hidden", tab !== "statistics");
+    if (tab === "trajectory") trajectoryView.update(current, isAdmin);
+    if (tab === "statistics") statisticsView.update(current, isAdmin);
+  }
+
+  const harnessHeader = createHarnessHeader(ctx, {
+    ...activityCallbacks,
+    onTabChange: (tab) => syncHarnessTab(tab),
+  });
+  headPillsSlot.replaceWith(harnessHeader.pills);
+  const trajectoryView = createTrajectoryView(activityCallbacks);
+  const statisticsView = createStatisticsView();
   const activityStrip = createActivityStrip(activityCallbacks);
-  const main = h("section", { class: "ai-main" }, head, parentBanner, scrollArea, activityStrip.el, composer, dropHint);
+  const main = h(
+    "section",
+    { class: "ai-main" },
+    head,
+    harnessHeader.subnav,
+    parentBanner,
+    scrollArea,
+    trajectoryView.el,
+    statisticsView.el,
+    activityStrip.el,
+    composer,
+    dropHint,
+  );
   const settingsHost = h("section", { class: "ai-settings hidden" });
   const scrim = h("div", { class: "ai-scrim" });
   // The panel beside the chat: tabs of artifacts, files and web pages
@@ -542,7 +632,17 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   ctx.root.append(side, main, panel.el, settingsHost, scrim);
   const tabMemory = new Map<string, Params>();
 
-  panelButton.addEventListener("click", () => panel.setHidden(false));
+  panelButton.addEventListener("click", () => {
+    if (panel.isOpen()) {
+      panel.setHidden(true);
+      syncPanel();
+    } else if (panel.views().length > 0) {
+      panel.setHidden(false);
+      syncPanel();
+    } else {
+      openActivityPanel();
+    }
+  });
 
   /** The panel shows beside the chat (not over Settings). */
   function syncPanel(): void {
@@ -551,42 +651,88 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     ctx.root.classList.toggle("has-artifact", shown);
     if (shown && !was) ctx.root.classList.remove("ai-side-open");
     const tabs = panel.views().length;
-    panelButton.classList.toggle("hidden", !tabs || panel.isOpen());
-    panelButton.querySelector(".ai-panel-count")!.textContent = String(tabs);
-    panelButton.title = tabs === 1 ? "Show the panel (1 tab)" : `Show the panel (${tabs} tabs)`;
+    const countEl = panelButton.querySelector(".ai-panel-count") as HTMLElement;
+    countEl.textContent = String(tabs);
+    countEl.classList.toggle("hidden", tabs === 0);
+    panelButton.classList.toggle("is-active", shown);
+    panelButton.title = shown ? "Hide the side panel" : tabs ? `Show the side panel (${tabs} tabs)` : "Open live Agent Team panel";
   }
 
   function openActivityPanel(): void {
     const subs = current?.subagents ?? [];
     const jobs = current?.jobs ?? [];
+    const mainAgents = options?.agents ?? [];
     const ro = Boolean(current?.readOnly);
     const existing = panel.get("activity") as ActivityPanelView | undefined;
     if (existing) {
-      existing.update(subs, jobs, ro);
+      existing.update(subs, jobs, mainAgents, ro, isAdmin);
       panel.activate("activity");
       panel.setHidden(false);
       syncPanel();
       return;
     }
     const view = createActivityPanelView(activityCallbacks);
-    view.update(subs, jobs, ro);
+    view.update(subs, jobs, mainAgents, ro, isAdmin);
     panel.open(view);
     panel.setHidden(false);
     syncPanel();
   }
 
+  function openSubagentPanel(sub: SubagentSummary): void {
+    const key = `subagent:${sub.id}`;
+    const ro = Boolean(current?.readOnly);
+    const existing = panel.get(key) as SubagentPanelView | undefined;
+    if (existing) {
+      existing.updateSummary(sub, ro, isAdmin);
+      panel.activate(key);
+      panel.setHidden(false);
+      syncPanel();
+      return;
+    }
+    const view = createSubagentPanelView(ctx, sub, ro, isAdmin, activityCallbacks);
+    panel.open(view);
+    panel.setHidden(false);
+    syncPanel();
+  }
+
+  let activityFrame = 0;
+  function scheduleSyncActivity(): void {
+    if (activityFrame) return;
+    activityFrame = window.requestAnimationFrame(() => {
+      activityFrame = 0;
+      syncActivity();
+    });
+  }
+
   function syncActivity(): void {
     const subs = current?.subagents ?? [];
     const jobs = current?.jobs ?? [];
+    const mainAgents = options?.agents ?? [];
     const ro = Boolean(current?.readOnly);
-    activityStrip.update(subs, jobs, ro);
+    harnessHeader.update({
+      hasConversation: Boolean(current),
+      subagents: subs,
+      jobs,
+      mainAgents,
+      readOnly: ro,
+      isAdmin,
+    });
+    activityStrip.update(subs, jobs, ro, isAdmin);
     const view = panel.get("activity") as ActivityPanelView | undefined;
-    if (view) view.update(subs, jobs, ro);
+    if (view) view.update(subs, jobs, mainAgents, ro, isAdmin);
+    for (const sub of subs) {
+      const subView = panel.get(`subagent:${sub.id}`) as SubagentPanelView | undefined;
+      if (subView) subView.updateSummary(sub, ro, isAdmin);
+    }
+    trajectoryView.update(current, isAdmin);
+    statisticsView.update(current, isAdmin);
+
     const parentId = current?.conversation.parentId;
     if (parentId) {
       const parentTitle = current?.parentTitle || "Parent chat";
       const roleName = current?.conversation.subagentName || current?.conversation.title || "Subagent";
       const task = current?.conversation.subagentTask || "";
+      const isMain = current?.conversation.subagentKind === "main" || Boolean(current?.conversation.promotedAgentId);
       const bannerNodes: HTMLElement[] = [
         h(
           "button",
@@ -599,8 +745,44 @@ function mountAgentApp(ctx: AppContext): AppInstance {
           h("span", {}, `Back to ${parentTitle}`),
         ),
         h("span", { class: "ai-parent-badge" }, iconSvg("sparkle", 12), h("span", {}, `Subagent · ${roleName}`)),
+        h("span", { class: `ai-kind-pill ${isMain ? "is-main" : "is-temp"}` }, isMain ? "Main Agent" : "Temporary"),
       ];
       if (task) bannerNodes.push(h("span", { class: "ai-parent-task small muted", title: task }, task));
+      if (!ro && isAdmin && !isMain && current) {
+        const subStub: SubagentSummary = {
+          id: current.conversation.id,
+          conversationId: current.conversation.id,
+          parentId,
+          name: roleName,
+          task,
+          kind: "temporary",
+          systemPrompt: current.conversation.subagentPrompt || "",
+          status: current.conversation.running ? "running" : "done",
+          running: current.conversation.running,
+          waiting: current.conversation.waiting,
+          model: current.conversation.model,
+          depth: current.conversation.subagentDepth ?? 1,
+          createdAt: current.conversation.createdAt,
+          updatedAt: current.conversation.updatedAt,
+          messageCount: current.messages.length,
+          artifactCount: 0,
+          preview: "",
+          error: "",
+          artifacts: [],
+        };
+        bannerNodes.push(
+          h(
+            "button",
+            {
+              class: "btn btn-sm ai-promote-btn",
+              type: "button",
+              onClick: () => activityCallbacks.onPromoteSubagent(subStub),
+            },
+            iconSvg("plus", 12),
+            h("span", {}, "Save to Main Agents"),
+          ),
+        );
+      }
       parentBanner.replaceChildren(...bannerNodes);
       parentBanner.classList.remove("hidden");
     } else {
@@ -624,7 +806,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   }
 
   function toSaved(spec: TabSpec): SavedTab | null {
-    if (spec.t === "activity") return null;
+    if (spec.t === "activity" || spec.t === "subagent") return null;
     if (spec.t === "artifact") return { a: spec.callId };
     const target = spec.target;
     if (target.path) return { p: target.path };
@@ -1012,6 +1194,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     renderPicker();
     renderAllowance();
     updateComposer();
+    syncActivity();
     if (!current) renderThread();
     void usage.refresh();
   }
@@ -2476,17 +2659,48 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   unsubscribers.push(
     realtime.on<DeltaEvent>("ai.delta", (delta) => {
       hear(delta.messageId);
+      // 1. Live streaming in any open side-panel Subagent Inspector tab.
+      const subPanel = panel.get(`subagent:${delta.conversationId}`) as SubagentPanelView | undefined;
+      if (subPanel) subPanel.applyLiveDelta(delta);
+
+      // 2. Live streaming preview in parent chat's subagent summary (header, panel, trajectory).
+      if (current && (delta.parentId === current.conversation.id || current.subagents?.some((s) => s.id === delta.conversationId))) {
+        const sub = current.subagents?.find((s) => s.id === delta.conversationId);
+        if (sub) {
+          sub.running = true;
+          sub.status = "running";
+          if (delta.text) {
+            const combined = `${sub.preview || ""}${delta.text}`;
+            sub.preview = combined.length > 360 ? `…${combined.slice(-359)}` : combined;
+          }
+          if (delta.reasoning) {
+            const rCombined = `${sub.reasoningPreview || ""}${delta.reasoning}`;
+            sub.reasoningPreview = rCombined.length > 220 ? `…${rCombined.slice(-219)}` : rCombined;
+          }
+          scheduleSyncActivity();
+        }
+      }
+
+      // 3. Main open conversation streaming.
       if (!current || current.conversation.id !== delta.conversationId) return;
       const result = applyDelta(current, delta);
       if (result === "stale") void openConversation(current.conversation.id, { quiet: true });
       else if (result === "applied") {
         const message = current.messages.find((m) => m.id === delta.messageId);
         if (message) refreshMessage(message);
+        trajectoryView.update(current, isAdmin);
+        statisticsView.update(current, isAdmin);
       }
     }),
     realtime.on<MessageEvent>("ai.message", (event) => {
       hear(event.message.id);
       runAppCalls(event.conversationId, event.message);
+      const subPanel = panel.get(`subagent:${event.conversationId}`) as SubagentPanelView | undefined;
+      if (subPanel) subPanel.applyLiveMessage(event);
+      if (sideMode === "artifacts" && event.message.role === "assistant") {
+        const hasArt = event.message.content.some((b) => b.type === "tool" && b.name === "artifact" && b.status === "done");
+        if (hasArt) void artifactsHub.load(search.value);
+      }
       const listed = conversations.find((c) => c.id === event.conversationId);
       const waiting = event.message.role === "assistant" ? event.message.status === "waiting" : listed?.waiting;
       if (listed && (listed.running !== event.running || listed.waiting !== waiting)) {
@@ -2518,6 +2732,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       noticeArtifacts();
       noticeOpens();
       updateComposer();
+      trajectoryView.update(current, isAdmin);
+      statisticsView.update(current, isAdmin);
     }),
     realtime.on<ConversationEvent>("ai.conversation", (event) => {
       if (event.deleted) {
@@ -2652,7 +2868,11 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     allowanceRefresh.cancel();
     quotaRefresh.cancel();
     searchRefresh.cancel();
+    if (activityFrame) window.cancelAnimationFrame(activityFrame);
     activityStrip.dispose();
+    harnessHeader.dispose();
+    trajectoryView.dispose();
+    statisticsView.dispose();
     usage.dispose();
     modelMenu.close();
     workspaces.close();

@@ -165,6 +165,7 @@ impl Jobs {
     }
 
     /// Start a command in the background and return its job snapshot immediately.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         self: &Arc<Self>,
         state: Agent,
@@ -200,7 +201,11 @@ impl Jobs {
             let running_count = inner
                 .by_chat
                 .get(&conversation_id)
-                .map(|list| list.iter().filter(|j| j.status == JobStatus::Running).count())
+                .map(|list| {
+                    list.iter()
+                        .filter(|j| j.status == JobStatus::Running)
+                        .count()
+                })
                 .unwrap_or(0);
             if running_count >= MAX_CONCURRENT_PER_CHAT {
                 return Err(format!(
@@ -341,7 +346,11 @@ impl Jobs {
         inner
             .by_chat
             .get(conversation_id)
-            .map(|list| list.iter().filter(|j| j.status == JobStatus::Running).count())
+            .map(|list| {
+                list.iter()
+                    .filter(|j| j.status == JobStatus::Running)
+                    .count()
+            })
             .unwrap_or(0)
     }
 
@@ -455,12 +464,13 @@ impl Jobs {
 }
 
 fn publish_job(state: &Agent, snapshot: &JobSnapshot) {
+    let include_output = snapshot.status.is_terminal();
     state.host.publish_user_and_admin(
         "ai.job",
         snapshot.owner_id,
         json!({
             "conversationId": snapshot.conversation_id,
-            "job": snapshot.json(false),
+            "job": snapshot.json(include_output),
         }),
     );
 }

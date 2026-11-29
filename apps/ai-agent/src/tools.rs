@@ -164,15 +164,8 @@ pub fn is_tool(name: &str) -> bool {
 /// (`use_app` with a reading method) is what the person sees anyway.
 pub fn asks_first(name: &str, input: &Value) -> bool {
     match name {
-        ARTIFACT
-        | OPEN_APP
-        | JOB_LIST
-        | JOB_OUTPUT
-        | SPAWN_AGENT
-        | LIST_AGENTS
-        | WAIT_AGENTS
-        | MESSAGE_AGENT
-        | STOP_AGENT => false,
+        ARTIFACT | OPEN_APP | JOB_LIST | JOB_OUTPUT | SPAWN_AGENT | LIST_AGENTS | WAIT_AGENTS
+        | MESSAGE_AGENT | STOP_AGENT => false,
         USE_APP => !super::use_app::reads(input),
         _ => true,
     }
@@ -356,7 +349,13 @@ pub async fn available(state: &Agent, user: &AuthUser) -> Available {
         None
     };
     if out.shell.is_some() {
-        out.names.extend([RUN_COMMAND, START_BACKGROUND, JOB_LIST, JOB_OUTPUT, JOB_KILL]);
+        out.names.extend([
+            RUN_COMMAND,
+            START_BACKGROUND,
+            JOB_LIST,
+            JOB_OUTPUT,
+            JOB_KILL,
+        ]);
     }
     if out.shell == Some(Shell::Root) {
         out.home_on_disk = Some(state.host.home_dir(&user.username).display().to_string());
@@ -372,7 +371,13 @@ pub async fn available(state: &Agent, user: &AuthUser) -> Available {
         out.names.push(BROWSER);
     }
     out.names.push(ARTIFACT);
-    out.names.extend([SPAWN_AGENT, LIST_AGENTS, WAIT_AGENTS, MESSAGE_AGENT, STOP_AGENT]);
+    out.names.extend([
+        SPAWN_AGENT,
+        LIST_AGENTS,
+        WAIT_AGENTS,
+        MESSAGE_AGENT,
+        STOP_AGENT,
+    ]);
     out.names.push(ASK);
     out.apps = state.host.apps(user).await;
     if !out.apps.is_empty() {
@@ -604,18 +609,20 @@ pub fn spec(name: &str, shell: Option<Shell>, guarded: bool) -> Option<ToolSpec>
             ),
         ),
         SPAWN_AGENT => (
-            "Spawn a subagent that works simultaneously on a focused task in its own persistent chat (with full history and artifacts). By default background is true so you get its id immediately and can launch multiple subagents in parallel in the same turn or continue other work. Collect results later with wait_agents or inspect with list_agents.".to_string(),
+            "Spawn a parallel subagent in its own persistent chat (with live streaming, history, and artifacts). Choose either mode: 'main' (run one of the existing Main Agents configured in RAST by passing its id or name in agent_id) or mode: 'temporary' (default — create an ad-hoc specialist with a custom name and optional system_prompt that the user can later save as a permanent Main Agent). By default background is true so you can launch multiple subagents concurrently in one turn and collect results with wait_agents.".to_string(),
             schema(
                 json!({
-                    "name": {"type": "string", "description": "Short role or task name shown in the UI (e.g. 'Backend Reviewer', 'UI Builder')"},
+                    "mode": {"type": "string", "enum": ["temporary", "main"], "description": "'temporary' (default) for an ad-hoc worker for this chat, or 'main' to run an existing configured Main Agent"},
+                    "agent_id": {"type": "string", "description": "When mode is 'main' (or reusing an existing Main Agent), the Main Agent's id or name"},
+                    "name": {"type": "string", "description": "Short role or task name shown in the UI (required for temporary subagents; optional override when using a Main Agent)"},
+                    "system_prompt": {"type": "string", "description": "Optional custom role/instructions for a temporary subagent (carried over if the user saves it as a permanent Main Agent)"},
                     "task": {"type": "string", "description": "Clear, self-contained instructions for the subagent"},
                     "context": {"type": "string", "description": "Optional background context, file paths, or constraints from this chat"},
-                    "agent_id": {"type": "string", "description": "Optional agent profile id to use instead of inheriting this chat's agent"},
                     "model": {"type": "string", "description": "Optional model name override"},
                     "background": {"type": "boolean", "description": "If true (default), return immediately while the subagent runs concurrently; if false, wait for its result"},
                     "timeout_seconds": {"type": "integer", "description": "When background is false, maximum seconds to wait (default 180, max 300)"},
                 }),
-                &["name", "task"],
+                &["task"],
             ),
         ),
         LIST_AGENTS => (
@@ -1065,7 +1072,10 @@ async fn run_tool(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if background {
-                let label = input.get("label").and_then(Value::as_str).map(str::to_string);
+                let label = input
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 let timeout = input
                     .get("timeout_seconds")
                     .and_then(Value::as_u64)
@@ -1085,15 +1095,19 @@ async fn run_tool(
                     "status": snap.status.as_str(),
                     "message": format!("Started background job {} ({}). Continue working or call job_output to check/wait.", snap.id, snap.label),
                 }))
-                .unwrap_or_else(|_| snap.id));
+                .unwrap_or(snap.id));
             }
             let secs = command_secs(available, input);
-            let output = execute_shell_command(state, user, available, command, secs, run_id).await?;
+            let output =
+                execute_shell_command(state, user, available, command, secs, run_id).await?;
             Ok(command_answer(available, &output, secs))
         }
         START_BACKGROUND => {
             let command = text_arg(input, "command")?;
-            let label = input.get("label").and_then(Value::as_str).map(str::to_string);
+            let label = input
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let timeout = input
                 .get("timeout_seconds")
                 .and_then(Value::as_u64)
@@ -1113,7 +1127,7 @@ async fn run_tool(
                 "status": snap.status.as_str(),
                 "message": format!("Started background job {} ({}). You can continue working, start more jobs, or call job_output later.", snap.id, snap.label),
             }))
-            .unwrap_or_else(|_| snap.id))
+            .unwrap_or(snap.id))
         }
         JOB_LIST => {
             let jobs = state.jobs.list(conversation);
@@ -1152,14 +1166,39 @@ async fn run_tool(
         JOB_KILL => {
             let job_id = text_arg(input, "job_id")?.trim();
             let snap = state.jobs.kill(state, conversation, job_id)?;
-            Ok(format!("Background job {} ({}) is now {}.", snap.id, snap.label, snap.status.as_str()))
+            Ok(format!(
+                "Background job {} ({}) is now {}.",
+                snap.id,
+                snap.label,
+                snap.status.as_str()
+            ))
         }
         SPAWN_AGENT => {
-            let name = text_arg(input, "name")?.to_string();
+            let name = input
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let task = text_arg(input, "task")?.to_string();
-            let context = input.get("context").and_then(Value::as_str).map(str::to_string);
-            let agent_id = input.get("agent_id").and_then(Value::as_str).map(str::to_string);
-            let model = input.get("model").and_then(Value::as_str).map(str::to_string);
+            let context = input
+                .get("context")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let mode = input
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let agent_id = input
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let system_prompt = input
+                .get("system_prompt")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let model = input
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let background = input
                 .get("background")
                 .and_then(Value::as_bool)
@@ -1176,7 +1215,9 @@ async fn run_tool(
                 name,
                 task,
                 context,
+                mode,
                 agent_id,
+                system_prompt,
                 model,
                 background,
                 timeout,
@@ -1186,7 +1227,7 @@ async fn run_tool(
             if !background {
                 out["output"] = json!(cap(&summary.full_output, 24_000, false));
             }
-            Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| summary.id))
+            Ok(serde_json::to_string_pretty(&out).unwrap_or(summary.id))
         }
         LIST_AGENTS => {
             let list = super::subagents::list_for_parent(state, conversation).await?;
@@ -1197,25 +1238,20 @@ async fn run_tool(
             Ok(serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into()))
         }
         WAIT_AGENTS => {
-            let ids: Option<Vec<String>> = input
-                .get("ids")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                });
-            let mode = input
-                .get("mode")
-                .and_then(Value::as_str)
-                .unwrap_or("all");
+            let ids: Option<Vec<String>> = input.get("ids").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            });
+            let mode = input.get("mode").and_then(Value::as_str).unwrap_or("all");
             let timeout = input
                 .get("timeout_seconds")
                 .and_then(Value::as_u64)
                 .unwrap_or(120)
                 .min(300) as u32;
-            let results = super::subagents::wait_for(state, conversation, ids, mode, timeout).await?;
+            let results =
+                super::subagents::wait_for(state, conversation, ids, mode, timeout).await?;
             if results.is_empty() {
                 return Ok("No matching subagents found in this conversation.".into());
             }
@@ -1256,12 +1292,15 @@ async fn run_tool(
             if !background {
                 out["output"] = json!(cap(&summary.full_output, 24_000, false));
             }
-            Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| summary.id))
+            Ok(serde_json::to_string_pretty(&out).unwrap_or(summary.id))
         }
         STOP_AGENT => {
             let id = text_arg(input, "id")?.trim();
             let summary = super::subagents::stop(state, user.id, conversation, id).await?;
-            Ok(format!("Subagent \"{}\" ({}) is now {}.", summary.name, summary.id, summary.status))
+            Ok(format!(
+                "Subagent \"{}\" ({}) is now {}.",
+                summary.name, summary.id, summary.status
+            ))
         }
         WEB_SEARCH => {
             let query = text_arg(input, "query")?.trim().to_string();

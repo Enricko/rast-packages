@@ -11,6 +11,15 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.14.0",
+    date: "2026-11-29",
+    items: [
+      "Main vs. Temporary Subagents & Promotion: spawn either a configured Main Agent or a Temporary ad-hoc specialist with custom instructions, and promote any temporary subagent into a permanent Main Agent.",
+      "Spawn Subagents from the UI: launch Main or Temporary subagents directly from any chat and inspect live messages, artifacts, and controls in the dedicated Subagent side panel.",
+      "Live Trajectory & Statistics views: switch between Chat, Trajectory, and Statistics in the header with live Team, Subagents, and Jobs dropdown pills.",
+    ],
+  },
+  {
     version: "1.13.0",
     date: "2026-11-29",
     items: [

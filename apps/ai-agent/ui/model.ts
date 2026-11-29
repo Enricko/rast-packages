@@ -127,10 +127,13 @@ export function retryLabel(retry: Pick<Retry, "attempt" | "of">, msLeft: number)
   return `Retrying ${retry.attempt}/${retry.of} in ${Math.max(0, Math.ceil(msLeft / 1000))}s`;
 }
 
+export type SubagentKind = "temporary" | "main";
+
 export interface SubagentPreview {
   id: string;
   name: string;
   task: string;
+  kind?: SubagentKind;
   running: boolean;
   waiting: boolean;
   updatedAt: number;
@@ -142,6 +145,11 @@ export interface SubagentSummary {
   parentId: string;
   name: string;
   task: string;
+  kind: SubagentKind;
+  agentId?: string | null;
+  agentName?: string;
+  systemPrompt?: string;
+  promotedAgentId?: string | null;
   status: string;
   running: boolean;
   waiting: boolean;
@@ -149,9 +157,17 @@ export interface SubagentSummary {
   depth: number;
   createdAt: number;
   updatedAt: number;
+  elapsedMs?: number;
   messageCount: number;
   artifactCount: number;
+  toolCount?: number;
+  activeTool?: string | null;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  estimatedCost?: number;
   preview: string;
+  reasoningPreview?: string;
   error: string;
   artifacts: ArtifactHistoryItem[];
 }
@@ -219,6 +235,9 @@ export interface Conversation {
   subagentName?: string;
   subagentTask?: string;
   subagentDepth?: number;
+  subagentKind?: SubagentKind;
+  subagentPrompt?: string;
+  promotedAgentId?: string | null;
   /** Live counts & nested summaries for parent chats. */
   subagentCount?: number;
   activeSubagents?: number;
@@ -407,6 +426,7 @@ export interface Options {
 
 export interface DeltaEvent {
   conversationId: string;
+  parentId?: string | null;
   messageId: number;
   seq: number;
   text: string;
@@ -415,6 +435,7 @@ export interface DeltaEvent {
 
 export interface MessageEvent {
   conversationId: string;
+  parentId?: string | null;
   message: Message;
   running: boolean;
   /** Deltas of the running reply already in `message`. */

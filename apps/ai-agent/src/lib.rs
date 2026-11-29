@@ -1585,6 +1585,12 @@ pub struct Conversation {
     pub subagent_name: String,
     pub subagent_task: String,
     pub subagent_depth: i64,
+    /// `"temporary"` (ad-hoc for this chat) or `"main"` (backed by an `ai_agents` profile).
+    pub subagent_kind: String,
+    /// Optional custom role instructions for a temporary subagent.
+    pub subagent_prompt: String,
+    /// If this temporary subagent was promoted to a permanent Main Agent, its id.
+    pub promoted_agent_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1606,6 +1612,9 @@ impl Conversation {
             "subagentName": self.subagent_name,
             "subagentTask": self.subagent_task,
             "subagentDepth": self.subagent_depth,
+            "subagentKind": self.subagent_kind,
+            "subagentPrompt": self.subagent_prompt,
+            "promotedAgentId": self.promoted_agent_id,
             "createdAt": self.created_at,
             "updatedAt": self.updated_at,
             "running": running,
@@ -1640,19 +1649,24 @@ pub fn conversation_from_row(row: &sqlx::sqlite::SqliteRow) -> Conversation {
             .try_get::<Option<String>, _>("workspace_id")
             .ok()
             .flatten(),
-        parent_id: row
-            .try_get::<Option<String>, _>("parent_id")
-            .ok()
-            .flatten(),
+        parent_id: row.try_get::<Option<String>, _>("parent_id").ok().flatten(),
         subagent_name: row
             .try_get::<String, _>("subagent_name")
             .unwrap_or_default(),
         subagent_task: row
             .try_get::<String, _>("subagent_task")
             .unwrap_or_default(),
-        subagent_depth: row
-            .try_get::<i64, _>("subagent_depth")
-            .unwrap_or(0),
+        subagent_depth: row.try_get::<i64, _>("subagent_depth").unwrap_or(0),
+        subagent_kind: row
+            .try_get::<String, _>("subagent_kind")
+            .unwrap_or_else(|_| "temporary".to_string()),
+        subagent_prompt: row
+            .try_get::<String, _>("subagent_prompt")
+            .unwrap_or_default(),
+        promoted_agent_id: row
+            .try_get::<Option<String>, _>("promoted_agent_id")
+            .ok()
+            .flatten(),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     }
@@ -2090,7 +2104,7 @@ pub fn system_prompt(
         ));
         if tools.has(tools::SPAWN_AGENT) || tools.has(tools::START_BACKGROUND) {
             prompt.push_str(
-                "\n\n# Parallel Multi-Agent & Background Processes\n\nYou can work on independent tasks simultaneously instead of waiting 1-by-1:\n- Use `spawn_agent` to launch multiple subagents in parallel (each gets its own persistent chat history and artifacts). By default `background: true` returns immediately so you can spawn several agents in one turn or continue working while they run.\n- Use `wait_agents` to collect results and artifacts when ready (or `list_agents` to check progress without blocking, `message_agent` to send follow-ups, `stop_agent` to cancel).\n- Use `start_background` (or `run_command` with `background: true`) for long-running builds, tests, or scripts; read with `job_output` / `job_list` and stop with `job_kill`.\n- Prefer parallel subagents or background jobs whenever a task has 2+ independent parts. You can also answer the user immediately while background agents and processes keep running.",
+                "\n\n# Parallel Multi-Agent Team & Background Processes\n\nYou can coordinate a team of parallel subagents and background jobs:\n- Use `spawn_agent` to launch either a **Main Agent** (one of the persistent agents configured in RAST, via `mode: \"main\"` + `agent_id`) OR a **Temporary Subagent** (`mode: \"temporary\"`, with a custom `name` and optional `system_prompt` that the user can later save as a permanent Main Agent for future chats).\n- By default `background: true` returns immediately so you can spawn several subagents in parallel in one turn or continue working while they run.\n- Use `wait_agents` to collect results and artifacts when ready (or `list_agents` to inspect without blocking, `message_agent` to send follow-ups, `stop_agent` to cancel).\n- Use `start_background` (or `run_command` with `background: true`) for long-running builds, tests, or scripts; read with `job_output` / `job_list` and stop with `job_kill`.\n- Prefer parallel subagents or background jobs whenever a task has 2+ independent parts.",
             );
         }
         if tools.has(tools::ASK) {
