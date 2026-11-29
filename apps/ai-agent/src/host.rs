@@ -531,6 +531,19 @@ impl Host {
         command: &str,
         secs: u32,
     ) -> Result<RunOutput, TerminalError> {
+        self.terminal_run_kept(user, command, secs, None).await
+    }
+
+    /// [`Self::terminal_run`], its answer kept under `run_id` for
+    /// [`Self::run_result`] (RAST with host API 4): the command runs to its
+    /// end when RAST restarts meanwhile.
+    pub async fn terminal_run_kept(
+        &self,
+        user: &AuthUser,
+        command: &str,
+        secs: u32,
+        run_id: Option<&str>,
+    ) -> Result<RunOutput, TerminalError> {
         match self {
             Host::BuiltIn(_) => {
                 let name = user.username.to_ascii_lowercase();
@@ -538,8 +551,54 @@ impl Host {
                     .run(user.id, &name, command, secs)
                     .await
             }
-            Host::Remote(remote) => remote.run("/v1/terminal/run", user, command, secs).await,
+            Host::Remote(remote) => {
+                remote
+                    .run("/v1/terminal/run", user, command, secs, run_id)
+                    .await
+            }
         }
+    }
+
+    /// RAST keeps commands' answers by run id (host API 4).
+    pub fn keeps_runs(&self) -> bool {
+        matches!(self, Host::Remote(remote) if remote.info.host_api >= 4)
+    }
+
+    /// The answer of the command started with `run_id` (in the account's
+    /// sandbox when `sandbox`), waiting up to `wait_secs`: `None` while it
+    /// still runs.
+    pub async fn run_result(
+        &self,
+        sandbox: bool,
+        user_id: i64,
+        run_id: &str,
+        wait_secs: u32,
+    ) -> Result<Option<RunOutput>, TerminalError> {
+        let Host::Remote(remote) = self else {
+            return Err(TerminalError::Refused {
+                code: "unknown_run".into(),
+                message: "commands are not kept here".into(),
+            });
+        };
+        let path = if sandbox {
+            "/v1/sandbox/run-result"
+        } else {
+            "/v1/terminal/run-result"
+        };
+        let body = json!({"userId": user_id, "runId": run_id, "waitSecs": wait_secs});
+        let (status, answer) = remote
+            .call(Method::POST, path, Some(&body))
+            .await
+            .map_err(TerminalError::Io)?;
+        if status.is_success() {
+            if answer["state"] == "running" {
+                return Ok(None);
+            }
+            return serde_json::from_value(answer)
+                .map(Some)
+                .map_err(|e| TerminalError::Io(format!("RAST answered oddly: {e}")));
+        }
+        Err(run_error(status, &answer))
     }
 
     pub async fn sandbox_allowed(&self, user_id: i64) -> bool {
@@ -561,6 +620,18 @@ impl Host {
         command: &str,
         secs: u32,
     ) -> Result<RunOutput, TerminalError> {
+        self.sandbox_run_kept(user, command, secs, None).await
+    }
+
+    /// [`Self::sandbox_run`], kept under `run_id` (see
+    /// [`Self::terminal_run_kept`]).
+    pub async fn sandbox_run_kept(
+        &self,
+        user: &AuthUser,
+        command: &str,
+        secs: u32,
+        run_id: Option<&str>,
+    ) -> Result<RunOutput, TerminalError> {
         match self {
             Host::BuiltIn(state) => {
                 crate::sandbox::ready_home(&state.db, &state.storage, user)
@@ -574,7 +645,11 @@ impl Host {
                     .run(user.id, &name, command, secs)
                     .await
             }
-            Host::Remote(remote) => remote.run("/v1/sandbox/run", user, command, secs).await,
+            Host::Remote(remote) => {
+                remote
+                    .run("/v1/sandbox/run", user, command, secs, run_id)
+                    .await
+            }
         }
     }
 
@@ -919,8 +994,12 @@ impl Remote {
         user: &AuthUser,
         command: &str,
         secs: u32,
+        run_id: Option<&str>,
     ) -> Result<RunOutput, TerminalError> {
-        let body = json!({"userId": user.id, "command": command, "timeoutSecs": secs});
+        let mut body = json!({"userId": user.id, "command": command, "timeoutSecs": secs});
+        if let Some(id) = run_id.filter(|_| self.info.host_api >= 4) {
+            body["runId"] = json!(id);
+        }
         let (status, answer) = self
             .call(Method::POST, path, Some(&body))
             .await
@@ -929,19 +1008,23 @@ impl Remote {
             return serde_json::from_value(answer)
                 .map_err(|e| TerminalError::Io(format!("RAST answered oddly: {e}")));
         }
-        let code = answer["error"]["code"].as_str().unwrap_or("");
-        Err(match code {
-            "terminal_off" => TerminalError::Off,
-            "refused" => TerminalError::Refused {
-                code: answer["error"]["detail"].as_str().unwrap_or("").to_string(),
-                message: error_text(&answer),
-            },
-            _ if status == StatusCode::FORBIDDEN => TerminalError::Refused {
-                code: "forbidden".into(),
-                message: error_text(&answer),
-            },
-            _ => TerminalError::Io(error_text(&answer)),
-        })
+        Err(run_error(status, &answer))
+    }
+}
+
+/// RAST's refusal of a command (`/v1/terminal/…`, `/v1/sandbox/…`).
+fn run_error(status: StatusCode, answer: &Value) -> TerminalError {
+    match answer["error"]["code"].as_str().unwrap_or("") {
+        "terminal_off" => TerminalError::Off,
+        "refused" => TerminalError::Refused {
+            code: answer["error"]["detail"].as_str().unwrap_or("").to_string(),
+            message: error_text(answer),
+        },
+        _ if status == StatusCode::FORBIDDEN => TerminalError::Refused {
+            code: "forbidden".into(),
+            message: error_text(answer),
+        },
+        _ => TerminalError::Io(error_text(answer)),
     }
 }
 

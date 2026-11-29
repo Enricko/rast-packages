@@ -7,6 +7,23 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+### Added
+
+- **Replies go on by themselves after RAST restarts.** RAST runs AI
+  Agent, so a restart (a deploy, an update, the server starting again)
+  stopped every reply being written, which then ended as "Interrupted".
+  Now AI Agent takes each one up again when it starts (`run::recover`),
+  from where it was stored: the model takes the next step, calls that
+  were cut short say so, and calls waiting for an answer keep waiting.
+  A reply goes on at most 5 times, within a day of its start, and only
+  while its owner may sign in (agent.db migration 0005: `resumed`).
+- **A command keeps running through the restart.** With RAST's host API
+  4, `run_command` sends a run id (`m<message>-b<call>`, stored on the
+  call); the terminal helper runs the command to its end and keeps its
+  answer, which the reply takes up after the restart. So a reply that
+  deploys RAST gets the deploy's output and goes on. With an older RAST
+  the command's answer is gone and the reply says so.
+
 ## [1.10.0] - 2026-11-28
 
 ### Added

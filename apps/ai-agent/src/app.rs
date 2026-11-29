@@ -116,7 +116,7 @@ async fn run() -> Result<(), String> {
             "AI Agent's data could not be taken from RAST: {error}"
         ));
     }
-    super::run::recover(&agent.db).await;
+    super::run::recover(&agent).await;
     super::files::sweep(&agent.db, agent.data_dir()).await;
     super::convert::sweep(agent.data_dir());
     super::spawn_price_refresh(agent.db.clone(), agent.secrets.clone());

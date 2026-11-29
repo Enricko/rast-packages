@@ -42,7 +42,11 @@ use super::{
     provider::{self, ChatError, ChatRequest, Delta, Turn},
     tools, Effective,
 };
-use crate::{audit::AuditLog, auth::AuthUser, db::now_ms};
+use crate::{
+    audit::AuditLog,
+    auth::{AuthUser, Role},
+    db::now_ms,
+};
 
 /// How often streamed text is published.
 const PUBLISH_EVERY: Duration = Duration::from_millis(120);
@@ -274,6 +278,11 @@ pub struct ReplyJob {
 }
 
 impl Reservation {
+    /// The owner stopped the reply before it started.
+    pub fn cancelled(&self) -> bool {
+        self.run.cancelled()
+    }
+
     /// Write the reply (stored as message `job.message_id`) in the background.
     pub fn start(mut self, state: Agent, job: ReplyJob) {
         self.armed = false;
@@ -512,6 +521,7 @@ async fn run_allowed_tools(
         // The apps' windows on the server do the app's part: the person's
         // page leaves those calls alone.
         let on_server = job.tools.server_apps && job.tools.has(tools::USE_APP);
+        let keeps_runs = state.host.keeps_runs();
         let next = run.with(|s| {
             let at = s
                 .blocks
@@ -521,14 +531,24 @@ async fn run_allowed_tools(
             if on_server && server_call(&job.tools, &s.blocks[at]) {
                 s.blocks[at]["server"] = json!(true);
             }
+            // A command keeps its answer by this id while RAST restarts
+            // (stored with the block before it runs: see `recover`).
+            if keeps_runs && s.blocks[at]["name"] == tools::RUN_COMMAND {
+                s.blocks[at]["runId"] = json!(run_id(job.message_id, at));
+                s.blocks[at]["runOn"] = json!(match job.tools.shell {
+                    Some(tools::Shell::Sandbox) => "sandbox",
+                    _ => "terminal",
+                });
+            }
             Some((
                 at,
                 s.blocks[at]["name"].as_str().unwrap_or("").to_string(),
                 s.blocks[at]["input"].clone(),
                 s.blocks[at]["id"].as_str().unwrap_or("").to_string(),
+                s.blocks[at]["runId"].as_str().map(str::to_string),
             ))
         });
-        let Some((at, name, input, call_id)) = next else {
+        let Some((at, name, input, call_id, kept)) = next else {
             return true;
         };
         // A call the person's page runs waits for its answer from now on: the
@@ -548,7 +568,7 @@ async fn run_allowed_tools(
                 match page {
                     Some(answer) => super::use_app::run(state, &job.owner, &job.tools, &job.conversation_id, &input, answer).await,
                     None if on_server && name == tools::USE_APP => super::app_window::use_app(state, &job.owner, &job.tools, &job.conversation_id, &input).await,
-                    None => tools::execute(state, &job.owner, &job.tools, &job.conversation_id, &name, &input).await,
+                    None => tools::execute_kept(state, &job.owner, &job.tools, &job.conversation_id, &name, &input, kept.as_deref()).await,
                 }
             } => Some(result),
         };
@@ -904,12 +924,83 @@ async fn store(
     Ok(())
 }
 
-/// Replies that were being written when RAST stopped (replies waiting for
-/// an answer stay waiting).
-pub async fn recover(pool: &SqlitePool) {
-    let rows = match sqlx::query("SELECT id, content FROM ai_messages WHERE status = 'streaming'")
-        .fetch_all(pool)
-        .await
+/// A reply goes on by itself after AI Agent started again at most this
+/// many times …
+const MAX_RESUMES: i64 = 5;
+/// … and only when it started within this time.
+const RESUME_WITHIN_MS: i64 = 24 * 3600 * 1000;
+/// RAST gets this long to finish starting before replies go on.
+const RESUME_AFTER: Duration = Duration::from_secs(3);
+/// A command's answer is waited for this long past its own time limit.
+const COMMAND_GRACE: Duration = Duration::from_secs(120);
+
+/// The id a reply's command is kept under (see
+/// [`tools::execute_kept`]): its message and the call's place in it.
+pub fn run_id(message_id: i64, at: usize) -> String {
+    format!("m{message_id}-b{at}")
+}
+
+/// What RAST's restart did to a stored reply's calls (see [`recover`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Interrupted {
+    /// It goes on: the commands at these places are taken up again by
+    /// their run ids, and a call left to answer makes it wait.
+    GoesOn { commands: Vec<usize>, waits: bool },
+    /// It ends as interrupted.
+    Ends,
+}
+
+/// Mark what RAST's restart cut short in `blocks`. `goes_on`: the reply
+/// goes on (otherwise every call left ends); `keeps_runs`: RAST kept the
+/// commands' answers.
+pub fn interrupted(blocks: &mut [Value], goes_on: bool, keeps_runs: bool) -> Interrupted {
+    let mut commands = Vec::new();
+    for (at, block) in blocks.iter_mut().enumerate() {
+        if !super::is_tool_block(block) {
+            continue;
+        }
+        match block["status"].as_str() {
+            Some("running")
+                if goes_on
+                    && keeps_runs
+                    && block["name"] == tools::RUN_COMMAND
+                    && block["runId"].is_string() =>
+            {
+                commands.push(at);
+            }
+            Some("running") => {
+                block["status"] = json!("error");
+                block["error"] = json!("Interrupted: RAST restarted while it ran.");
+            }
+            Some("pending" | "allowed") if !goes_on => block["status"] = json!("skipped"),
+            _ => {}
+        }
+    }
+    if !goes_on {
+        return Interrupted::Ends;
+    }
+    let waits = blocks
+        .iter()
+        .any(|b| super::is_tool_block(b) && b["status"] == "pending");
+    Interrupted::GoesOn { commands, waits }
+}
+
+/// Replies that were being written when AI Agent stopped (RAST restarting,
+/// an update, the server starting again) go on by themselves from where
+/// they were stored: a command that ran meanwhile gives its answer by its
+/// run id (RAST's terminal helper ran it to its end), other calls cut short
+/// say so, and the model takes the next step. A reply that went on
+/// [`MAX_RESUMES`] times, started more than a day ago, or whose owner can
+/// no longer sign in ends as interrupted. Replies waiting for an answer
+/// stay waiting.
+pub async fn recover(state: &Agent) {
+    let rows = match sqlx::query(
+        "SELECT m.id, m.conversation_id, m.content, m.created_at, m.resumed, c.user_id
+         FROM ai_messages m JOIN ai_conversations c ON c.id = m.conversation_id
+         WHERE m.status = 'streaming'",
+    )
+    .fetch_all(&state.db)
+    .await
     {
         Ok(rows) => rows,
         Err(e) => {
@@ -919,32 +1010,261 @@ pub async fn recover(pool: &SqlitePool) {
     };
     for row in rows {
         let id: i64 = row.get("id");
+        let conversation_id: String = row.get("conversation_id");
+        let created_at: i64 = row.get("created_at");
+        let resumed: i64 = row.get("resumed");
+        let user_id: i64 = row.get("user_id");
         let mut content: Value =
             serde_json::from_str(&row.get::<String, _>("content")).unwrap_or_else(|_| json!([]));
-        if let Some(blocks) = content.as_array_mut() {
-            for block in blocks.iter_mut().filter(|b| super::is_tool_block(b)) {
-                match block["status"].as_str() {
-                    Some("running") => {
-                        block["status"] = json!("error");
-                        block["error"] = json!("Interrupted: RAST restarted while it ran.");
-                    }
-                    Some("pending" | "allowed") => block["status"] = json!("skipped"),
-                    _ => {}
+        let owner = if resumed < MAX_RESUMES && now_ms() - created_at < RESUME_WITHIN_MS {
+            match state.host.account(user_id).await {
+                Ok(Some(account)) if account.active => Some(AuthUser {
+                    id: account.id,
+                    username: account.username,
+                    display_name: account.display_name,
+                    role: Role::parse(&account.role).unwrap_or(Role::User),
+                    session_id: String::new(),
+                    quota_bytes: 0,
+                    must_change_password: false,
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let blocks = content
+            .as_array_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let mut blocks = blocks;
+        let what = interrupted(&mut blocks, owner.is_some(), state.host.keeps_runs());
+        let (Some(owner), Interrupted::GoesOn { commands, waits }) = (owner, what) else {
+            end_interrupted(state, id, &blocks).await;
+            continue;
+        };
+        let stored =
+            sqlx::query("UPDATE ai_messages SET content = ?, resumed = resumed + 1 WHERE id = ?")
+                .bind(Value::Array(blocks.clone()).to_string())
+                .bind(id)
+                .execute(&state.db)
+                .await;
+        if let Err(e) = stored {
+            tracing::warn!(error = %e, "could not take up an interrupted AI reply");
+            continue;
+        }
+        let Some(reservation) = state.ai.reserve(&conversation_id) else {
+            continue;
+        };
+        tracing::info!(message = id, conversation = %conversation_id, "an interrupted AI reply goes on");
+        let state = state.clone();
+        tokio::spawn(async move {
+            go_on(
+                &state,
+                &owner,
+                reservation,
+                &conversation_id,
+                id,
+                blocks,
+                &commands,
+                waits,
+            )
+            .await;
+        });
+    }
+}
+
+/// End a reply RAST's restart cut short.
+async fn end_interrupted(state: &Agent, id: i64, blocks: &[Value]) {
+    let result = sqlx::query(
+        "UPDATE ai_messages SET status = 'error', content = ?,
+         error = 'Interrupted: RAST restarted while this reply was written.', finished_at = ?
+         WHERE id = ?",
+    )
+    .bind(Value::Array(blocks.to_vec()).to_string())
+    .bind(now_ms())
+    .bind(id)
+    .execute(&state.db)
+    .await;
+    if let Err(e) = result {
+        tracing::warn!(error = %e, "could not mark an interrupted AI reply");
+    }
+}
+
+/// Take up one interrupted reply (see [`recover`]).
+#[allow(clippy::too_many_arguments)]
+async fn go_on(
+    state: &Agent,
+    owner: &AuthUser,
+    reservation: Reservation,
+    conversation_id: &str,
+    message_id: i64,
+    mut blocks: Vec<Value>,
+    commands: &[usize],
+    waits: bool,
+) {
+    tokio::time::sleep(RESUME_AFTER).await;
+    let available = tools::available(state, owner).await;
+    for &at in commands {
+        if reservation.cancelled() {
+            break;
+        }
+        let input = blocks[at]["input"].clone();
+        let run_id = blocks[at]["runId"].as_str().unwrap_or("").to_string();
+        let sandbox = blocks[at]["runOn"] == "sandbox";
+        let secs = tools::command_secs(&available, &input);
+        let until =
+            std::time::Instant::now() + Duration::from_secs(u64::from(secs)) + COMMAND_GRACE;
+        let answer = loop {
+            match state.host.run_result(sandbox, owner.id, &run_id, 30).await {
+                Ok(Some(output)) => break Some(output),
+                Ok(None) if std::time::Instant::now() < until && !reservation.cancelled() => {}
+                // RAST is still starting.
+                Err(crate::terminal::TerminalError::Io(_))
+                    if std::time::Instant::now() < until && !reservation.cancelled() =>
+                {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
+                _ => break None,
+            }
+        };
+        let block = &mut blocks[at];
+        match answer {
+            Some(output) => {
+                block["status"] = json!("done");
+                block["output"] = json!(tools::cap(
+                    &tools::command_answer(&available, &output, secs),
+                    tools::MAX_RESULT,
+                    true
+                ));
+            }
+            None => {
+                block["status"] = json!("error");
+                block["error"] = json!(
+                    "Interrupted: RAST restarted while it ran, and its answer is gone (check what it did)."
+                );
             }
         }
-        let result = sqlx::query(
-            "UPDATE ai_messages SET status = 'error', content = ?,
-             error = 'Interrupted: RAST restarted while this reply was written.', finished_at = ?
-             WHERE id = ?",
-        )
-        .bind(content.to_string())
-        .bind(now_ms())
-        .bind(id)
-        .execute(pool)
-        .await;
-        if let Err(e) = result {
-            tracing::warn!(error = %e, "could not mark an interrupted AI reply");
+        let _ = sqlx::query("UPDATE ai_messages SET content = ? WHERE id = ?")
+            .bind(Value::Array(blocks.clone()).to_string())
+            .bind(message_id)
+            .execute(&state.db)
+            .await;
+    }
+    if reservation.cancelled() {
+        drop(reservation);
+        for block in blocks.iter_mut().filter(|b| super::is_tool_block(b)) {
+            if matches!(
+                block["status"].as_str(),
+                Some("pending" | "allowed" | "running")
+            ) {
+                block["status"] = json!("skipped");
+            }
         }
+        let _ = sqlx::query(
+            "UPDATE ai_messages SET status = 'stopped', content = ?, finished_at = ? WHERE id = ?",
+        )
+        .bind(Value::Array(blocks).to_string())
+        .bind(now_ms())
+        .bind(message_id)
+        .execute(&state.db)
+        .await;
+        super::api::ai::told_again(state, owner, conversation_id, message_id).await;
+        return;
+    }
+    if waits {
+        // A call waits for the owner's answer, as before RAST restarted.
+        drop(reservation);
+        let _ = sqlx::query("UPDATE ai_messages SET status = 'waiting', content = ? WHERE id = ?")
+            .bind(Value::Array(blocks).to_string())
+            .bind(message_id)
+            .execute(&state.db)
+            .await;
+        super::api::ai::told_again(state, owner, conversation_id, message_id).await;
+        return;
+    }
+    if let Err(error) = super::api::ai::resume(
+        state,
+        owner,
+        reservation,
+        conversation_id,
+        message_id,
+        blocks.clone(),
+    )
+    .await
+    {
+        tracing::warn!(error = %error, message = message_id, "an interrupted AI reply could not go on");
+        let _ = sqlx::query(
+            "UPDATE ai_messages SET status = 'error', content = ?, error = ?, finished_at = ? WHERE id = ?",
+        )
+        .bind(Value::Array(blocks).to_string())
+        .bind(format!(
+            "Interrupted: RAST restarted while this reply was written, and it could not go on: {}",
+            error.public_message()
+        ))
+        .bind(now_ms())
+        .bind(message_id)
+        .execute(&state.db)
+        .await;
+        super::api::ai::told_again(state, owner, conversation_id, message_id).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(name: &str, status: &str) -> Value {
+        json!({"type": "tool", "id": "c", "name": name, "input": {}, "status": status})
+    }
+
+    #[test]
+    fn a_restart_takes_up_kept_commands_and_says_what_it_cut_short() {
+        let mut command = tool(tools::RUN_COMMAND, "running");
+        command["runId"] = json!(run_id(7, 1));
+        let mut blocks = vec![
+            json!({"type": "text", "text": "Deploying."}),
+            command.clone(),
+            tool(tools::WRITE_FILE, "running"),
+            tool(tools::READ_FILE, "allowed"),
+        ];
+        assert_eq!(
+            interrupted(&mut blocks, true, true),
+            Interrupted::GoesOn {
+                commands: vec![1],
+                waits: false
+            }
+        );
+        assert_eq!(blocks[1]["status"], "running");
+        assert_eq!(blocks[1]["runId"], "m7-b1");
+        assert_eq!(blocks[2]["status"], "error");
+        assert_eq!(
+            blocks[2]["error"],
+            "Interrupted: RAST restarted while it ran."
+        );
+        assert_eq!(
+            blocks[3]["status"], "allowed",
+            "it runs when the reply goes on"
+        );
+
+        // A RAST that keeps no answers: the command was cut short too.
+        let mut blocks = vec![command.clone(), tool(tools::WRITE_FILE, "pending")];
+        assert_eq!(
+            interrupted(&mut blocks, true, false),
+            Interrupted::GoesOn {
+                commands: vec![],
+                waits: true
+            }
+        );
+        assert_eq!(blocks[0]["status"], "error");
+        assert_eq!(
+            blocks[1]["status"], "pending",
+            "it still waits for its answer"
+        );
+
+        // A reply that does not go on: every call left ends.
+        let mut blocks = vec![command, tool(tools::WRITE_FILE, "pending")];
+        assert_eq!(interrupted(&mut blocks, false, true), Interrupted::Ends);
+        assert_eq!(blocks[0]["status"], "error");
+        assert_eq!(blocks[1]["status"], "skipped");
     }
 }

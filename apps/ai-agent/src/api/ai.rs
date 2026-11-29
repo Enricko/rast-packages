@@ -1894,6 +1894,84 @@ async fn decide_tool(
     ))
 }
 
+/// Go on with reply `message_id` after AI Agent started again (RAST
+/// restarted while it was written, see [`crate::run::recover`]): as an
+/// answered tool request does, from its stored `blocks`.
+pub(crate) async fn resume(
+    state: &Agent,
+    user: &AuthUser,
+    reservation: crate::run::Reservation,
+    conversation_id: &str,
+    message_id: i64,
+    blocks: Vec<Value>,
+) -> AppResult<()> {
+    let _deciding = state.ai.decide.lock().await;
+    let mut conversation = ai::conversation(&state.db, conversation_id)
+        .await?
+        .ok_or(AppError::NotFound("conversation not found"))?;
+    let mut message = ai::message(&state.db, message_id)
+        .await?
+        .filter(|m| m.status == "streaming")
+        .ok_or_else(|| AppError::conflict("the reply ended meanwhile"))?;
+    let prepared = prepare(state, user, &conversation).await?;
+    message.content = Value::Array(blocks.clone());
+    sqlx::query("UPDATE ai_messages SET content = ? WHERE id = ?")
+        .bind(message.content.to_string())
+        .bind(message.id)
+        .execute(&state.db)
+        .await?;
+    conversation.waiting = false;
+    let job = reply_job(
+        state,
+        user,
+        &conversation,
+        prepared,
+        message.id,
+        blocks,
+        Tally::of(&message),
+    )
+    .await?;
+    // Pages heard nothing of it since RAST restarted: the whole reply.
+    publish_whole(state, user.id, &message, true);
+    reservation.start(state.clone(), job);
+    state.host.publish_user_and_admin(
+        "ai.conversation",
+        user.id,
+        json!({ "conversation": conversation.json(Some(&user.username), true) }),
+    );
+    Ok(())
+}
+
+/// Tell the owner's pages how an interrupted reply stands now (waiting,
+/// stopped or ended, see [`crate::run::recover`]).
+pub(crate) async fn told_again(
+    state: &Agent,
+    user: &AuthUser,
+    conversation_id: &str,
+    message_id: i64,
+) {
+    if let Ok(Some(message)) = ai::message(&state.db, message_id).await {
+        publish_whole(state, user.id, &message, false);
+    }
+    if let Ok(Some(conversation)) = ai::conversation(&state.db, conversation_id).await {
+        state.host.publish_user_and_admin(
+            "ai.conversation",
+            user.id,
+            json!({ "conversation": conversation.json(Some(&user.username), false) }),
+        );
+    }
+}
+
+/// Tell pages about a message with all its blocks.
+fn publish_whole(state: &Agent, owner_id: i64, message: &ai::Message, running: bool) {
+    let live = ai::live_message(message.json(), 0);
+    state.host.publish_user_and_admin(
+        "ai.message",
+        owner_id,
+        json!({"conversationId": message.conversation_id, "message": live, "running": running, "seq": 0}),
+    );
+}
+
 async fn store_allowed_tools(state: &Agent, conversation: &ai::Conversation) -> AppResult<()> {
     sqlx::query("UPDATE ai_conversations SET allowed_tools = ? WHERE id = ?")
         .bind(serde_json::to_string(&conversation.allowed_tools).unwrap_or_else(|_| "[]".into()))

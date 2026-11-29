@@ -718,6 +718,21 @@ pub async fn execute(
     name: &str,
     input: &Value,
 ) -> Result<Output, String> {
+    execute_kept(state, user, available, conversation, name, input, None).await
+}
+
+/// [`execute`]; a command (`run_command`) is kept under `run_id`, so its
+/// answer outlives a restart of RAST while it runs (see
+/// [`super::run::recover`]).
+pub async fn execute_kept(
+    state: &Agent,
+    user: &AuthUser,
+    available: &Available,
+    conversation: &str,
+    name: &str,
+    input: &Value,
+    run_id: Option<&str>,
+) -> Result<Output, String> {
     if !available.has(name) {
         return Err(format!("the tool {name} is not available to this account"));
     }
@@ -749,7 +764,7 @@ pub async fn execute(
         }
         return Ok(Output::from(text));
     }
-    run_tool(state, user, available, name, input)
+    run_tool(state, user, available, name, input, run_id)
         .await
         .map(Output::from)
 }
@@ -760,6 +775,7 @@ async fn run_tool(
     available: &Available,
     name: &str,
     input: &Value,
+    run_id: Option<&str>,
 ) -> Result<String, String> {
     match name {
         LIST_FILES => {
@@ -878,22 +894,19 @@ async fn run_tool(
             if command.len() > crate::terminal::MAX_RUN_COMMAND {
                 return Err("the command is too long".into());
             }
-            let secs = input
-                .get("timeout_seconds")
-                .and_then(Value::as_u64)
-                .map(|s| s.clamp(1, u64::from(MAX_COMMAND_SECS)) as u32)
-                .unwrap_or(COMMAND_SECS);
-            // The helper's own limit is the most a guest command plus its
-            // start and stop may take.
-            let secs = if available.shell == Some(Shell::Guest) {
-                secs.min(crate::terminal::MAX_RUN_SECS - 20)
-            } else {
-                secs
-            };
+            let secs = command_secs(available, input);
             let started_in = available.command(command);
             let result = match available.shell {
-                Some(Shell::Root) => state.host.terminal_run(user, &started_in, secs).await,
-                Some(Shell::Sandbox) => match state.host.sandbox_run(user, &started_in, secs).await
+                Some(Shell::Root) => {
+                    state
+                        .host
+                        .terminal_run_kept(user, &started_in, secs, run_id)
+                        .await
+                }
+                Some(Shell::Sandbox) => match state
+                    .host
+                    .sandbox_run_kept(user, &started_in, secs, run_id)
+                    .await
                 {
                     Err(TerminalError::Refused { code, message })
                         if code == "home" || code == "forbidden" =>
@@ -911,7 +924,10 @@ async fn run_tool(
                     // Longer than the command's own limit: it is stopped
                     // inside first (and starting it takes a moment).
                     let started = std::time::Instant::now();
-                    let mut output = state.host.terminal_run(user, &script, secs + 20).await;
+                    let mut output = state
+                        .host
+                        .terminal_run_kept(user, &script, secs + 20, run_id)
+                        .await;
                     if let Ok(output) = &mut output {
                         let ran = started.elapsed().as_secs() + 1 >= u64::from(secs);
                         if guard::timed_out(output.exit_code) && ran {
@@ -923,11 +939,7 @@ async fn run_tool(
                 None => return Err("commands are not available to this account".into()),
             };
             match result {
-                Ok(output) if available.guarded => {
-                    let (text, hidden) = guard::redact(&command_result(&output, secs));
-                    Ok(with_hidden_note(text, hidden))
-                }
-                Ok(output) => Ok(command_result(&output, secs)),
+                Ok(output) => Ok(command_answer(available, &output, secs)),
                 Err(TerminalError::Off) if available.shell != Some(Shell::Sandbox) => Err(
                     "commands on this server need Terminal turned on (sudo rast terminal enable)".into(),
                 ),
@@ -1144,6 +1156,33 @@ fn read_server(raw: &str, guarded: bool, hidden: &[std::path::PathBuf]) -> Resul
         ));
     }
     Ok(text)
+}
+
+/// A command's time limit in seconds (`timeout_seconds`, within bounds).
+pub fn command_secs(available: &Available, input: &Value) -> u32 {
+    let secs = input
+        .get("timeout_seconds")
+        .and_then(Value::as_u64)
+        .map(|s| s.clamp(1, u64::from(MAX_COMMAND_SECS)) as u32)
+        .unwrap_or(COMMAND_SECS);
+    // The helper's own limit is the most a guest command plus its start and
+    // stop may take.
+    if available.shell == Some(Shell::Guest) {
+        secs.min(crate::terminal::MAX_RUN_SECS - 20)
+    } else {
+        secs
+    }
+}
+
+/// What a command's run tells the model (private places kept out for an
+/// account that only reads the server).
+pub fn command_answer(available: &Available, output: &RunOutput, secs: u32) -> String {
+    if available.guarded {
+        let (text, hidden) = guard::redact(&command_result(output, secs));
+        with_hidden_note(text, hidden)
+    } else {
+        command_result(output, secs)
+    }
 }
 
 pub fn command_result(output: &RunOutput, secs: u32) -> String {
