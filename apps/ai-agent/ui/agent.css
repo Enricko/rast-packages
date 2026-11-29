@@ -1801,6 +1801,56 @@ button.ai-artifact-card:hover {
   gap: 2px;
 }
 
+.ai-file-more {
+  max-width: 520px;
+}
+
+.ai-file-more-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--ai-tint);
+  color: var(--text-dim);
+  font-size: 12px;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.ai-file-more-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.ai-file-more-toggle:hover {
+  border-color: var(--border-strong);
+  background: var(--ai-tint-2);
+  color: var(--text);
+}
+
+.ai-file-more-toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.ai-file-more-toggle svg {
+  transition: transform 0.15s ease;
+}
+
+.ai-file-more[open] > .ai-file-more-toggle svg {
+  transform: rotate(180deg);
+}
+
+.ai-file-more-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
 .ai-view-note {
   display: flex;
   flex-direction: column;

@@ -43,6 +43,7 @@ import {
   messageFiles,
   PERMISSION_MODES,
   permissionMode,
+  pickWrittenFiles,
   TOOL_INFO,
   chatArtifacts,
   fileUrl,
@@ -1720,9 +1721,14 @@ function mountAgentApp(ctx: AppContext): AppInstance {
         parts.push(reuse(index, sig, () => toolCard(message, block, opened)));
       }
     });
-    // The files it wrote: a card each, to open beside the chat.
-    const written = writtenFiles(message);
-    if (written.length) parts.push(reuse(-4, `files|${written.join("\n")}`, () => fileCards(written)));
+    // The files it wrote: once the reply ends, highlight the main file
+    // and tuck any others behind a collapsed toggle.
+    const picked = pickWrittenFiles(message, writtenFiles(message));
+    if (picked) {
+      parts.push(
+        reuse(-4, `files|${picked.main}\n${picked.rest.join("\n")}`, () => fileCards(picked.main, picked.rest, opened)),
+      );
+    }
     // Waiting to try again: the try, a countdown and what failed.
     const retry = streaming ? message.retry : null;
     if (retry) {
@@ -1979,66 +1985,77 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     return [...paths];
   }
 
-  /** A card per written file: its type, name and folder; Open shows it in
+  /** A card for a written file: its type, name and folder; Open shows it in
    * the panel, the arrow offers a download and File Station. */
-  function fileCards(paths: string[]): HTMLElement {
+  function fileCard(path: string): HTMLElement {
+    const target = viewOfPath(path)!;
+    const badge = badgeOf(target);
+    const more = h(
+      "button",
+      { class: "btn btn-ghost btn-icon btn-sm ai-file-card-more", type: "button", title: "More", ariaLabel: `More for ${target.title}` },
+      iconSvg("chevronDown", 14),
+    );
+    more.addEventListener("click", () =>
+      contextMenu(
+        0,
+        0,
+        [
+          { label: "Open beside the chat", icon: "eye", onClick: () => openView(target) },
+          {
+            label: "Download",
+            icon: "download",
+            onClick: () => {
+              const link = h("a", { href: target.download ?? target.src, download: target.title });
+              document.body.appendChild(link);
+              link.click();
+              link.remove();
+            },
+          },
+          ...openersOf(path).map((app) => ({
+            label: `Open in ${app.name}`,
+            icon: "external",
+            onClick: () => ctx.openApp(app.id, { path }),
+          })),
+          { label: "Show in File Station", icon: "folder", onClick: () => ctx.openApp("files", { path: folderOf(path) }) },
+        ],
+        { anchor: more, ariaLabel: target.title },
+      ),
+    );
     return h(
       "div",
-      { class: "ai-file-cards" },
-      ...paths.map((path) => {
-        const target = viewOfPath(path)!;
-        const badge = badgeOf(target);
-        const more = h(
-          "button",
-          { class: "btn btn-ghost btn-icon btn-sm ai-file-card-more", type: "button", title: "More", ariaLabel: `More for ${target.title}` },
-          iconSvg("chevronDown", 14),
-        );
-        more.addEventListener("click", () =>
-          contextMenu(
-            0,
-            0,
-            [
-              { label: "Open beside the chat", icon: "eye", onClick: () => openView(target) },
-              {
-                label: "Download",
-                icon: "download",
-                onClick: () => {
-                  const link = h("a", { href: target.download ?? target.src, download: target.title });
-                  document.body.appendChild(link);
-                  link.click();
-                  link.remove();
-                },
-              },
-              ...openersOf(path).map((app) => ({
-                label: `Open in ${app.name}`,
-                icon: "external",
-                onClick: () => ctx.openApp(app.id, { path }),
-              })),
-              { label: "Show in File Station", icon: "folder", onClick: () => ctx.openApp("files", { path: folderOf(path) }) },
-            ],
-            { anchor: more, ariaLabel: target.title },
-          ),
-        );
-        return h(
-          "div",
-          { class: "ai-file-card" },
-          h(
-            "button",
-            { class: "ai-file-card-main", type: "button", title: `Open ${path}`, dataset: { viewPath: path } },
-            badge.icon
-              ? h("span", { class: `ai-badge is-big is-${badge.tone}`, ariaHidden: true }, iconSvg(badge.icon, 15))
-              : h("span", { class: `ai-badge is-big is-${badge.tone}`, ariaHidden: true }, badge.text),
-            h(
-              "span",
-              { class: "ai-file-card-text" },
-              h("span", { class: "ai-file-card-name" }, target.title),
-              h("span", { class: "ai-file-card-sub small muted" }, `${kindLabel(target)} · ${folderOf(path)}`),
-            ),
-          ),
-          h("div", { class: "ai-file-card-actions" }, h("button", { class: "btn btn-sm", type: "button", dataset: { viewPath: path } }, "Open"), more),
-        );
-      }),
+      { class: "ai-file-card" },
+      h(
+        "button",
+        { class: "ai-file-card-main", type: "button", title: `Open ${path}`, dataset: { viewPath: path } },
+        badge.icon
+          ? h("span", { class: `ai-badge is-big is-${badge.tone}`, ariaHidden: true }, iconSvg(badge.icon, 15))
+          : h("span", { class: `ai-badge is-big is-${badge.tone}`, ariaHidden: true }, badge.text),
+        h(
+          "span",
+          { class: "ai-file-card-text" },
+          h("span", { class: "ai-file-card-name" }, target.title),
+          h("span", { class: "ai-file-card-sub small muted" }, `${kindLabel(target)} · ${folderOf(path)}`),
+        ),
+      ),
+      h("div", { class: "ai-file-card-actions" }, h("button", { class: "btn btn-sm", type: "button", dataset: { viewPath: path } }, "Open"), more),
     );
+  }
+
+  /** The main written file card, plus a collapsed toggle for any other files. */
+  function fileCards(main: string, rest: string[], opened: Map<string, boolean>): HTMLElement {
+    const wrap = h("div", { class: "ai-file-cards" }, fileCard(main));
+    if (rest.length) {
+      const key = "written-more";
+      const details = h("details", { class: "ai-file-more", dataset: { key } });
+      details.open = opened.get(key) ?? false;
+      const label = rest.length === 1 ? "+1 more file" : `+${rest.length} more files`;
+      details.append(
+        h("summary", { class: "ai-file-more-toggle" }, h("span", {}, label), iconSvg("chevronDown", 13)),
+        h("div", { class: "ai-file-more-list" }, ...rest.map(fileCard)),
+      );
+      wrap.appendChild(details);
+    }
+    return wrap;
   }
 
   /** A file a file tool read or wrote in the person's files, once there. */

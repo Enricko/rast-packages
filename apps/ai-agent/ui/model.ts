@@ -1084,6 +1084,212 @@ export function nextPrompts(message: Pick<Message, "content">): string[] {
   return block ? block.items.filter((item) => typeof item === "string" && item.trim()).slice(0, 3) : [];
 }
 
+export interface WrittenFilesSummary {
+  /** The single main/recommended file to highlight once the reply finishes. */
+  main: string;
+  /** Any remaining written files, in their original write order. */
+  rest: string[];
+}
+
+const DELIVERABLE_DOC_EXTS = new Set(["pdf", "docx", "docm", "dotx", "doc", "odt", "rtf", "xlsx", "xlsm", "xls", "ods", "pptx", "pptm", "ppt", "odp"]);
+const DELIVERABLE_MEDIA_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "svg", "mp4", "m4v", "webm", "mov"]);
+const CONFIG_NAMES = new Set([
+  "cargo.toml",
+  "package.json",
+  "tsconfig.json",
+  "jsconfig.json",
+  "pyproject.toml",
+  "setup.py",
+  "setup.cfg",
+  "go.mod",
+  "go.sum",
+  "makefile",
+  "cmakelists.txt",
+  "dockerfile",
+  "docker-compose.yml",
+  "docker-compose.yaml",
+  "compose.yml",
+  "compose.yaml",
+]);
+const CONFIG_EXTS = new Set(["toml", "yaml", "yml", "ini", "cfg", "conf", "properties", "env", "lock"]);
+const LOCK_OR_AUX_NAMES = new Set([
+  "package-lock.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "cargo.lock",
+  "bun.lockb",
+  "bun.lock",
+  ".gitignore",
+  ".dockerignore",
+  ".editorconfig",
+]);
+const ENTRY_STEMS = new Set(["main", "index", "app", "server", "cli", "entry", "program"]);
+const LIB_STEMS = new Set(["lib", "mod", "init", "__init__"]);
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function closingTextOf(blocks: readonly ContentBlock[]): string {
+  let lastWrite = -1;
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const b = blocks[i];
+    if (b?.type === "tool" && b.name === "write_file" && b.status === "done") {
+      lastWrite = i;
+      break;
+    }
+  }
+  const trailing = blocks
+    .slice(lastWrite + 1)
+    .filter((b): b is WordsBlock => b.type === "text")
+    .map((b) => b.text)
+    .join("\n")
+    .trim();
+  if (trailing) return trailing;
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const b = blocks[i];
+    if (b?.type === "text" && b.text.trim()) return b.text;
+  }
+  return "";
+}
+
+function findMention(text: string, needle: string, allowLeadingSlash: boolean): number {
+  if (!text || !needle) return -1;
+  const before = allowLeadingSlash ? "(?<![\\w.-])" : "(?<![\\w./-])";
+  const re = new RegExp(`${before}${escapeRegExp(needle)}(?![\\w/-]|\\.\\w)`, "i");
+  const match = re.exec(text);
+  return match ? match.index : -1;
+}
+
+/**
+ * Pick the single main/recommended file from the files a finished reply wrote,
+ * leaving any others for a collapsed toggle. Returns null while the reply is
+ * still streaming or waiting for approval, or when nothing was written.
+ */
+export function pickWrittenFiles(
+  message: Pick<Message, "status" | "content">,
+  paths: readonly string[],
+): WrittenFilesSummary | null {
+  if (message.status === "streaming" || message.status === "waiting" || !paths.length) return null;
+  if (paths.length === 1) return { main: paths[0]!, rest: [] };
+
+  const closing = closingTextOf(message.content);
+  const nameCounts = new Map<string, number>();
+  const depths = paths.map((p) => p.split("/").filter(Boolean).length);
+  const minDepth = Math.min(...depths);
+
+  for (const p of paths) {
+    const name = p.slice(p.lastIndexOf("/") + 1).toLowerCase();
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  }
+
+  let bestIndex = 0;
+  let bestScore = -Infinity;
+  let bestMentionAt = Infinity;
+
+  for (let i = 0; i < paths.length; i++) {
+    const path = paths[i]!;
+    const segs = path.split("/").filter(Boolean);
+    const name = (segs[segs.length - 1] ?? path).toLowerCase();
+    const dot = name.lastIndexOf(".");
+    const ext = dot > 0 ? name.slice(dot + 1) : "";
+    const stem = dot > 0 ? name.slice(0, dot) : name;
+    const lowerPath = path.toLowerCase();
+
+    let score = 0;
+    let mentionAt = Infinity;
+
+    // 1. References in the closing summary (strongest recommendation signal).
+    if (closing) {
+      const linkAt = closing.indexOf(`](${path})`);
+      if (linkAt >= 0) {
+        score += 150;
+        mentionAt = Math.min(mentionAt, linkAt);
+      } else {
+        const fullAt = findMention(closing, path, false);
+        const relPath = path.startsWith("/") ? path.slice(1) : path;
+        const relAt = fullAt >= 0 ? fullAt : findMention(closing, relPath, false);
+        if (relAt >= 0) {
+          score += 120;
+          mentionAt = Math.min(mentionAt, relAt);
+        } else {
+          // Match relative sub-paths (e.g. "crates/server/src/main.rs" or "templates/remote.html").
+          let suffixAt = -1;
+          for (let start = 1; start < segs.length - 1; start++) {
+            const sub = segs.slice(start).join("/");
+            const at = findMention(closing, sub, true);
+            if (at >= 0) {
+              suffixAt = at;
+              break;
+            }
+          }
+          if (suffixAt >= 0) {
+            score += 95;
+            mentionAt = Math.min(mentionAt, suffixAt);
+          } else {
+            const baseAt = findMention(closing, name, true);
+            if (baseAt >= 0) {
+              score += (nameCounts.get(name) ?? 1) === 1 ? 60 : 20;
+              mentionAt = Math.min(mentionAt, baseAt);
+            }
+          }
+        }
+      }
+    }
+
+    // 2. File role: deliverables, README/entry points, vs config/tests/aux.
+    const isTest =
+      /(^|\/)(tests?|__tests__|specs?)\//.test(lowerPath) ||
+      /\.(test|spec)\.[^.]+$/.test(name) ||
+      /(^|_)test\.[^.]+$/.test(name) ||
+      /^test_/.test(name);
+    const isAux = LOCK_OR_AUX_NAMES.has(name) || name.startsWith(".") || name.endsWith(".d.ts") || name.endsWith(".map");
+
+    if (isAux) {
+      score -= 50;
+    } else if (isTest) {
+      score -= 35;
+    } else if (DELIVERABLE_DOC_EXTS.has(ext)) {
+      score += 70;
+    } else if (name === "readme.md" || name === "readme.txt" || name === "readme") {
+      score += 65;
+    } else if (name === "index.html" || name === "index.htm") {
+      score += 65;
+    } else if (DELIVERABLE_MEDIA_EXTS.has(ext)) {
+      score += 55;
+    } else if (ext === "html" || ext === "htm") {
+      score += 45;
+    } else if ((ext === "md" || ext === "markdown" || ext === "mdx") && stem !== "changelog" && stem !== "license") {
+      score += 40;
+    } else if (ext === "csv" || ext === "tsv") {
+      score += 35;
+    } else if (CONFIG_NAMES.has(name) || CONFIG_EXTS.has(ext)) {
+      score -= 15;
+    } else if (ENTRY_STEMS.has(stem)) {
+      score += 35;
+    } else if (LIB_STEMS.has(stem)) {
+      score += 15;
+    }
+
+    // 3. Prefer shallower files over deeply nested helpers.
+    score -= Math.min((depths[i]! - minDepth) * 8, 32);
+
+    const better =
+      score > bestScore ||
+      (score === bestScore &&
+        (mentionAt !== bestMentionAt ? mentionAt < bestMentionAt : i > bestIndex));
+
+    if (better) {
+      bestScore = score;
+      bestMentionAt = mentionAt;
+      bestIndex = i;
+    }
+  }
+
+  const main = paths[bestIndex]!;
+  return { main, rest: paths.filter((_, index) => index !== bestIndex) };
+}
+
 /** Insert or replace a message, keeping id order. */
 export function upsertMessage(messages: Message[], message: Message): void {
   const index = messages.findIndex((m) => m.id === message.id);

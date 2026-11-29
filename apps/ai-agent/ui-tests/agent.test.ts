@@ -21,6 +21,7 @@ import {
 import {
   chatStats,
   contextWindow,
+  pickWrittenFiles,
   shownAccount,
   countedFigures,
   timeLeft,
@@ -780,3 +781,69 @@ test("the provider's limits show as bars, reported or counted", () => {
   );
 });
 
+
+
+test("written files hide while streaming and highlight one main file once done", () => {
+  const write = (path: string): ContentBlock => ({
+    type: "tool",
+    id: path,
+    name: "write_file",
+    input: { path },
+    status: "done",
+  });
+  const reply = (status: Message["status"], content: ContentBlock[]): Pick<Message, "status" | "content"> => ({
+    status,
+    content,
+  });
+
+  const scaffold = [
+    "/desktop-remote/Cargo.toml",
+    "/desktop-remote/crates/core/Cargo.toml",
+    "/desktop-remote/crates/core/src/config.rs",
+    "/desktop-remote/crates/core/src/db.rs",
+    "/desktop-remote/crates/core/src/lib.rs",
+    "/desktop-remote/crates/server/src/main.rs",
+    "/desktop-remote/README.md",
+  ];
+
+  // Hidden while streaming or waiting for tool approval.
+  assert.equal(pickWrittenFiles(reply("streaming", scaffold.map(write)), scaffold), null);
+  assert.equal(pickWrittenFiles(reply("waiting", scaffold.map(write)), scaffold), null);
+  assert.equal(pickWrittenFiles(reply("done", []), []), null);
+
+  // Single file: main with no rest.
+  assert.deepEqual(pickWrittenFiles(reply("done", [write("/notes.md")]), ["/notes.md"]), {
+    main: "/notes.md",
+    rest: [],
+  });
+
+  // Project scaffold: picks README.md at project root over manifests & internal modules.
+  const pickedReadme = pickWrittenFiles(reply("done", [...scaffold.map(write), { type: "text", text: "All done!" }]), scaffold);
+  assert.equal(pickedReadme?.main, "/desktop-remote/README.md");
+  assert.equal(pickedReadme?.rest.length, scaffold.length - 1);
+  assert.ok(!pickedReadme?.rest.includes("/desktop-remote/README.md"));
+
+  // Closing summary explicitly highlights a specific file (by relative sub-path or full path).
+  const noReadme = scaffold.filter((p) => !p.endsWith("README.md"));
+  const pickedMentioned = pickWrittenFiles(
+    reply("done", [
+      ...noReadme.map(write),
+      { type: "text", text: "Start by checking `crates/server/src/main.rs` to run the server." },
+    ]),
+    noReadme,
+  );
+  assert.equal(pickedMentioned?.main, "/desktop-remote/crates/server/src/main.rs");
+  assert.equal(pickedMentioned?.rest.length, noReadme.length - 1);
+
+  // Web project: index.html beats css/js helpers.
+  const web = ["/site/styles.css", "/site/app.js", "/site/index.html"];
+  assert.equal(pickWrittenFiles(reply("done", web.map(write)), web)?.main, "/site/index.html");
+
+  // Document deliverable beats helper scripts and tests.
+  const docs = ["/reports/generate.py", "/reports/generate.test.py", "/reports/q3.pdf"];
+  assert.equal(pickWrittenFiles(reply("done", docs.map(write)), docs)?.main, "/reports/q3.pdf");
+
+  // Source file beats its test file.
+  const fix = ["/app/src/parser.ts", "/app/tests/parser.test.ts"];
+  assert.equal(pickWrittenFiles(reply("done", fix.map(write)), fix)?.main, "/app/src/parser.ts");
+});
