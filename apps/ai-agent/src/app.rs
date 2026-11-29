@@ -411,7 +411,7 @@ fn copy_files(from: &Path, to: &Path, files: &[Value]) -> Result<usize, String> 
 }
 
 /// Remove what removed accounts left (RAST's own tables did that through
-/// foreign keys): their chats, usage and files; providers they signed in
+/// foreign keys): their chats, usage, files and memory; providers they signed in
 /// stay, unowned.
 pub async fn forget_removed_accounts(agent: &Agent) {
     let accounts = match agent.host.accounts().await {
@@ -442,6 +442,8 @@ pub async fn forget_all_but(
          UNION SELECT user_id FROM ai_usage WHERE user_id NOT IN (SELECT value FROM json_each(?1))
          UNION SELECT user_id FROM ai_files WHERE user_id NOT IN (SELECT value FROM json_each(?1))
          UNION SELECT user_id FROM ai_workspaces WHERE user_id NOT IN (SELECT value FROM json_each(?1))
+         UNION SELECT user_id FROM ai_memories WHERE user_id NOT IN (SELECT value FROM json_each(?1))
+         UNION SELECT user_id FROM ai_memory_prefs WHERE user_id NOT IN (SELECT value FROM json_each(?1))
          UNION SELECT owner_id FROM ai_providers
                WHERE owner_id IS NOT NULL AND owner_id NOT IN (SELECT value FROM json_each(?1))",
     )
@@ -458,6 +460,8 @@ pub async fn forget_all_but(
         "DELETE FROM ai_conversations WHERE user_id IN (SELECT value FROM json_each(?))",
         "DELETE FROM ai_usage WHERE user_id IN (SELECT value FROM json_each(?))",
         "DELETE FROM ai_workspaces WHERE user_id IN (SELECT value FROM json_each(?))",
+        "DELETE FROM ai_memories WHERE user_id IN (SELECT value FROM json_each(?))",
+        "DELETE FROM ai_memory_prefs WHERE user_id IN (SELECT value FROM json_each(?))",
         "UPDATE ai_providers SET owner_id = NULL WHERE owner_id IN (SELECT value FROM json_each(?))",
     ] {
         sqlx::query(sql).bind(&ids).execute(&mut *tx).await?;

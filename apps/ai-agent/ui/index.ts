@@ -336,13 +336,14 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   );
   const allowanceEl = h("div", { class: "ai-allowance hidden" });
   const updater = updateBanner(ctx, realtime, isAdmin);
+  // Administrators open Settings; everyone else their memory (Settings
+  // shows them only that page).
   const settingsButton = h(
     "button",
     { class: "btn btn-ghost ai-settings-btn", type: "button", onClick: () => openSettings() },
-    iconSvg("settings", 15),
-    h("span", {}, "Settings"),
+    iconSvg(isAdmin ? "settings" : "memory", 15),
+    h("span", {}, isAdmin ? "Settings" : "Memory"),
   );
-  if (!isAdmin) settingsButton.classList.add("hidden");
   const sideClose = h(
     "button",
     { class: "btn btn-ghost btn-icon btn-sm ai-side-close", type: "button", title: "Hide chats", ariaLabel: "Hide chats" },
@@ -1267,7 +1268,6 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   }
 
   function openSettings(): void {
-    if (!isAdmin) return;
     ctx.saveState({ settings: true });
     main.classList.add("hidden");
     settingsHost.classList.remove("hidden");
@@ -1277,6 +1277,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       settings = mountSettings({
         ctx,
         host: settingsHost,
+        isAdmin,
         onClose: () => {
           closeSettings();
           if (current) saveWindow();
@@ -1287,7 +1288,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     } else {
       settings.refresh();
     }
-    ctx.setTitle("AI Agent — Settings");
+    ctx.setTitle(isAdmin ? "AI Agent — Settings" : "AI Agent — Memory");
   }
 
   function closeSettings(): void {
@@ -2898,7 +2899,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     const loaded = options as Options | null;
     showWhatsNew(ctx, loaded?.version, loaded?.whatsNewSeen);
     if (start.ask) askWith(start.ask);
-    else if (start.settings && isAdmin) openSettings();
+    else if (start.settings) openSettings();
     else if (start.conversationId) await openConversation(start.conversationId, { quiet: true, place: start });
     else renderThread();
   })();

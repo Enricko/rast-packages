@@ -1,6 +1,6 @@
 // AI Agent settings, for administrators: tiles for providers, agents, skills,
-// tools (web search), limits, everyone's chats, model prices and usage; each
-// opens its own page.
+// tools (web search), limits, everyone's chats, model prices, usage and their
+// memory; each opens its own page. Other accounts get only their memory.
 
 import type { AppContext } from "../../core/app";
 import { appendChildren, h } from "../../core/dom";
@@ -49,6 +49,8 @@ import {
   type Overview,
   type SearchSettings,
   type Skill,
+  type MemoryItem,
+  type MemoryView,
   DEFAULT_FILE_LIMIT,
   UPLOAD_FOLDER,
 } from "./model";
@@ -58,7 +60,7 @@ export interface SettingsView {
   destroy(): void;
 }
 
-type Page = "home" | "providers" | "quota" | "agents" | "skills" | "tools" | "limits" | "chats" | "prices" | "usage";
+type Page = "home" | "providers" | "quota" | "agents" | "skills" | "tools" | "limits" | "chats" | "prices" | "usage" | "memory";
 
 const PAGES: Array<{ id: Exclude<Page, "home">; label: string; icon: string; hue: number }> = [
   { id: "providers", label: "Providers", icon: "database", hue: 212 },
@@ -70,6 +72,7 @@ const PAGES: Array<{ id: Exclude<Page, "home">; label: string; icon: string; hue
   { id: "chats", label: "Chats", icon: "list", hue: 198 },
   { id: "prices", label: "Prices", icon: "tag", hue: 48 },
   { id: "usage", label: "Usage", icon: "activity", hue: 340 },
+  { id: "memory", label: "Memory", icon: "memory", hue: 290 },
 ];
 
 const SEARCH_LABELS: Record<SearchSettings["kind"], string> = {
@@ -107,11 +110,13 @@ function formError(status: HTMLElement, error: unknown): never {
 export function mountSettings(options: {
   ctx: AppContext;
   host: HTMLElement;
+  /** Everyone else sees only their memory. */
+  isAdmin: boolean;
   onClose: () => void;
   openConversation: (id: string) => void;
 }): SettingsView {
-  const { ctx, host } = options;
-  let page: Page = "home";
+  const { ctx, host, isAdmin } = options;
+  let page: Page = isAdmin ? "home" : "memory";
   /** Usage: the account whose use is open (null: everyone's). */
   let usageUser: number | null = null;
   let overview: Overview | null = null;
@@ -133,7 +138,7 @@ export function mountSettings(options: {
   const body = h("div", { class: "ai-set-body" });
   host.append(h("header", { class: "ai-set-head" }, back, title, actions), body);
   back.addEventListener("click", () => {
-    if (page === "home") options.onClose();
+    if (page === "home" || !isAdmin) options.onClose();
     else if (page === "usage" && usageUser !== null) {
       usageUser = null;
       render();
@@ -141,6 +146,10 @@ export function mountSettings(options: {
   });
 
   async function load(): Promise<void> {
+    if (!isAdmin) {
+      if (!disposed) render();
+      return;
+    }
     try {
       overview = await ctx.api.get<Overview>("/api/ai/admin/overview");
     } catch (error) {
@@ -160,10 +169,11 @@ export function mountSettings(options: {
   function render(): void {
     const label = PAGES.find((p) => p.id === page)?.label;
     title.textContent = label ?? "Settings";
-    back.lastElementChild!.textContent = page === "home" ? "Chats" : page === "usage" && usageUser !== null ? "Usage" : "Settings";
+    back.lastElementChild!.textContent = page === "home" || !isAdmin ? "Chats" : page === "usage" && usageUser !== null ? "Usage" : "Settings";
     actions.replaceChildren();
     body.replaceChildren();
     if (page !== "quota") stopQuotaTimer();
+    if (page === "memory") return void renderMemory();
     if (!overview) {
       body.appendChild(h("div", { class: "ai-set-loading muted" }, "Loading…"));
       return;
@@ -207,6 +217,7 @@ export function mountSettings(options: {
       chats: "All accounts",
       prices: "Per model",
       usage: spentToday > 0 ? `${formatTokens(usedToday)} tokens · ${formatUsd(spentToday)} today` : `${formatTokens(usedToday)} tokens today`,
+      memory: "What it remembers about you",
     };
     // What each tile shows at a glance.
     const peek: Partial<Record<Exclude<Page, "home">, HTMLElement | null>> = {
@@ -2564,6 +2575,233 @@ export function mountSettings(options: {
   }
 
   void load();
+  // ------------------------------------------------------------- memory
+  /** The account's own memory: its two switches, how full it is, and the
+   * memories by kind, each changed or forgotten in place. */
+  async function renderMemory(): Promise<void> {
+    const loading = h("div", { class: "ai-set-loading muted" }, "Loading…");
+    body.appendChild(loading);
+    let data: MemoryView;
+    try {
+      data = await ctx.api.get<MemoryView>("/api/ai/memory");
+    } catch (error) {
+      loading.replaceWith(h("div", { class: "banner banner-error" }, errorMessage(error)));
+      return;
+    }
+    if (disposed || page !== "memory") return;
+    loading.remove();
+    addButton("Add", () => editMemory(data, null));
+
+    const choice = (label: string, hint: string, key: "remember" | "searchChats") => {
+      const control = switchControl({
+        label,
+        hint,
+        checked: data[key],
+        onChange: async (on) => {
+          control.input.disabled = true;
+          try {
+            await ctx.api.put("/api/ai/memory/settings", { [key]: on });
+            data[key] = on;
+          } catch (error) {
+            control.input.checked = !on;
+            ctx.toast.error(errorMessage(error));
+          } finally {
+            control.input.disabled = false;
+          }
+        },
+      });
+      return h("div", { class: "ai-set-switch" }, control.el);
+    };
+    const share = data.maxChars ? Math.min(1, data.usedChars / data.maxChars) : 0;
+    const meter = h("span", { class: "ai-mem-meter-fill" });
+    meter.style.width = `${Math.round(share * 100)}%`;
+    body.appendChild(
+      h(
+        "section",
+        { class: "ai-mem-intro" },
+        h(
+          "div",
+          { class: "ai-mem-lead" },
+          h("span", { class: "ai-tile-icon ai-mem-icon" }, iconSvg("memory", 20)),
+          h(
+            "div",
+            {},
+            h("strong", {}, "The agent remembers you"),
+            h("p", { class: "small muted" }, "Short notes it saves as you chat and reads at the start of every chat. Type /remember in a chat to save what matters from it."),
+          ),
+        ),
+        choice("Remember between chats", "Save and use notes about you and your work", "remember"),
+        choice("Look up earlier chats", "Search and read your earlier chats when you refer to them", "searchChats"),
+        h(
+          "div",
+          { class: "ai-mem-meter", title: `${data.usedChars} of ${data.maxChars} characters` },
+          h("span", { class: "ai-mem-meter-bar" }, meter),
+          h("span", { class: "small muted" }, `${data.usedChars.toLocaleString()} of ${data.maxChars.toLocaleString()} characters`),
+        ),
+      ),
+    );
+
+    const section = (kind: MemoryItem["kind"], heading: string): void => {
+      const items = data.items.filter((m) => m.kind === kind);
+      if (!items.length) return;
+      body.appendChild(h("h3", { class: "ai-set-subtitle" }, heading));
+      body.appendChild(
+        h(
+          "div",
+          { class: "ai-mem-list" },
+          ...items.map((item) =>
+            h(
+              "div",
+              { class: "ai-mem-item" },
+              h(
+                "div",
+                { class: "ai-mem-text" },
+                h("span", {}, item.content),
+                h(
+                  "span",
+                  { class: "ai-mem-meta small muted" },
+                  relativeTime(item.updatedAt),
+                  item.conversationId && item.conversationTitle
+                    ? h(
+                        "button",
+                        {
+                          class: "ai-mem-from",
+                          type: "button",
+                          title: "Open the chat it was saved in",
+                          onClick: () => options.openConversation(item.conversationId!),
+                        },
+                        `· ${item.conversationTitle}`,
+                      )
+                    : null,
+                ),
+              ),
+              h(
+                "button",
+                { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: "Change", ariaLabel: "Change this memory", onClick: () => editMemory(data, item) },
+                iconSvg("edit", 14),
+              ),
+              h(
+                "button",
+                {
+                  class: "btn btn-ghost btn-icon btn-sm",
+                  type: "button",
+                  title: "Forget",
+                  ariaLabel: "Forget this memory",
+                  onClick: async () => {
+                    try {
+                      await ctx.api.del(`/api/ai/memory/${item.id}`);
+                      render();
+                    } catch (error) {
+                      ctx.toast.error(errorMessage(error));
+                    }
+                  },
+                },
+                iconSvg("trash", 14),
+              ),
+            ),
+          ),
+        ),
+      );
+    };
+    if (!data.items.length) {
+      body.appendChild(h("p", { class: "ai-set-empty muted" }, "Your memory is empty so far. The agent adds notes as you chat, and you can add your own with Add."));
+      return;
+    }
+    section("about", "About you");
+    section("note", "Notes");
+    body.appendChild(
+      h(
+        "div",
+        { class: "ai-mem-foot" },
+        h(
+          "button",
+          {
+            class: "btn btn-ghost btn-sm ai-mem-forget",
+            type: "button",
+            onClick: async () => {
+              const ok = await confirmDialog({
+                within: ctx.root,
+                title: "Forget everything",
+                message: `Forget all ${data.items.length} memories? Your chats stay as they are.`,
+                confirmLabel: "Forget everything",
+                danger: true,
+              });
+              if (!ok) return;
+              try {
+                await ctx.api.del("/api/ai/memory");
+                render();
+              } catch (error) {
+                ctx.toast.error(errorMessage(error));
+              }
+            },
+          },
+          iconSvg("trash", 13),
+          h("span", {}, "Forget everything"),
+        ),
+      ),
+    );
+  }
+
+  /** Add a memory, or change one. */
+  function editMemory(data: MemoryView, item: MemoryItem | null): void {
+    const kind = h(
+      "select",
+      { class: "input", ariaLabel: "Kind" },
+      h("option", { value: "about" }, "About you"),
+      h("option", { value: "note" }, "Note"),
+    ) as HTMLSelectElement;
+    kind.value = item?.kind ?? "note";
+    const text = h("textarea", {
+      class: "input ai-mem-input",
+      rows: 3,
+      placeholder: "One short fact, e.g. I deploy my sites to lufria.tech",
+      ariaLabel: "Memory",
+    }) as HTMLTextAreaElement;
+    text.maxLength = data.maxItemChars;
+    text.value = item?.content ?? "";
+    const count = h("span", { class: "small muted" });
+    const status = h("p", { class: "banner banner-error small" });
+    status.hidden = true;
+    const paint = (): void => {
+      count.textContent = `${text.value.length} / ${data.maxItemChars}`;
+    };
+    text.addEventListener("input", paint);
+    paint();
+    modal({
+      within: ctx.root,
+      title: item ? "Change memory" : "Add a memory",
+      body: h(
+        "div",
+        { class: "ai-mem-form" },
+        h("label", { class: "small" }, h("span", {}, "Kind"), kind),
+        text,
+        h("div", { class: "ai-mem-count" }, count),
+        status,
+      ),
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: () => undefined },
+        {
+          label: "Save",
+          variant: "primary",
+          keepOpen: true,
+          onClick: async (close) => {
+            try {
+              const body = { kind: kind.value, content: text.value };
+              if (item) await ctx.api.put(`/api/ai/memory/${item.id}`, body);
+              else await ctx.api.post("/api/ai/memory", body);
+              close();
+              if (page === "memory") render();
+            } catch (error) {
+              status.textContent = errorMessage(error);
+              status.hidden = false;
+            }
+          },
+        },
+      ],
+    });
+    window.setTimeout(() => text.focus(), 40);
+  }
+
   return {
     refresh: () => void load(),
     destroy: () => {

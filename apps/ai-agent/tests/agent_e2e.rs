@@ -475,6 +475,15 @@ fn fake_tool_reply(body: &Value) -> String {
         if text.contains("shell") {
             calls.push(("run_command", json!({"command": "id"})));
         }
+        if text.contains("remember that") {
+            calls.push((
+                "memory",
+                json!({"action": "add", "kind": "note", "content": "Deploys sites to lufria.tech"}),
+            ));
+        }
+        if text.contains("earlier chat") {
+            calls.push(("search_chats", json!({"query": "lufria TECH"})));
+        }
         if text.contains("ask me") {
             calls.push((
                 "ask",
@@ -2367,6 +2376,9 @@ async fn ai_agent_tools_ask_before_acting() {
             "message_agent",
             "stop_agent",
             "ask",
+            "memory",
+            "search_chats",
+            "read_chat",
             "open_app"
         ],
         "server reads (read-only), no shell or browser without Terminal, no web search without a service; apps to open"
@@ -2656,8 +2668,19 @@ async fn ai_agent_tools_ask_before_acting() {
         .iter()
         .filter_map(|t| t["function"]["name"].as_str())
         .collect();
-    // Questions for the person go with every agent.
-    assert_eq!(offered, vec!["list_files", "read_file", "ask"]);
+    // Questions for the person, and their memory and chats, go with every
+    // agent.
+    assert_eq!(
+        offered,
+        vec![
+            "list_files",
+            "read_file",
+            "ask",
+            "memory",
+            "search_chats",
+            "read_chat"
+        ]
+    );
     assert!(sent["messages"][0]["content"]
         .as_str()
         .unwrap()
@@ -2847,7 +2870,15 @@ async fn ai_chat_commands_questions_and_files_of_any_kind() {
         .collect();
     assert_eq!(
         names,
-        ["new", "goal", "plan", "interview", "browser", "search"]
+        [
+            "new",
+            "goal",
+            "plan",
+            "interview",
+            "browser",
+            "remember",
+            "search"
+        ]
     );
     assert_eq!(options["commands"][0]["kind"], "action");
     assert!(options["commands"][2].get("instructions").is_none());
@@ -5095,4 +5126,242 @@ async fn ai_agent_runs_from_its_package() {
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     server.state.apps.stop_all().await;
+}
+
+#[tokio::test]
+async fn ai_memory_is_kept_between_chats_and_forgotten() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    server.create_user("bob", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let bob = server.login("bob", USER_PASSWORD).await;
+    for name in ["alice", "bob"] {
+        let id = server.user_id(name).await;
+        let (status, _, body) = server
+            .request(
+                "PUT",
+                &format!("/api/users/{id}/access-rules"),
+                Some(json!({"folderRules": [], "appRules": [{"appId": "agent", "rule": "allow"}]})),
+                admin.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    install_ai_agent_app(&server, &admin, None).await;
+    suggestions_off(&server, &admin).await;
+    let (addr, log) = fake_provider();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/ai/providers",
+            Some(json!({
+                "kind": "custom",
+                "name": "Local",
+                "baseUrl": format!("http://{addr}/v1"),
+                "apiKey": "sk-test-secret-1234",
+                "models": ["tools"],
+            })),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let provider_id = body["provider"]["id"].as_str().unwrap().to_string();
+    let new_chat = |session: &Session| {
+        let headers = session.headers_with_csrf();
+        let server = &server;
+        let provider_id = provider_id.clone();
+        async move {
+            let (status, _, body) = server
+                .request(
+                    "POST",
+                    "/api/ai/conversations",
+                    Some(json!({"providerId": provider_id, "model": "tools"})),
+                    headers,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["conversation"]["id"].as_str().unwrap().to_string()
+        }
+    };
+    let memory = |session: &Session| {
+        let headers = session.headers();
+        let server = &server;
+        async move {
+            let (status, _, body) = server.request("GET", "/api/ai/memory", None, headers).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    let last_system = || {
+        let requests = log.lock().unwrap();
+        let (_, _, sent) = requests.last().unwrap();
+        sent["messages"][0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+
+    // Empty, both on; Alice adds one herself.
+    let view = memory(&alice).await;
+    assert_eq!(view["remember"], true);
+    assert_eq!(view["searchChats"], true);
+    assert_eq!(view["items"], json!([]));
+    assert_eq!(view["maxChars"], 6000);
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/ai/memory",
+            Some(json!({"kind": "about", "content": "  Prefers   short answers "})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mine = body["memory"]["id"].as_i64().unwrap();
+    assert_eq!(body["memory"]["content"], "Prefers short answers");
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/ai/memory",
+            Some(json!({"kind": "about", "content": "prefers short answers"})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "the same memory twice");
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/ai/memory",
+            Some(json!({"kind": "note", "content": "x".repeat(601)})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "one memory stays short");
+
+    // The model saves one in a chat, without asking.
+    let first = new_chat(&alice).await;
+    let reply = ai_say(&server, &alice, &first, "remember that I deploy to lufria").await;
+    let calls = ai_tools(&reply);
+    assert_eq!(calls.len(), 1, "{reply}");
+    assert_eq!(calls[0]["name"], "memory");
+    assert_eq!(calls[0]["status"], "done", "{reply}");
+    assert!(calls[0]["output"]
+        .as_str()
+        .unwrap()
+        .starts_with("Saved as #"));
+    assert!(
+        last_system().contains("Prefers short answers"),
+        "the chat's own prompt"
+    );
+    let view = memory(&alice).await;
+    let items = view["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{view}");
+    assert_eq!(items[1]["kind"], "note");
+    assert_eq!(items[1]["conversationId"], first.as_str());
+    let saved = items[1]["id"].as_i64().unwrap();
+
+    // The next chat starts with both, by kind and with their ids, and finds
+    // the first chat.
+    let second = new_chat(&alice).await;
+    let reply = ai_say(
+        &server,
+        &alice,
+        &second,
+        "what did we do in an earlier chat",
+    )
+    .await;
+    let system = last_system();
+    assert!(system.contains("# Memory"), "{system}");
+    assert!(
+        system.contains(&format!("## About alice\n- #{mine} Prefers short answers")),
+        "{system}"
+    );
+    assert!(
+        system.contains(&format!(
+            "## Notes\n- #{saved} Deploys sites to lufria.tech"
+        )),
+        "{system}"
+    );
+    let calls = ai_tools(&reply);
+    assert_eq!(calls[0]["name"], "search_chats");
+    assert_eq!(calls[0]["status"], "done", "{reply}");
+    let found = calls[0]["output"].as_str().unwrap();
+    assert!(found.contains(&format!("id {first}")), "{found}");
+    // Every word, in any case: the reply that saved it.
+    assert!(found.contains("- You ("), "{found}");
+    assert!(found.contains("Deploys sites to lufria.tech"), "{found}");
+    assert!(
+        !found.contains(&format!("id {second}")),
+        "the chat that searches stays out"
+    );
+
+    // Bob's memory and chats are his own.
+    assert_eq!(memory(&bob).await["items"], json!([]));
+    let (status, _, _) = server
+        .request(
+            "PUT",
+            &format!("/api/ai/memory/{saved}"),
+            Some(json!({"content": "taken over"})),
+            bob.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let bobs = new_chat(&bob).await;
+    let reply = ai_say(&server, &bob, &bobs, "anything in an earlier chat").await;
+    let found = ai_tools(&reply)[0]["output"].as_str().unwrap().to_string();
+    assert!(
+        found.starts_with("Their earlier chats have nothing"),
+        "{found}"
+    );
+    assert!(!last_system().contains("Prefers short answers"));
+
+    // Alice changes one, turns memory off (the tools and the notes go),
+    // then forgets everything.
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            &format!("/api/ai/memory/{saved}"),
+            Some(json!({"content": "Deploys sites to lufria.tech with Studio", "kind": "note"})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["memory"]["content"],
+        "Deploys sites to lufria.tech with Studio"
+    );
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/ai/memory/settings",
+            Some(json!({"remember": false, "searchChats": false})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"remember": false, "searchChats": false}));
+    ai_say(&server, &alice, &second, "hello").await;
+    let sent = log.lock().unwrap().last().unwrap().2.clone();
+    let offered: Vec<&str> = sent["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(
+        !offered
+            .iter()
+            .any(|t| ["memory", "search_chats", "read_chat"].contains(t)),
+        "{offered:?}"
+    );
+    assert!(!last_system().contains("# Memory"));
+    let (status, _, body) = server
+        .request("DELETE", "/api/ai/memory", None, alice.headers_with_csrf())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["forgotten"], 2);
+    assert_eq!(memory(&alice).await["items"], json!([]));
 }

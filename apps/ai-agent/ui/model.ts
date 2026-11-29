@@ -966,7 +966,35 @@ export const TOOL_INFO: Record<string, { label: string; doing: string; arg: stri
   open_app: { label: "Open an app", doing: "Opening", arg: "app", icon: "apps" },
   use_app: { label: "Work in an app", doing: "Working in", arg: "app", icon: "apps" },
   ask: { label: "Questions for you", doing: "Asking", arg: "questions", icon: "info" },
+  memory: { label: "Remember", doing: "Remembering", arg: "content", icon: "memory" },
+  search_chats: { label: "Search earlier chats", doing: "Searching chats", arg: "query", icon: "search" },
+  read_chat: { label: "Read an earlier chat", doing: "Reading a chat", arg: "", icon: "list" },
 };
+
+/** Tools that never ask first and are never allowed one by one: the
+ * person's questions, and their own memory and chats. */
+const OWN_TOOLS = new Set(["ask", "memory", "search_chats", "read_chat"]);
+
+/** One memory (GET /api/ai/memory). */
+export interface MemoryItem {
+  id: number;
+  kind: "about" | "note";
+  content: string;
+  conversationId: string | null;
+  conversationTitle: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** What the agent remembers about the account, and its choices. */
+export interface MemoryView {
+  remember: boolean;
+  searchChats: boolean;
+  usedChars: number;
+  maxChars: number;
+  maxItemChars: number;
+  items: MemoryItem[];
+}
 
 /** One control method of a `use_app` call and its parameters. */
 export interface AppStep {
@@ -1191,7 +1219,7 @@ export function permissionMode(allowed: readonly string[]): PermissionMode | nul
 
 /** Whether "Allow for this chat" is offered: for every tool. */
 export function maySkipAsking(name: string): boolean {
-  return name in TOOL_INFO && name !== "ask";
+  return name in TOOL_INFO && !OWN_TOOLS.has(name);
 }
 
 /** The suggestions under a reply. */

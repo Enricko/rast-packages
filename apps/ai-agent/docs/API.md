@@ -119,6 +119,9 @@ than it has ([`src/ai/tools.rs`](../src/tools.rs)):
 | `browser` | a headless Chrome for the chat: `{action: open\|click\|type\|scroll\|back\|read, url, ref, text, submit, direction}`; each step answers with the page as text (what can be clicked or typed into marked `[n kind "name"]`, `ref` = n) and keeps a JPEG screenshot as a file of the chat (`image` on the tool block, served by `GET /api/ai/files/{id}`) | everyone, when Google Chrome is installed and `rast-terminal.service` runs |
 | `artifact` | content shown in a panel beside the chat: `{id, title, kind: html\|svg\|markdown\|code, language?, content}` (≤ 400 KB; the same `id` again = a new version); never asks first, touches nothing | everyone |
 | `ask` | questions for the person before going on: `{questions:[{question, kind: text\|single\|multi, options?, placeholder?}]}` (≤ 4 questions, ≤ 8 options; choice questions also take an answer of the person's own); always waits for the owner, who answers with `decision:"answer"` (the answers are the result) or skips (`deny`) | everyone, with every agent |
+| `memory` | the person's memory across chats: `{action: add\|replace\|remove, kind?: about\|note, content?, id?}` (one memory ≤ 600 characters, all of them ≤ 6000, ≤ 80); the memories go into every chat's system prompt with their `#id`; never asks first; subagents read the memory but leave saving to their chat | each account, while its "Remember between chats" is on |
+| `search_chats` | `{query}`: the person's earlier chats (their own, the current chat and its subagents left out) whose messages have every word, newest first: id, title, date and up to two excerpts each (≤ 8 chats); never asks first | each account, while its "Look up earlier chats" is on |
+| `read_chat` | `{id, from?}`: one of the person's chats, message by message (text, files by name, tools used), ≤ 30 000 characters; `from` reads on | as `search_chats` |
 
 **The browser** ([`src/ai/browser.rs`](../src/browser.rs)): Chrome runs
 in a systemd unit of its own (`rast-browser-<id>`, started by the terminal
@@ -199,6 +202,12 @@ ends the request (its calls become `skipped`). Each call that runs is audited
 | GET | `/api/ai/admin/usage/{userId}?days=30` | admin: one account's use: `{user, allowance, providers, days:[{date, input, output, tokens, cost, calls}]` (oldest first, every day of the last `days` (1–366), server time)`, models:[{providerId, provider, model, input, output, tokens, cost, calls, lastAt}]}` |
 | PUT | `/api/ai/file-limit` | admin: `{maxBytes}` (1 MiB–100 GiB, default 500 MiB) — the largest file a message takes from the person's RAST files; audited `ai.file_limit.update` |
 | PUT | `/api/ai/suggest-next` | admin: `{enabled}` (default on) — after each finished reply, a short request to the same model suggests three follow-up prompts, stored as a `next` block on the reply (`{type:"next", items}`) and counted in usage; audited `ai.suggest_next.update` |
+| GET | `/api/ai/memory` | the account's own memory: `{remember, searchChats, usedChars, maxChars, maxItemChars, items:[{id, kind: about\|note, content, conversationId, conversationTitle, createdAt, updatedAt}]}` |
+| POST | `/api/ai/memory` | `{kind?, content}` — add a memory (409 when it is there already, 400 when memory is full) |
+| PUT | `/api/ai/memory/{id}` | `{kind?, content}` — change one of the account's memories (404: not theirs) |
+| DELETE | `/api/ai/memory/{id}` | forget one memory |
+| DELETE | `/api/ai/memory` | forget all of the account's memories: `{forgotten}` |
+| PUT | `/api/ai/memory/settings` | `{remember?, searchChats?}` (both on by default) — whether the agent remembers between the account's chats (the `memory` tool and the memories in the prompt) and looks up its earlier chats (`search_chats`, `read_chat`) |
 | PUT | `/api/ai/server-access` | admin: `{enabled}` — whether accounts that are not administrators may read the server and run read-only commands there; audited `ai.server_access.update` |
 | GET / PUT | `/api/ai/search` | admin: the web search service `{kind:"brave"\|"tavily"\|"searxng"\|"", url, hasKey, keyHint, configured}`; PUT `{kind, url?` (SearXNG)`, apiKey?` (absent = keep)`}`; audited `ai.search.update` |
 | POST | `/api/ai/search/test` | admin: one search with the saved service → `{results, first}` |

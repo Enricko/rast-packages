@@ -108,6 +108,15 @@ pub fn routes() -> Router<Agent> {
         .route("/api/ai/server-access", put(put_server_access))
         .route("/api/ai/file-limit", put(put_file_limit))
         .route("/api/ai/suggest-next", put(put_suggest_next))
+        .route(
+            "/api/ai/memory",
+            get(get_memory).post(add_memory).delete(forget_memory),
+        )
+        .route("/api/ai/memory/settings", put(put_memory_settings))
+        .route(
+            "/api/ai/memory/{id}",
+            put(update_memory).delete(delete_memory),
+        )
         .route("/api/ai/admin/overview", get(admin_overview))
         .route("/api/ai/admin/conversations", get(admin_conversations))
         .route("/api/ai/admin/usage", get(admin_usage_all))
@@ -1657,6 +1666,10 @@ async fn reply_job(
         .await
         .restrict(resolved.agent.as_ref().and_then(|a| a.tools.as_deref()))
         .in_workspace(workspace.as_ref().map(ai::workspace::Workspace::scope));
+    // Subagents read the memory; the chat that started them keeps it.
+    if conversation.parent_id.is_some() {
+        available.names.retain(|name| *name != tools::MEMORY);
+    }
     available.pictures = ai::context::sees_images(&resolved.model);
     let today = chrono::Local::now().format("%A, %-d %B %Y").to_string();
     let mut system = ai::system_prompt(resolved.agent.as_ref(), &skills, user, &today, &available);
@@ -1689,6 +1702,17 @@ async fn reply_job(
     if let Some(scope) = &available.workspace {
         system.push_str(&ai::workspace::context(state, user, scope, &available).await);
     }
+    let memory = ai::memory::prefs(&state.db, conversation.user_id).await;
+    system.push_str(
+        &ai::memory::context(
+            &state.db,
+            user,
+            memory,
+            available.has(tools::MEMORY),
+            available.has(tools::SEARCH_CHATS),
+        )
+        .await,
+    );
     // A subagent runs as freely as the chats above it do now (their
     // choice may have changed since it was spawned).
     let mut allowed_tools = conversation.allowed_tools.clone();
@@ -2673,6 +2697,97 @@ async fn put_file_limit(
     .await;
     config_changed(&state, "fileLimit");
     Ok(Json(json!({ "fileLimit": body.max_bytes })))
+}
+
+/// What the agent remembers about an account, and its choices for it.
+async fn memory_view(state: &Agent, user_id: i64) -> AppResult<Value> {
+    let items = ai::memory::list(&state.db, user_id).await?;
+    let prefs = ai::memory::prefs(&state.db, user_id).await;
+    Ok(json!({
+        "remember": prefs.remember,
+        "searchChats": prefs.search_chats,
+        "usedChars": ai::memory::used(&items),
+        "maxChars": ai::memory::MAX_CHARS,
+        "maxItemChars": ai::memory::MAX_ITEM_CHARS,
+        "items": items,
+    }))
+}
+
+/// GET /api/ai/memory — the account's own memory (see [`ai::memory`]).
+async fn get_memory(State(state): State<Agent>, user: AuthUser) -> AppResult<Json<Value>> {
+    Ok(Json(memory_view(&state, user.id).await?))
+}
+
+#[derive(Deserialize)]
+struct MemoryBody {
+    kind: Option<String>,
+    content: String,
+}
+
+fn memory_kind(raw: Option<&str>) -> AppResult<Option<ai::memory::Kind>> {
+    match raw.map(str::trim).filter(|r| !r.is_empty()) {
+        None => Ok(None),
+        Some(raw) => ai::memory::Kind::parse(raw)
+            .map(Some)
+            .ok_or_else(|| AppError::bad_request("kind is \"about\" or \"note\"")),
+    }
+}
+
+/// POST /api/ai/memory — the account adds a memory itself.
+async fn add_memory(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Json(body): Json<MemoryBody>,
+) -> AppResult<Json<Value>> {
+    let kind = memory_kind(body.kind.as_deref())?.unwrap_or(ai::memory::Kind::Note);
+    let memory = ai::memory::add(&state.db, user.id, kind, &body.content, None).await?;
+    Ok(Json(json!({ "memory": memory })))
+}
+
+/// PUT /api/ai/memory/{id} — rewrite one of the account's memories.
+async fn update_memory(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<MemoryBody>,
+) -> AppResult<Json<Value>> {
+    let kind = memory_kind(body.kind.as_deref())?;
+    let memory = ai::memory::replace(&state.db, user.id, id, &body.content, kind).await?;
+    Ok(Json(json!({ "memory": memory })))
+}
+
+/// DELETE /api/ai/memory/{id} — forget one memory.
+async fn delete_memory(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+) -> AppResult<Json<Value>> {
+    ai::memory::remove(&state.db, user.id, id).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// DELETE /api/ai/memory — forget every memory of the account.
+async fn forget_memory(State(state): State<Agent>, user: AuthUser) -> AppResult<Json<Value>> {
+    let forgotten = ai::memory::forget_all(&state.db, user.id).await?;
+    Ok(Json(json!({ "forgotten": forgotten })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemorySettings {
+    remember: Option<bool>,
+    search_chats: Option<bool>,
+}
+
+/// PUT /api/ai/memory/settings — whether the agent remembers between the
+/// account's chats, and looks up its earlier chats.
+async fn put_memory_settings(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Json(body): Json<MemorySettings>,
+) -> AppResult<Json<Value>> {
+    let prefs = ai::memory::set_prefs(&state.db, user.id, body.remember, body.search_chats).await?;
+    Ok(Json(json!(prefs)))
 }
 
 /// PUT /api/ai/suggest-next — whether finished replies suggest what to

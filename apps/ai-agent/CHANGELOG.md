@@ -27,6 +27,23 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+### Added
+- **Memory between chats** (`src/memory.rs`, `migrations/0008_memory.sql`).
+  The agent keeps short notes about each account, of two kinds: "about"
+  (who they are, how they like to work) and "note" (projects, setup,
+  decisions, corrections). Every chat's system prompt lists them with
+  their `#id`, and the `memory` tool adds, replaces and removes them
+  without asking first (6000 characters in all, 600 each; when memory is
+  full the agent replaces or removes one first). `search_chats` and
+  `read_chat` look things up in the account's earlier chats. `/remember`
+  saves what matters from a chat. **Settings → Memory** (for
+  administrators a tile; for everyone else the Memory button in the
+  sidebar) lists the memories by kind with the chat each was saved in,
+  adds, changes and forgets them, and has two switches per account:
+  Remember between chats, and Look up earlier chats (both on). Subagents
+  read the memory and leave saving to their chat. A removed account's
+  memory goes with it.
+
 ### Fixed
 - **Allow everything covers background processes and subagents.** With
   commands allowed in a chat, `start_background` and `job_kill` run

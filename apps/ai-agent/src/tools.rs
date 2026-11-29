@@ -69,6 +69,14 @@ pub const STOP_AGENT: &str = "stop_agent";
 /// Questions for the person ([`super::ask`]): every account has it, and it
 /// always waits for their answers.
 pub const ASK: &str = "ask";
+/// Memory between chats ([`super::memory`]): the account's own notes and
+/// chats, so these never ask first; each account turns them on or off.
+pub const MEMORY: &str = "memory";
+pub const SEARCH_CHATS: &str = "search_chats";
+pub const READ_CHAT: &str = "read_chat";
+/// Tools every agent keeps, whatever its tool list (the person's own
+/// questions, notes and chats).
+const ALWAYS_KEPT: [&str; 4] = [ASK, MEMORY, SEARCH_CHATS, READ_CHAT];
 
 /// Every tool, in the order agents' settings list them.
 pub const ALL: [&str; 23] = [
@@ -150,12 +158,15 @@ pub fn label(name: &str) -> &'static str {
         MESSAGE_AGENT => "Message a subagent",
         STOP_AGENT => "Stop a subagent",
         ASK => "Ask you",
+        MEMORY => "Remember",
+        SEARCH_CHATS => "Search earlier chats",
+        READ_CHAT => "Read an earlier chat",
         _ => "Unknown tool",
     }
 }
 
 pub fn is_tool(name: &str) -> bool {
-    ALL.contains(&name) || name == ASK
+    ALL.contains(&name) || ALWAYS_KEPT.contains(&name)
 }
 
 /// Whether a call waits for its owner first: every tool that reads or
@@ -165,7 +176,7 @@ pub fn is_tool(name: &str) -> bool {
 pub fn asks_first(name: &str, input: &Value) -> bool {
     match name {
         ARTIFACT | OPEN_APP | JOB_LIST | JOB_OUTPUT | SPAWN_AGENT | LIST_AGENTS | WAIT_AGENTS
-        | MESSAGE_AGENT | STOP_AGENT => false,
+        | MESSAGE_AGENT | STOP_AGENT | MEMORY | SEARCH_CHATS | READ_CHAT => false,
         USE_APP => !super::use_app::reads(input),
         _ => true,
     }
@@ -194,6 +205,8 @@ pub fn is_parallel_safe(name: &str) -> bool {
             | MESSAGE_AGENT
             | STOP_AGENT
             | RUN_COMMAND
+            | SEARCH_CHATS
+            | READ_CHAT
     )
 }
 
@@ -284,7 +297,7 @@ impl Available {
     pub fn restrict(mut self, allowed: Option<&[String]>) -> Self {
         if let Some(list) = allowed {
             self.names
-                .retain(|name| *name == ASK || list.iter().any(|a| a == name));
+                .retain(|name| ALWAYS_KEPT.contains(name) || list.iter().any(|a| a == name));
             if !self.has(RUN_COMMAND) {
                 self.shell = None;
             }
@@ -390,6 +403,13 @@ pub async fn available(state: &Agent, user: &AuthUser) -> Available {
         STOP_AGENT,
     ]);
     out.names.push(ASK);
+    let memory = super::memory::prefs(&state.db, user.id).await;
+    if memory.remember {
+        out.names.push(MEMORY);
+    }
+    if memory.search_chats {
+        out.names.extend([SEARCH_CHATS, READ_CHAT]);
+    }
     out.apps = state.host.apps(user).await;
     if !out.apps.is_empty() {
         out.names.push(OPEN_APP);
@@ -673,6 +693,18 @@ pub fn spec(name: &str, shell: Option<Shell>, guarded: bool) -> Option<ToolSpec>
             ),
         ),
         ASK => (super::ask::description(), super::ask::parameters()),
+        MEMORY => (
+            super::memory::MEMORY_DESCRIPTION.to_string(),
+            super::memory::memory_parameters(),
+        ),
+        SEARCH_CHATS => (
+            super::memory::SEARCH_DESCRIPTION.to_string(),
+            super::memory::search_parameters(),
+        ),
+        READ_CHAT => (
+            super::memory::READ_DESCRIPTION.to_string(),
+            super::memory::read_parameters(),
+        ),
         _ => return None,
     };
     Some(ToolSpec {
@@ -854,7 +886,9 @@ pub fn summary(name: &str, input: &Value) -> String {
         JOB_OUTPUT | JOB_KILL => "job_id",
         SPAWN_AGENT => "name",
         MESSAGE_AGENT | STOP_AGENT => "id",
-        WEB_SEARCH | SEARCH_FILES => "query",
+        WEB_SEARCH | SEARCH_FILES | SEARCH_CHATS => "query",
+        MEMORY => "content",
+        READ_CHAT => "id",
         FETCH_URL => "url",
         _ => "path",
     };
@@ -968,6 +1002,9 @@ async fn run_tool(
     run_id: Option<&str>,
 ) -> Result<String, String> {
     match name {
+        MEMORY => super::memory::tool(&state.db, user.id, conversation, input).await,
+        SEARCH_CHATS => super::memory::search_chats(&state.db, user.id, conversation, input).await,
+        READ_CHAT => super::memory::read_chat(&state.db, user.id, input).await,
         LIST_FILES => {
             let path = &available.file_path(text_arg(input, "path")?)?;
             let listing = state.host.files_list(user, path).await?;

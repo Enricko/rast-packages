@@ -24,7 +24,7 @@ pub struct Command {
 }
 
 /// AI Agent's own commands: name, what it does, icon, instructions.
-const BUILT_IN: [(&str, &str, &str, &str); 6] = [
+const BUILT_IN: [(&str, &str, &str, &str); 7] = [
     ("new", "Start a new chat", "compose", ""),
     (
         "goal",
@@ -56,6 +56,15 @@ const BUILT_IN: [(&str, &str, &str, &str); 6] = [
         "browser",
         "Use the browser tool for this: open the pages, click and type as a person would, and read what \
          they show, rather than only searching or fetching pages.",
+    ),
+    (
+        "remember",
+        "Save what matters from this chat to memory",
+        "memory",
+        "Look back over this chat and save to memory, with the memory tool, what will help in later \
+         chats: who the person is and how they like to work, their projects, setup, decisions and \
+         corrections. Replace memories that changed instead of adding duplicates, then list in a few \
+         words what you saved.",
     ),
     (
         "search",

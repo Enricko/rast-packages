@@ -43,6 +43,7 @@ pub mod files;
 pub mod guard;
 pub mod host;
 pub mod jobs;
+pub mod memory;
 pub mod naming;
 pub mod next;
 pub mod prices;
