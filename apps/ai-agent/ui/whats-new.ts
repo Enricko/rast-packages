@@ -11,6 +11,13 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.12.1",
+    date: "2026-11-29",
+    items: [
+      "Written files no longer stack up while a reply is still being written: once finished, AI Agent highlights the single main file and tucks any additional changed files behind a collapsed +N more files toggle.",
+    ],
+  },
+  {
     version: "1.12.0",
     date: "2026-11-29",
     items: [

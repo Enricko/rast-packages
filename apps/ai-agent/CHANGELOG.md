@@ -7,6 +7,15 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.12.1] - 2026-11-29
+
+### Changed
+
+- **Cleaner written-file cards.** File cards now appear only once a reply
+  finishes (not while streaming or waiting for tool approval), highlighting
+  a single main/recommended file with any additional written files behind
+  a collapsed `+N more files` toggle.
+
 ## [1.12.0] - 2026-11-29
 
 ### Added
