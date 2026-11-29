@@ -11,6 +11,15 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.16.0",
+    date: "2026-11-29",
+    items: [
+      "Group spaces: when an administrator turns on a group's shared workspace (Control Panel → Groups), its members find the group under Groups in the menu at the top of the chat list. Its chats belong to every member: everyone reads and writes in them live, each message shows who sent it, and new chats work in the group's folder.",
+      "In a group's chat the agent works as whoever asked, with their access and sign-ins, and only they answer its requests; the others see whom it waits for. The group keeps its own memory, on its own tab in Settings → Memory.",
+      "GitHub for each account: connect your GitHub in Settings → GitHub with a short code. The agent can then read and change things there, clone a repository into your files and commit to a branch, asking you first each time.",
+    ],
+  },
+  {
     version: "1.15.0",
     date: "2026-11-29",
     items: [

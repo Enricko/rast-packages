@@ -7,6 +7,8 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-11-29
+
 ### Added
 - **GitHub for each account** (`src/github.rs`,
   `migrations/0009_github.sql`). Every RAST account connects its own GitHub
