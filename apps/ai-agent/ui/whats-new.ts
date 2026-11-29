@@ -11,6 +11,16 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.13.0",
+    date: "2026-11-29",
+    items: [
+      "Parallel Multi-Agent (Subagents): AI Agent can spawn multiple subagents simultaneously (spawn_agent, wait_agents, list_agents, message_agent, stop_agent) — each subagent has its own persisted chat history, live stream, and artifacts.",
+      "Background Processes: run long commands in the background (start_background or run_command with background: true) and continue working without waiting 1-by-1; monitor output, elapsed time, and stop jobs live from the chat bar or side panel.",
+      "Parallel tool execution: independent allowed tool calls in a step now run concurrently instead of sequentially.",
+      "Enhanced Chat History & Global Artifacts Hub: search across chat titles and message history, filter Active/Pinned chats, expand nested subagent threads under parent chats, and browse/reopen every artifact across all chats and subagents from the sidebar Artifacts tab.",
+    ],
+  },
+  {
     version: "1.12.1",
     date: "2026-11-29",
     items: [

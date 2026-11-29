@@ -5,6 +5,15 @@ app id `agent`). Versions follow `VERSION` in `src/app.rs`; each release is
 the tag `ai-agent-v<version>` in this repository. What each version brings
 to people is also in `ui/whats-new.ts`, shown once per version.
 
+## [1.13.0] — 2026-11-29
+
+### Added
+- **Parallel Multi-Agent (Subagents):** New `spawn_agent`, `list_agents`, `wait_agents`, `message_agent`, and `stop_agent` tools backed by persisted child conversations (`migrations/0006_multi_agent.sql`) with full chat history, live streaming, and artifacts. Subagents inherit the parent chat workspace and auto-approved tools plus safe read-only/coordination tools so multiple workers run simultaneously without stalling.
+- **Background Processes:** New `start_background`, `job_list`, `job_output`, and `job_kill` tools (plus `background: true` on `run_command`) backed by a bounded process-local job registry (`src/jobs.rs`) with live `ai.job` events, completion notices, and UI output/kill controls.
+- **Parallel Tool Execution:** Independent allowed tool calls in a single model step now execute concurrently via `join_all` instead of strictly 1-by-1.
+- **Live Activity Strip & Side Panel (`Agents & Processes`):** Real-time bar above the composer and full-height side-panel monitor showing running/finished subagents and background processes with elapsed timers, log viewers, quick follow-up messaging, and stop/kill controls.
+- **Enhanced Chat History & Global Artifacts Hub:** Sidebar `Chats | Artifacts` switcher, full-text search across chat titles and message history, `All | Active | Pinned` filter pills, expandable nested subagent threads under parent chats, parent-chat breadcrumb navigation, and `GET /api/ai/artifacts` to browse and reopen any artifact from any chat or subagent.
+
 ## [Unreleased]
 
 ## [1.12.1] - 2026-11-29

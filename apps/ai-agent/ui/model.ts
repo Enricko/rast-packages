@@ -127,6 +127,78 @@ export function retryLabel(retry: Pick<Retry, "attempt" | "of">, msLeft: number)
   return `Retrying ${retry.attempt}/${retry.of} in ${Math.max(0, Math.ceil(msLeft / 1000))}s`;
 }
 
+export interface SubagentPreview {
+  id: string;
+  name: string;
+  task: string;
+  running: boolean;
+  waiting: boolean;
+  updatedAt: number;
+}
+
+export interface SubagentSummary {
+  id: string;
+  conversationId: string;
+  parentId: string;
+  name: string;
+  task: string;
+  status: string;
+  running: boolean;
+  waiting: boolean;
+  model: string;
+  depth: number;
+  createdAt: number;
+  updatedAt: number;
+  messageCount: number;
+  artifactCount: number;
+  preview: string;
+  error: string;
+  artifacts: ArtifactHistoryItem[];
+}
+
+export interface BackgroundJob {
+  id: string;
+  conversationId: string;
+  label: string;
+  command: string;
+  status: "running" | "done" | "error" | "stopped";
+  exitCode: number | null;
+  timedOut: boolean;
+  error: string;
+  startedAt: number;
+  finishedAt: number | null;
+  elapsedMs: number;
+  outputBytes: number;
+  unreadBytes: number;
+  preview: string;
+  output?: string;
+}
+
+export interface ArtifactHistoryItem {
+  conversationId: string;
+  parentId?: string | null;
+  conversationTitle: string;
+  subagentName: string;
+  callId: string;
+  key: string;
+  title: string;
+  kind: ArtifactKind;
+  language: string;
+  version: number;
+  createdAt: number;
+  size: number;
+}
+
+export interface SubagentEvent {
+  parentId: string;
+  subagent: SubagentSummary;
+}
+
+export interface JobEvent {
+  conversationId: string;
+  job: BackgroundJob;
+}
+
 export interface Conversation {
   id: string;
   userId: number;
@@ -142,6 +214,16 @@ export interface Conversation {
   pinnedAt?: number | null;
   /** The workspace it focuses on (null: none). */
   workspaceId?: string | null;
+  /** Present when this conversation is a subagent of a parent chat. */
+  parentId?: string | null;
+  subagentName?: string;
+  subagentTask?: string;
+  subagentDepth?: number;
+  /** Live counts & nested summaries for parent chats. */
+  subagentCount?: number;
+  activeSubagents?: number;
+  activeJobs?: number;
+  subagents?: SubagentPreview[];
   createdAt: number;
   updatedAt: number;
   running: boolean;
@@ -157,6 +239,10 @@ export interface ConversationDetail {
   /** Deltas of the running reply already included in `messages`. */
   seq: number;
   readOnly: boolean;
+  parentTitle?: string | null;
+  subagents?: SubagentSummary[];
+  jobs?: BackgroundJob[];
+  subagentArtifacts?: ArtifactHistoryItem[];
 }
 
 export interface PublicProvider {
@@ -843,6 +929,15 @@ export const TOOL_INFO: Record<string, { label: string; doing: string; arg: stri
   list_server_files: { label: "List a server folder", doing: "Listing", arg: "path", icon: "monitor" },
   read_server_file: { label: "Read a server file", doing: "Reading", arg: "path", icon: "monitor" },
   run_command: { label: "Run a command", doing: "Running", arg: "command", icon: "terminal" },
+  start_background: { label: "Background process", doing: "Starting in background", arg: "command", icon: "terminal" },
+  job_list: { label: "Background processes", doing: "Checking jobs", arg: "", icon: "activity" },
+  job_output: { label: "Background output", doing: "Reading job", arg: "job_id", icon: "terminal" },
+  job_kill: { label: "Stop background process", doing: "Stopping job", arg: "job_id", icon: "close" },
+  spawn_agent: { label: "Spawn subagent", doing: "Launching agent", arg: "name", icon: "sparkle" },
+  list_agents: { label: "Subagents", doing: "Checking agents", arg: "", icon: "layers" },
+  wait_agents: { label: "Wait for subagents", doing: "Waiting for agents", arg: "mode", icon: "activity" },
+  message_agent: { label: "Message subagent", doing: "Messaging agent", arg: "id", icon: "compose" },
+  stop_agent: { label: "Stop subagent", doing: "Stopping agent", arg: "id", icon: "close" },
   web_search: { label: "Search the web", doing: "Searching", arg: "query", icon: "network" },
   fetch_url: { label: "Open a web page", doing: "Opening", arg: "url", icon: "external" },
   browser: { label: "Use the browser", doing: "Browsing", arg: "action", icon: "browser" },

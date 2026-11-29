@@ -11,7 +11,7 @@ import { iconSvg } from "../../core/icons";
 import type { Badge, ViewTarget } from "./view";
 
 /** What reopens a tab (kept with the window). */
-export type TabSpec = { t: "artifact"; callId: string } | { t: "view"; target: ViewTarget };
+export type TabSpec = { t: "artifact"; callId: string } | { t: "view"; target: ViewTarget } | { t: "activity" };
 
 export interface TabView {
   /** The same key is the same tab: opening it again shows that tab. */

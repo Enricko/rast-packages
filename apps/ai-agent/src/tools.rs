@@ -57,12 +57,21 @@ pub const BROWSER: &str = "browser";
 pub const ARTIFACT: &str = "artifact";
 pub const OPEN_APP: &str = "open_app";
 pub const USE_APP: &str = "use_app";
+pub const START_BACKGROUND: &str = "start_background";
+pub const JOB_LIST: &str = "job_list";
+pub const JOB_OUTPUT: &str = "job_output";
+pub const JOB_KILL: &str = "job_kill";
+pub const SPAWN_AGENT: &str = "spawn_agent";
+pub const LIST_AGENTS: &str = "list_agents";
+pub const WAIT_AGENTS: &str = "wait_agents";
+pub const MESSAGE_AGENT: &str = "message_agent";
+pub const STOP_AGENT: &str = "stop_agent";
 /// Questions for the person ([`super::ask`]): every account has it, and it
 /// always waits for their answers.
 pub const ASK: &str = "ask";
 
 /// Every tool, in the order agents' settings list them.
-pub const ALL: [&str; 14] = [
+pub const ALL: [&str; 23] = [
     LIST_FILES,
     READ_FILE,
     SEARCH_FILES,
@@ -71,6 +80,15 @@ pub const ALL: [&str; 14] = [
     LIST_SERVER_FILES,
     READ_SERVER_FILE,
     RUN_COMMAND,
+    START_BACKGROUND,
+    JOB_LIST,
+    JOB_OUTPUT,
+    JOB_KILL,
+    SPAWN_AGENT,
+    LIST_AGENTS,
+    WAIT_AGENTS,
+    MESSAGE_AGENT,
+    STOP_AGENT,
     WEB_SEARCH,
     FETCH_URL,
     BROWSER,
@@ -121,6 +139,16 @@ pub fn label(name: &str) -> &'static str {
         BROWSER => "Use the browser",
         ARTIFACT => "Show an artifact",
         OPEN_APP => "Open an app",
+        USE_APP => "Work in an app",
+        START_BACKGROUND => "Start a background process",
+        JOB_LIST => "List background processes",
+        JOB_OUTPUT => "Read background output",
+        JOB_KILL => "Stop a background process",
+        SPAWN_AGENT => "Spawn a subagent",
+        LIST_AGENTS => "List subagents",
+        WAIT_AGENTS => "Wait for subagents",
+        MESSAGE_AGENT => "Message a subagent",
+        STOP_AGENT => "Stop a subagent",
         ASK => "Ask you",
         _ => "Unknown tool",
     }
@@ -136,10 +164,44 @@ pub fn is_tool(name: &str) -> bool {
 /// (`use_app` with a reading method) is what the person sees anyway.
 pub fn asks_first(name: &str, input: &Value) -> bool {
     match name {
-        ARTIFACT | OPEN_APP => false,
+        ARTIFACT
+        | OPEN_APP
+        | JOB_LIST
+        | JOB_OUTPUT
+        | SPAWN_AGENT
+        | LIST_AGENTS
+        | WAIT_AGENTS
+        | MESSAGE_AGENT
+        | STOP_AGENT => false,
         USE_APP => !super::use_app::reads(input),
         _ => true,
     }
+}
+
+/// Whether multiple allowed calls of this tool in a single model step can
+/// execute concurrently instead of strictly 1-by-1.
+pub fn is_parallel_safe(name: &str) -> bool {
+    matches!(
+        name,
+        LIST_FILES
+            | READ_FILE
+            | SEARCH_FILES
+            | LIST_SERVER_FILES
+            | READ_SERVER_FILE
+            | WEB_SEARCH
+            | FETCH_URL
+            | ARTIFACT
+            | START_BACKGROUND
+            | JOB_LIST
+            | JOB_OUTPUT
+            | JOB_KILL
+            | SPAWN_AGENT
+            | LIST_AGENTS
+            | WAIT_AGENTS
+            | MESSAGE_AGENT
+            | STOP_AGENT
+            | RUN_COMMAND
+    )
 }
 
 /// Whether the owner may let the tool run without asking in a chat: every
@@ -294,7 +356,7 @@ pub async fn available(state: &Agent, user: &AuthUser) -> Available {
         None
     };
     if out.shell.is_some() {
-        out.names.push(RUN_COMMAND);
+        out.names.extend([RUN_COMMAND, START_BACKGROUND, JOB_LIST, JOB_OUTPUT, JOB_KILL]);
     }
     if out.shell == Some(Shell::Root) {
         out.home_on_disk = Some(state.host.home_dir(&user.username).display().to_string());
@@ -310,6 +372,7 @@ pub async fn available(state: &Agent, user: &AuthUser) -> Available {
         out.names.push(BROWSER);
     }
     out.names.push(ARTIFACT);
+    out.names.extend([SPAWN_AGENT, LIST_AGENTS, WAIT_AGENTS, MESSAGE_AGENT, STOP_AGENT]);
     out.names.push(ASK);
     out.apps = state.host.apps(user).await;
     if !out.apps.is_empty() {
@@ -444,12 +507,14 @@ pub fn spec(name: &str, shell: Option<Shell>, guarded: bool) -> Option<ToolSpec>
             };
             (
                 format!(
-                    "Run a bash command {place}. Each call is a fresh login shell with no input: the working directory and variables do not carry over, and interactive programs cannot be used (use non-interactive flags such as -y or --no-pager). Returns the exit code and output."
+                    "Run a bash command {place}. Each call is a fresh login shell with no input: the working directory and variables do not carry over, and interactive programs cannot be used (use non-interactive flags such as -y or --no-pager). Set background: true for long-running commands so you can keep working while it runs."
                 ),
                 schema(
                     json!({
                         "command": {"type": "string"},
                         "timeout_seconds": {"type": "integer", "description": format!("Stop after this many seconds (default {COMMAND_SECS}, at most {MAX_COMMAND_SECS})")},
+                        "background": {"type": "boolean", "description": "If true, start in the background and return a job_id immediately without waiting"},
+                        "label": {"type": "string", "description": "Optional short label when background is true"},
                     }),
                     &["command"],
                 ),
@@ -494,6 +559,99 @@ pub fn spec(name: &str, shell: Option<Shell>, guarded: bool) -> Option<ToolSpec>
                     "content": {"type": "string", "description": "The whole content"},
                 }),
                 &["id", "title", "kind", "content"],
+            ),
+        ),
+        START_BACKGROUND => {
+            let place = match shell? {
+                Shell::Root => "on this server as root",
+                Shell::Sandbox => "in the person's sandbox container",
+                Shell::Guest => "on this server read-only",
+            };
+            (
+                format!("Start a bash command in the background {place} and return a job_id immediately so you can continue working, run other processes, or spawn agents without waiting 1-by-1. Read output with job_output and stop with job_kill."),
+                schema(
+                    json!({
+                        "command": {"type": "string", "description": "The bash command to run in the background"},
+                        "label": {"type": "string", "description": "Short human-readable label (e.g. 'cargo test' or 'build frontend')"},
+                        "timeout_seconds": {"type": "integer", "description": format!("Maximum run time in seconds (default {}, at most {MAX_COMMAND_SECS})", super::jobs::DEFAULT_BG_SECS)},
+                    }),
+                    &["command"],
+                ),
+            )
+        }
+        JOB_LIST => (
+            "List all background processes started in this conversation with their status (running, done, error, stopped), elapsed time, exit code, and unread output size.".to_string(),
+            schema(json!({}), &[]),
+        ),
+        JOB_OUTPUT => (
+            "Read output from a background process started with start_background or run_command(background: true). Set wait_seconds > 0 to wait up to that long for it to finish before reading; set wait_seconds: 0 to check status immediately without blocking.".to_string(),
+            schema(
+                json!({
+                    "job_id": {"type": "string", "description": "The background job id, e.g. 'bg-1'"},
+                    "wait_seconds": {"type": "integer", "description": "Optional seconds to wait for completion (0 = do not wait, default 0, max 300)"},
+                    "max_chars": {"type": "integer", "description": "Maximum output characters to return (default 20000)"},
+                }),
+                &["job_id"],
+            ),
+        ),
+        JOB_KILL => (
+            "Stop/kill a running background process by job_id.".to_string(),
+            schema(
+                json!({
+                    "job_id": {"type": "string", "description": "The background job id to stop"},
+                }),
+                &["job_id"],
+            ),
+        ),
+        SPAWN_AGENT => (
+            "Spawn a subagent that works simultaneously on a focused task in its own persistent chat (with full history and artifacts). By default background is true so you get its id immediately and can launch multiple subagents in parallel in the same turn or continue other work. Collect results later with wait_agents or inspect with list_agents.".to_string(),
+            schema(
+                json!({
+                    "name": {"type": "string", "description": "Short role or task name shown in the UI (e.g. 'Backend Reviewer', 'UI Builder')"},
+                    "task": {"type": "string", "description": "Clear, self-contained instructions for the subagent"},
+                    "context": {"type": "string", "description": "Optional background context, file paths, or constraints from this chat"},
+                    "agent_id": {"type": "string", "description": "Optional agent profile id to use instead of inheriting this chat's agent"},
+                    "model": {"type": "string", "description": "Optional model name override"},
+                    "background": {"type": "boolean", "description": "If true (default), return immediately while the subagent runs concurrently; if false, wait for its result"},
+                    "timeout_seconds": {"type": "integer", "description": "When background is false, maximum seconds to wait (default 180, max 300)"},
+                }),
+                &["name", "task"],
+            ),
+        ),
+        LIST_AGENTS => (
+            "List all subagents spawned in this conversation with their status (running, waiting, done, error, stopped), preview, message count, and produced artifacts.".to_string(),
+            schema(json!({}), &[]),
+        ),
+        WAIT_AGENTS => (
+            "Wait for one, several, or all running subagents in this conversation and return their full outputs and produced artifacts. Set timeout_seconds: 0 to read current progress without waiting, or mode: 'any' to wake up as soon as the first agent finishes.".to_string(),
+            schema(
+                json!({
+                    "ids": {"type": "array", "items": {"type": "string"}, "description": "Optional list of subagent ids or names (omit to target all subagents in this chat)"},
+                    "mode": {"type": "string", "enum": ["all", "any"], "description": "'all' (default) waits for all targeted agents to finish; 'any' returns when at least one settles"},
+                    "timeout_seconds": {"type": "integer", "description": "Max seconds to wait (default 120, 0 = inspect immediately, max 300)"},
+                }),
+                &[],
+            ),
+        ),
+        MESSAGE_AGENT => (
+            "Send a follow-up message to an existing subagent, reusing its full persisted chat history and context.".to_string(),
+            schema(
+                json!({
+                    "id": {"type": "string", "description": "The subagent's id"},
+                    "message": {"type": "string", "description": "Follow-up prompt or question for the subagent"},
+                    "background": {"type": "boolean", "description": "If true (default), return immediately while it runs; if false, wait for its reply"},
+                    "timeout_seconds": {"type": "integer", "description": "When background is false, max seconds to wait (default 180, max 300)"},
+                }),
+                &["id", "message"],
+            ),
+        ),
+        STOP_AGENT => (
+            "Stop a running subagent cleanly by id.".to_string(),
+            schema(
+                json!({
+                    "id": {"type": "string", "description": "The subagent's id to stop"},
+                }),
+                &["id"],
             ),
         ),
         ASK => (super::ask::description(), super::ask::parameters()),
@@ -674,7 +832,10 @@ pub fn summary(name: &str, input: &Value) -> String {
     }
     let key = match name {
         ARTIFACT => "title",
-        RUN_COMMAND => "command",
+        RUN_COMMAND | START_BACKGROUND => "command",
+        JOB_OUTPUT | JOB_KILL => "job_id",
+        SPAWN_AGENT => "name",
+        MESSAGE_AGENT | STOP_AGENT => "id",
         WEB_SEARCH | SEARCH_FILES => "query",
         FETCH_URL => "url",
         _ => "path",
@@ -774,7 +935,7 @@ pub async fn execute_kept(
         }
         return Ok(Output::from(text));
     }
-    run_tool(state, user, available, name, input, run_id)
+    run_tool(state, user, available, conversation, name, input, run_id)
         .await
         .map(Output::from)
 }
@@ -783,6 +944,7 @@ async fn run_tool(
     state: &Agent,
     user: &AuthUser,
     available: &Available,
+    conversation: &str,
     name: &str,
     input: &Value,
     run_id: Option<&str>,
@@ -898,67 +1060,208 @@ async fn run_tool(
         }
         RUN_COMMAND => {
             let command = text_arg(input, "command")?;
-            if command.trim().is_empty() {
-                return Err("the command is empty".into());
-            }
-            if command.len() > crate::terminal::MAX_RUN_COMMAND {
-                return Err("the command is too long".into());
+            let background = input
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if background {
+                let label = input.get("label").and_then(Value::as_str).map(str::to_string);
+                let timeout = input
+                    .get("timeout_seconds")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.min(u64::from(MAX_COMMAND_SECS)) as u32);
+                let snap = state.jobs.start(
+                    state.clone(),
+                    user.clone(),
+                    available.clone(),
+                    conversation.to_string(),
+                    command.to_string(),
+                    label,
+                    timeout,
+                )?;
+                return Ok(serde_json::to_string_pretty(&json!({
+                    "jobId": snap.id,
+                    "label": snap.label,
+                    "status": snap.status.as_str(),
+                    "message": format!("Started background job {} ({}). Continue working or call job_output to check/wait.", snap.id, snap.label),
+                }))
+                .unwrap_or_else(|_| snap.id));
             }
             let secs = command_secs(available, input);
-            let started_in = available.command(command);
-            let result = match available.shell {
-                Some(Shell::Root) => {
-                    state
-                        .host
-                        .terminal_run_kept(user, &started_in, secs, run_id)
-                        .await
-                }
-                Some(Shell::Sandbox) => match state
-                    .host
-                    .sandbox_run_kept(user, &started_in, secs, run_id)
-                    .await
-                {
-                    Err(TerminalError::Refused { code, message })
-                        if code == "home" || code == "forbidden" =>
-                    {
-                        return Err(message)
-                    }
-                    other => other,
-                },
-                Some(Shell::Guest) => {
-                    let hidden = guard::hidden_paths(state.host.private_paths());
-                    let script = guard::guest_script(command, secs, &hidden)?;
-                    if script.len() > crate::terminal::MAX_RUN_COMMAND {
-                        return Err("the command is too long".into());
-                    }
-                    // Longer than the command's own limit: it is stopped
-                    // inside first (and starting it takes a moment).
-                    let started = std::time::Instant::now();
-                    let mut output = state
-                        .host
-                        .terminal_run_kept(user, &script, secs + 20, run_id)
-                        .await;
-                    if let Ok(output) = &mut output {
-                        let ran = started.elapsed().as_secs() + 1 >= u64::from(secs);
-                        if guard::timed_out(output.exit_code) && ran {
-                            output.timed_out = true;
-                        }
-                    }
-                    output
-                }
-                None => return Err("commands are not available to this account".into()),
-            };
-            match result {
-                Ok(output) => Ok(command_answer(available, &output, secs)),
-                Err(TerminalError::Off) if available.shell != Some(Shell::Sandbox) => Err(
-                    "commands on this server need Terminal turned on (sudo rast terminal enable)".into(),
-                ),
-                Err(TerminalError::Off) => Err("commands need Docker on this server, and it is not running".into()),
-                Err(TerminalError::Refused { code, .. }) if code == "invalid" && available.shell != Some(Shell::Sandbox) => Err(
-                    "the server's terminal helper is older than RAST and cannot run commands yet; an administrator restarts it once with: sudo systemctl restart rast-terminal".into(),
-                ),
-                Err(error) => Err(error.to_string()),
+            let output = execute_shell_command(state, user, available, command, secs, run_id).await?;
+            Ok(command_answer(available, &output, secs))
+        }
+        START_BACKGROUND => {
+            let command = text_arg(input, "command")?;
+            let label = input.get("label").and_then(Value::as_str).map(str::to_string);
+            let timeout = input
+                .get("timeout_seconds")
+                .and_then(Value::as_u64)
+                .map(|n| n.min(u64::from(MAX_COMMAND_SECS)) as u32);
+            let snap = state.jobs.start(
+                state.clone(),
+                user.clone(),
+                available.clone(),
+                conversation.to_string(),
+                command.to_string(),
+                label,
+                timeout,
+            )?;
+            Ok(serde_json::to_string_pretty(&json!({
+                "jobId": snap.id,
+                "label": snap.label,
+                "status": snap.status.as_str(),
+                "message": format!("Started background job {} ({}). You can continue working, start more jobs, or call job_output later.", snap.id, snap.label),
+            }))
+            .unwrap_or_else(|_| snap.id))
+        }
+        JOB_LIST => {
+            let jobs = state.jobs.list(conversation);
+            if jobs.is_empty() {
+                return Ok("No background processes in this conversation.".into());
             }
+            let list: Vec<Value> = jobs.iter().map(|j| j.json(false)).collect();
+            Ok(serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()))
+        }
+        JOB_OUTPUT => {
+            let job_id = text_arg(input, "job_id")?.trim();
+            let wait_secs = input
+                .get("wait_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(300) as u32;
+            let max_chars = input
+                .get("max_chars")
+                .and_then(Value::as_u64)
+                .unwrap_or(20_000) as usize;
+            let (snap, chunk) = state
+                .jobs
+                .read_output(conversation, job_id, wait_secs, max_chars)
+                .await?;
+            Ok(serde_json::to_string_pretty(&json!({
+                "jobId": snap.id,
+                "label": snap.label,
+                "status": snap.status.as_str(),
+                "exitCode": snap.exit_code,
+                "timedOut": snap.timed_out,
+                "error": snap.error,
+                "output": chunk,
+            }))
+            .unwrap_or(chunk))
+        }
+        JOB_KILL => {
+            let job_id = text_arg(input, "job_id")?.trim();
+            let snap = state.jobs.kill(state, conversation, job_id)?;
+            Ok(format!("Background job {} ({}) is now {}.", snap.id, snap.label, snap.status.as_str()))
+        }
+        SPAWN_AGENT => {
+            let name = text_arg(input, "name")?.to_string();
+            let task = text_arg(input, "task")?.to_string();
+            let context = input.get("context").and_then(Value::as_str).map(str::to_string);
+            let agent_id = input.get("agent_id").and_then(Value::as_str).map(str::to_string);
+            let model = input.get("model").and_then(Value::as_str).map(str::to_string);
+            let background = input
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let timeout = input
+                .get("timeout_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(180)
+                .min(300) as u32;
+            let summary = super::subagents::spawn(
+                state,
+                user,
+                conversation,
+                name,
+                task,
+                context,
+                agent_id,
+                model,
+                background,
+                timeout,
+            )
+            .await?;
+            let mut out = summary.json();
+            if !background {
+                out["output"] = json!(cap(&summary.full_output, 24_000, false));
+            }
+            Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| summary.id))
+        }
+        LIST_AGENTS => {
+            let list = super::subagents::list_for_parent(state, conversation).await?;
+            if list.is_empty() {
+                return Ok("No subagents have been spawned in this conversation.".into());
+            }
+            let items: Vec<Value> = list.iter().map(|s| s.json()).collect();
+            Ok(serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into()))
+        }
+        WAIT_AGENTS => {
+            let ids: Option<Vec<String>> = input
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                });
+            let mode = input
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("all");
+            let timeout = input
+                .get("timeout_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(120)
+                .min(300) as u32;
+            let results = super::subagents::wait_for(state, conversation, ids, mode, timeout).await?;
+            if results.is_empty() {
+                return Ok("No matching subagents found in this conversation.".into());
+            }
+            let per_agent_cap = (MAX_RESULT / results.len().max(1)).clamp(4000, 20_000);
+            let items: Vec<Value> = results
+                .iter()
+                .map(|s| {
+                    let mut v = s.json();
+                    v["output"] = json!(cap(&s.full_output, per_agent_cap, false));
+                    v
+                })
+                .collect();
+            Ok(serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into()))
+        }
+        MESSAGE_AGENT => {
+            let id = text_arg(input, "id")?.trim();
+            let message = text_arg(input, "message")?.to_string();
+            let background = input
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let timeout = input
+                .get("timeout_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(180)
+                .min(300) as u32;
+            let summary = super::subagents::send_followup(
+                state,
+                user,
+                conversation,
+                id,
+                message,
+                background,
+                timeout,
+            )
+            .await?;
+            let mut out = summary.json();
+            if !background {
+                out["output"] = json!(cap(&summary.full_output, 24_000, false));
+            }
+            Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| summary.id))
+        }
+        STOP_AGENT => {
+            let id = text_arg(input, "id")?.trim();
+            let summary = super::subagents::stop(state, user.id, conversation, id).await?;
+            Ok(format!("Subagent \"{}\" ({}) is now {}.", summary.name, summary.id, summary.status))
         }
         WEB_SEARCH => {
             let query = text_arg(input, "query")?.trim().to_string();
@@ -1169,6 +1472,79 @@ fn read_server(raw: &str, guarded: bool, hidden: &[std::path::PathBuf]) -> Resul
 }
 
 /// A command's time limit in seconds (`timeout_seconds`, within bounds).
+/// Shared shell executor used by foreground `run_command` and background jobs.
+pub async fn execute_shell_command(
+    state: &Agent,
+    user: &AuthUser,
+    available: &Available,
+    command: &str,
+    secs: u32,
+    run_id: Option<&str>,
+) -> Result<RunOutput, String> {
+    if command.trim().is_empty() {
+        return Err("the command is empty".into());
+    }
+    if command.len() > crate::terminal::MAX_RUN_COMMAND {
+        return Err("the command is too long".into());
+    }
+    let started_in = available.command(command);
+    let result = match available.shell {
+        Some(Shell::Root) => {
+            state
+                .host
+                .terminal_run_kept(user, &started_in, secs, run_id)
+                .await
+        }
+        Some(Shell::Sandbox) => match state
+            .host
+            .sandbox_run_kept(user, &started_in, secs, run_id)
+            .await
+        {
+            Err(TerminalError::Refused { code, message })
+                if code == "home" || code == "forbidden" =>
+            {
+                return Err(message)
+            }
+            other => other,
+        },
+        Some(Shell::Guest) => {
+            let hidden = guard::hidden_paths(state.host.private_paths());
+            let script = guard::guest_script(command, secs, &hidden)?;
+            if script.len() > crate::terminal::MAX_RUN_COMMAND {
+                return Err("the command is too long".into());
+            }
+            let started = std::time::Instant::now();
+            let mut output = state
+                .host
+                .terminal_run_kept(user, &script, secs + 20, run_id)
+                .await;
+            if let Ok(output) = &mut output {
+                let ran = started.elapsed().as_secs() + 1 >= u64::from(secs);
+                if guard::timed_out(output.exit_code) && ran {
+                    output.timed_out = true;
+                }
+            }
+            output
+        }
+        None => return Err("commands are not available to this account".into()),
+    };
+    match result {
+        Ok(output) => Ok(output),
+        Err(TerminalError::Off) if available.shell != Some(Shell::Sandbox) => Err(
+            "commands on this server need Terminal turned on (sudo rast terminal enable)".into(),
+        ),
+        Err(TerminalError::Off) => {
+            Err("commands need Docker on this server, and it is not running".into())
+        }
+        Err(TerminalError::Refused { code, .. })
+            if code == "invalid" && available.shell != Some(Shell::Sandbox) =>
+        {
+            Err("the server's terminal helper is older than RAST and cannot run commands yet; an administrator restarts it once with: sudo systemctl restart rast-terminal".into())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 pub fn command_secs(available: &Available, input: &Value) -> u32 {
     let secs = input
         .get("timeout_seconds")

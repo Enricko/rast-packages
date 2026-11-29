@@ -72,6 +72,12 @@ pub fn routes() -> Router<Agent> {
             "/api/ai/conversations/{id}/artifacts/{call_id}",
             get(get_artifact),
         )
+        .route("/api/ai/artifacts", get(list_artifacts))
+        .route("/api/ai/conversations/{id}/jobs", get(list_jobs))
+        .route("/api/ai/conversations/{id}/jobs/{job_id}/stop", post(stop_job))
+        .route("/api/ai/conversations/{id}/subagents", get(list_subagents))
+        .route("/api/ai/conversations/{id}/subagents/{sub_id}/stop", post(stop_subagent))
+        .route("/api/ai/conversations/{id}/subagents/{sub_id}/message", post(message_subagent))
         .route(
             "/api/ai/conversations/{id}/tools/{call_id}",
             post(decide_tool),
@@ -399,32 +405,107 @@ struct ListQuery {
 }
 
 /// GET /api/ai/conversations — the account's own, newest first.
+/// Searches both titles and message contents when `q` is given; returns
+/// top-level conversations with live subagent/background job summaries.
 async fn list_conversations(
     State(state): State<Agent>,
     user: AuthUser,
     Query(query): Query<ListQuery>,
 ) -> AppResult<Json<Value>> {
     let limit = query.limit.unwrap_or(200).clamp(1, 500);
-    let pattern = format!("%{}%", query.q.as_deref().unwrap_or("").trim());
-    let rows = sqlx::query(
+    let q_trimmed = query.q.as_deref().unwrap_or("").trim();
+    let pattern = format!("%{q_trimmed}%");
+    let rows = if q_trimmed.is_empty() {
+        sqlx::query(
+            "SELECT c.*, (SELECT status FROM ai_messages m WHERE m.conversation_id = c.id
+                          ORDER BY m.id DESC LIMIT 1) AS last_status
+             FROM ai_conversations c
+             WHERE c.user_id = ? AND c.parent_id IS NULL
+             ORDER BY c.pinned_at IS NULL, c.updated_at DESC LIMIT ?",
+        )
+        .bind(user.id)
+        .bind(limit)
+        .fetch_all(&state.db)
+        .await?
+    } else {
+        sqlx::query(
+            "SELECT c.*, (SELECT status FROM ai_messages m WHERE m.conversation_id = c.id
+                          ORDER BY m.id DESC LIMIT 1) AS last_status
+             FROM ai_conversations c
+             WHERE c.user_id = ? AND c.parent_id IS NULL
+               AND (
+                 c.title LIKE ?
+                 OR EXISTS (
+                   SELECT 1 FROM ai_messages m
+                   WHERE m.conversation_id = c.id AND m.content LIKE ?
+                 )
+                 OR EXISTS (
+                   SELECT 1 FROM ai_conversations ch
+                   WHERE ch.parent_id = c.id
+                     AND (ch.subagent_name LIKE ? OR ch.subagent_task LIKE ?)
+                 )
+               )
+             ORDER BY c.pinned_at IS NULL, c.updated_at DESC LIMIT ?",
+        )
+        .bind(user.id)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(limit)
+        .fetch_all(&state.db)
+        .await?
+    };
+
+    // Fetch all direct subagents for this user so we can nest summaries in one pass.
+    let child_rows = sqlx::query(
         "SELECT c.*, (SELECT status FROM ai_messages m WHERE m.conversation_id = c.id
                       ORDER BY m.id DESC LIMIT 1) AS last_status
-         FROM ai_conversations c WHERE c.user_id = ? AND c.title LIKE ?
-         ORDER BY c.pinned_at IS NULL, c.updated_at DESC LIMIT ?",
+         FROM ai_conversations c
+         WHERE c.user_id = ? AND c.parent_id IS NOT NULL
+         ORDER BY c.created_at ASC",
     )
     .bind(user.id)
-    .bind(&pattern)
-    .bind(limit)
     .fetch_all(&state.db)
     .await?;
-    let items: Vec<Value> = rows
-        .iter()
-        .map(ai::conversation_from_row)
-        .map(|c| {
-            let running = state.ai.running(&c.id);
-            c.json(None, running)
-        })
-        .collect();
+
+    let mut children_by_parent: std::collections::HashMap<String, Vec<ai::Conversation>> = std::collections::HashMap::new();
+    for row in &child_rows {
+        let child = ai::conversation_from_row(row);
+        if let Some(pid) = child.parent_id.clone() {
+            children_by_parent.entry(pid).or_default().push(child);
+        }
+    }
+
+    let mut items = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let c = ai::conversation_from_row(row);
+        let running = state.ai.running(&c.id);
+        let mut v = c.json(None, running);
+        let subs = children_by_parent.get(&c.id).map(Vec::as_slice).unwrap_or(&[]);
+        let mut active_subagents = 0usize;
+        let mut sub_items = Vec::with_capacity(subs.len());
+        for sub in subs {
+            let sub_running = state.ai.running(&sub.id);
+            if sub_running {
+                active_subagents += 1;
+            }
+            sub_items.push(json!({
+                "id": sub.id,
+                "name": if sub.subagent_name.is_empty() { &sub.title } else { &sub.subagent_name },
+                "task": sub.subagent_task,
+                "running": sub_running,
+                "waiting": sub.waiting && !sub_running,
+                "updatedAt": sub.updated_at,
+            }));
+        }
+        let active_jobs = state.jobs.active_count(&c.id);
+        v["subagentCount"] = json!(subs.len());
+        v["activeSubagents"] = json!(active_subagents);
+        v["activeJobs"] = json!(active_jobs);
+        v["subagents"] = json!(sub_items);
+        items.push(v);
+    }
     Ok(Json(json!({ "items": items })))
 }
 
@@ -494,6 +575,10 @@ async fn create_conversation(
         waiting: false,
         pinned_at: None,
         workspace_id,
+        parent_id: None,
+        subagent_name: String::new(),
+        subagent_task: String::new(),
+        subagent_depth: 0,
         created_at: now,
         updated_at: now,
     };
@@ -576,11 +661,38 @@ async fn get_conversation(
             }
         }
     }
+    let subagents = ai::subagents::list_for_parent(&state, &conversation.id)
+        .await
+        .unwrap_or_default();
+    let jobs: Vec<Value> = state
+        .jobs
+        .list(&conversation.id)
+        .into_iter()
+        .map(|j| j.json(true))
+        .collect();
+    let parent_title = match conversation.parent_id.as_deref() {
+        Some(pid) => ai::conversation(&state.db, pid)
+            .await
+            .ok()
+            .flatten()
+            .map(|p| p.title),
+        None => None,
+    };
+    let subagent_artifacts: Vec<Value> = subagents
+        .iter()
+        .flat_map(|s| s.artifacts.iter().cloned())
+        .collect();
+    let subagent_json: Vec<Value> = subagents.iter().map(|s| s.json()).collect();
+
     Ok(Json(json!({
         "conversation": conversation.json(owner.as_deref(), active.is_some()),
         "messages": messages,
         "seq": seq,
         "readOnly": conversation.user_id != user.id,
+        "parentTitle": parent_title,
+        "subagents": subagent_json,
+        "jobs": jobs,
+        "subagentArtifacts": subagent_artifacts,
     })))
 }
 
@@ -899,6 +1011,15 @@ async fn delete_conversation(
 ) -> AppResult<Json<Value>> {
     let conversation = owned(&state, &user, &id, true).await?;
     state.ai.stop(&conversation.id);
+    state.jobs.remove_conversation(&conversation.id);
+    if let Ok(subs) = ai::subagents::list_for_parent(&state, &conversation.id).await {
+        for sub in subs {
+            state.ai.stop(&sub.id);
+            state.jobs.remove_conversation(&sub.id);
+            ai::browser::close(&sub.id);
+            ai::app_window::close(&sub.id);
+        }
+    }
     ai::browser::close(&conversation.id);
     ai::app_window::close(&conversation.id);
     ai::files::remove_for_conversation(&state.db, state.data_dir(), &conversation.id).await?;
@@ -1550,6 +1671,168 @@ async fn reply_job(
         tokens,
         naming: None,
     })
+}
+
+pub(crate) struct PreparedSubagent {
+    inner: Prepared,
+    pub provider_id: String,
+    pub model: String,
+}
+
+pub(crate) async fn prepare_for_subagent(
+    state: &Agent,
+    user: &AuthUser,
+    conversation: &ai::Conversation,
+) -> AppResult<PreparedSubagent> {
+    let inner = prepare(state, user, conversation).await?;
+    let provider_id = inner.resolved.provider.id.clone();
+    let model = inner.resolved.model.clone();
+    Ok(PreparedSubagent {
+        inner,
+        provider_id,
+        model,
+    })
+}
+
+pub(crate) async fn build_subagent_job(
+    state: &Agent,
+    user: &AuthUser,
+    conversation: &ai::Conversation,
+    prepared: PreparedSubagent,
+    message_id: i64,
+) -> AppResult<ReplyJob> {
+    let mut job = reply_job(
+        state,
+        user,
+        conversation,
+        prepared.inner,
+        message_id,
+        Vec::new(),
+        Tally::default(),
+    )
+    .await?;
+    let role_name = if conversation.subagent_name.is_empty() {
+        "Subagent"
+    } else {
+        conversation.subagent_name.as_str()
+    };
+    job.request.system.push_str(&format!(
+        "\n\n# Subagent Role: {role_name}\nYou are a parallel worker subagent spawned by a parent AI Agent to complete a focused task independently. Be concise, thorough, and produce clear findings, file edits, or artifacts (using the `artifact` tool when appropriate) so the parent agent and user can use your work immediately."
+    ));
+    Ok(job)
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtifactsQuery {
+    q: Option<String>,
+    kind: Option<String>,
+    limit: Option<usize>,
+}
+
+/// GET /api/ai/artifacts — browse all artifacts across the user's chat & subagent history.
+async fn list_artifacts(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Query(query): Query<ArtifactsQuery>,
+) -> AppResult<Json<Value>> {
+    let limit = query.limit.unwrap_or(150).clamp(1, 500);
+    let items = ai::subagents::list_all_artifacts(
+        &state.db,
+        user.id,
+        query.q.as_deref(),
+        query.kind.as_deref(),
+        limit,
+    )
+    .await
+    .map_err(AppError::internal)?;
+    Ok(Json(json!({ "items": items })))
+}
+
+/// GET /api/ai/conversations/{id}/jobs — list background processes for this chat.
+async fn list_jobs(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let conversation = owned(&state, &user, &id, false).await?;
+    let items: Vec<Value> = state
+        .jobs
+        .list(&conversation.id)
+        .into_iter()
+        .map(|j| j.json(true))
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+/// POST /api/ai/conversations/{id}/jobs/{job_id}/stop — kill a background process.
+async fn stop_job(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Path((id, job_id)): Path<(String, String)>,
+) -> AppResult<Json<Value>> {
+    let conversation = owned(&state, &user, &id, true).await?;
+    let snap = state
+        .jobs
+        .kill(&state, &conversation.id, &job_id)
+        .map_err(AppError::bad_request)?;
+    Ok(Json(json!({ "job": snap.json(true) })))
+}
+
+/// GET /api/ai/conversations/{id}/subagents — list subagents spawned by this chat.
+async fn list_subagents(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let conversation = owned(&state, &user, &id, false).await?;
+    let items: Vec<Value> = ai::subagents::list_for_parent(&state, &conversation.id)
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .map(|s| s.json())
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+/// POST /api/ai/conversations/{id}/subagents/{sub_id}/stop — stop a running subagent.
+async fn stop_subagent(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Path((id, sub_id)): Path<(String, String)>,
+) -> AppResult<Json<Value>> {
+    let conversation = owned(&state, &user, &id, true).await?;
+    let summary = ai::subagents::stop(&state, user.id, &conversation.id, &sub_id)
+        .await
+        .map_err(AppError::bad_request)?;
+    Ok(Json(json!({ "subagent": summary.json() })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubagentMessageBody {
+    message: String,
+}
+
+/// POST /api/ai/conversations/{id}/subagents/{sub_id}/message — send a follow-up prompt to a subagent.
+async fn message_subagent(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Path((id, sub_id)): Path<(String, String)>,
+    Json(body): Json<SubagentMessageBody>,
+) -> AppResult<Json<Value>> {
+    let conversation = owned(&state, &user, &id, true).await?;
+    let summary = ai::subagents::send_followup(
+        &state,
+        &user,
+        &conversation.id,
+        &sub_id,
+        body.message,
+        true,
+        180,
+    )
+    .await
+    .map_err(AppError::bad_request)?;
+    Ok(Json(json!({ "subagent": summary.json() })))
 }
 
 async fn last_message(state: &Agent, conversation_id: &str) -> AppResult<Option<ai::Message>> {

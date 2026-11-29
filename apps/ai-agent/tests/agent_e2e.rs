@@ -2361,6 +2361,11 @@ async fn ai_agent_tools_ask_before_acting() {
             "read_server_file",
             "fetch_url",
             "artifact",
+            "spawn_agent",
+            "list_agents",
+            "wait_agents",
+            "message_agent",
+            "stop_agent",
             "ask",
             "open_app"
         ],

@@ -363,6 +363,16 @@ async fn reply(state: &Agent, runs: &Runs, run: &Arc<Active>, mut job: ReplyJob)
         } else {
             0
         };
+        let mut notices = state.jobs.drain_notices(&job.conversation_id);
+        notices.extend(state.subagents.drain_notices(&job.conversation_id));
+        if !notices.is_empty() {
+            request.system.push_str("\n\n# Background Updates Since Last Step\n");
+            for note in notices {
+                request.system.push_str("- ");
+                request.system.push_str(&note);
+                request.system.push('\n');
+            }
+        }
         match stream_step(state, run, &job, request).await {
             Step::Stopped(usage, ms) => {
                 count(state, &job, &mut tokens, usage, ms).await;
@@ -501,6 +511,17 @@ async fn reply(state: &Agent, runs: &Runs, run: &Arc<Active>, mut job: ReplyJob)
             job.owner.id,
             json!({ "conversation": conversation.json(Some(&job.owner.username), false) }),
         );
+        if let Some(parent_id) = conversation.parent_id.as_deref() {
+            let summary = super::subagents::summarize_child(state, &conversation).await;
+            state.subagents.notify_finished(
+                parent_id,
+                &summary.id,
+                &summary.name,
+                &summary.status,
+                &summary.output_preview,
+            );
+            super::subagents::publish_subagent(state, job.owner.id, &summary);
+        }
     }
 }
 
@@ -526,107 +547,198 @@ async fn run_allowed_tools(
         if run.cancelled() {
             return false;
         }
-        // The apps' windows on the server do the app's part: the person's
-        // page leaves those calls alone.
         let on_server = job.tools.server_apps && job.tools.has(tools::USE_APP);
         let keeps_runs = state.host.keeps_runs();
-        let next = run.with(|s| {
-            let at = s
+        // Collect a batch: either all consecutive parallel-safe allowed tools
+        // so they execute simultaneously, or a single sequential tool.
+        let batch = run.with(|s| {
+            let first = s
                 .blocks
                 .iter()
                 .position(|b| super::is_tool_block(b) && b["status"] == "allowed")?;
-            s.blocks[at]["status"] = json!("running");
-            if on_server && server_call(&job.tools, &s.blocks[at]) {
-                s.blocks[at]["server"] = json!(true);
-            }
-            // A command keeps its answer by this id while RAST restarts
-            // (stored with the block before it runs: see `recover`).
-            if keeps_runs && s.blocks[at]["name"] == tools::RUN_COMMAND {
-                s.blocks[at]["runId"] = json!(run_id(job.message_id, at));
-                s.blocks[at]["runOn"] = json!(match job.tools.shell {
-                    Some(tools::Shell::Sandbox) => "sandbox",
-                    _ => "terminal",
-                });
-            }
-            Some((
-                at,
-                s.blocks[at]["name"].as_str().unwrap_or("").to_string(),
-                s.blocks[at]["input"].clone(),
-                s.blocks[at]["id"].as_str().unwrap_or("").to_string(),
-                s.blocks[at]["runId"].as_str().map(str::to_string),
-            ))
-        });
-        let Some((at, name, input, call_id, kept)) = next else {
-            return true;
-        };
-        // A call the person's page runs waits for its answer from now on: the
-        // page may answer as soon as it sees the call running.
-        let page =
-            (name == tools::USE_APP && job.tools.has(tools::USE_APP) && !on_server).then(|| {
-                state
-                    .ai
-                    .pages
-                    .wait(&job.conversation_id, &call_id, job.owner.id)
-            });
-        progress(state, run, job, tokens).await;
-        let outcome = tokio::select! {
-            biased;
-            _ = run.stopped.notified() => None,
-            result = async {
-                match page {
-                    Some(answer) => super::use_app::run(state, &job.owner, &job.tools, &job.conversation_id, &input, answer).await,
-                    None if on_server && name == tools::USE_APP => super::app_window::use_app(state, &job.owner, &job.tools, &job.conversation_id, &input).await,
-                    None => tools::execute_kept(state, &job.owner, &job.tools, &job.conversation_id, &name, &input, kept.as_deref()).await,
-                }
-            } => Some(result),
-        };
-        if name == tools::USE_APP {
-            state.ai.pages.forget(&job.conversation_id, &call_id);
-        }
-        let stopped = outcome.is_none();
-        let failed = !matches!(outcome, Some(Ok(_)));
-        // The file the app's window on the server has open, for the card.
-        let document = (on_server
-            && server_call(&job.tools, &json!({"name": name, "input": input})))
-        .then(|| input.get("app").and_then(Value::as_str))
-        .flatten()
-        .and_then(|app| super::app_window::document(&job.conversation_id, app));
-        run.with(|s| {
-            let block = &mut s.blocks[at];
-            if let Some(path) = &document {
-                block["document"] = json!(path);
-            }
-            match outcome {
-                Some(Ok(output)) => {
-                    block["status"] = json!("done");
-                    block["output"] = json!(tools::cap(
-                        &output.text,
-                        tools::MAX_RESULT,
-                        name == tools::RUN_COMMAND
-                    ));
-                    if let Some(image) = output.image {
-                        block["image"] = image;
+            let first_name = s.blocks[first]["name"].as_str().unwrap_or("");
+            let mut indices = vec![first];
+            if tools::is_parallel_safe(first_name) {
+                for (i, b) in s.blocks.iter().enumerate().skip(first + 1) {
+                    if !super::is_tool_block(b) {
+                        continue;
+                    }
+                    if b["status"] != "allowed" {
+                        continue;
+                    }
+                    let n = b["name"].as_str().unwrap_or("");
+                    if tools::is_parallel_safe(n) {
+                        indices.push(i);
+                    } else {
+                        break;
                     }
                 }
-                Some(Err(error)) => {
-                    block["status"] = json!("error");
-                    block["error"] = json!(tools::cap(&error, 4000, false));
-                }
-                None => {
-                    block["status"] = json!("error");
-                    block["error"] = json!("Stopped while it ran.");
-                }
             }
+            let mut items = Vec::with_capacity(indices.len());
+            for at in indices {
+                s.blocks[at]["status"] = json!("running");
+                if on_server && server_call(&job.tools, &s.blocks[at]) {
+                    s.blocks[at]["server"] = json!(true);
+                }
+                if keeps_runs && s.blocks[at]["name"] == tools::RUN_COMMAND {
+                    let is_bg = s.blocks[at]["input"]
+                        .get("background")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !is_bg {
+                        s.blocks[at]["runId"] = json!(run_id(job.message_id, at));
+                        s.blocks[at]["runOn"] = json!(match job.tools.shell {
+                            Some(tools::Shell::Sandbox) => "sandbox",
+                            _ => "terminal",
+                        });
+                    }
+                }
+                items.push((
+                    at,
+                    s.blocks[at]["name"].as_str().unwrap_or("").to_string(),
+                    s.blocks[at]["input"].clone(),
+                    s.blocks[at]["id"].as_str().unwrap_or("").to_string(),
+                    s.blocks[at]["runId"].as_str().map(str::to_string),
+                ));
+            }
+            Some(items)
         });
-        let mut log = AuditLog::new(format!("ai.tool.{name}"))
-            .actor(&job.owner)
-            .object("ai_conversation", &job.conversation_id)
-            .path(tools::summary(&name, &input));
-        log = if failed { log.failure() } else { log.success() };
-        state.host.audit(log).await;
-        progress(state, run, job, tokens).await;
-        if stopped {
-            return false;
+        let Some(batch) = batch else {
+            return true;
+        };
+
+        if batch.len() == 1 {
+            let (at, name, input, call_id, kept) = batch.into_iter().next().unwrap();
+            let page =
+                (name == tools::USE_APP && job.tools.has(tools::USE_APP) && !on_server).then(|| {
+                    state
+                        .ai
+                        .pages
+                        .wait(&job.conversation_id, &call_id, job.owner.id)
+                });
+            progress(state, run, job, tokens).await;
+            let outcome = tokio::select! {
+                biased;
+                _ = run.stopped.notified() => None,
+                result = async {
+                    match page {
+                        Some(answer) => super::use_app::run(state, &job.owner, &job.tools, &job.conversation_id, &input, answer).await,
+                        None if on_server && name == tools::USE_APP => super::app_window::use_app(state, &job.owner, &job.tools, &job.conversation_id, &input).await,
+                        None => tools::execute_kept(state, &job.owner, &job.tools, &job.conversation_id, &name, &input, kept.as_deref()).await,
+                    }
+                } => Some(result),
+            };
+            if name == tools::USE_APP {
+                state.ai.pages.forget(&job.conversation_id, &call_id);
+            }
+            let stopped = outcome.is_none();
+            let failed = !matches!(outcome, Some(Ok(_)));
+            let document = (on_server
+                && server_call(&job.tools, &json!({"name": name, "input": input})))
+            .then(|| input.get("app").and_then(Value::as_str))
+            .flatten()
+            .and_then(|app| super::app_window::document(&job.conversation_id, app));
+            run.with(|s| {
+                let block = &mut s.blocks[at];
+                if let Some(path) = &document {
+                    block["document"] = json!(path);
+                }
+                match outcome {
+                    Some(Ok(output)) => {
+                        block["status"] = json!("done");
+                        block["output"] = json!(tools::cap(
+                            &output.text,
+                            tools::MAX_RESULT,
+                            name == tools::RUN_COMMAND
+                        ));
+                        if let Some(image) = output.image {
+                            block["image"] = image;
+                        }
+                    }
+                    Some(Err(error)) => {
+                        block["status"] = json!("error");
+                        block["error"] = json!(tools::cap(&error, 4000, false));
+                    }
+                    None => {
+                        block["status"] = json!("error");
+                        block["error"] = json!("Stopped while it ran.");
+                    }
+                }
+            });
+            let mut log = AuditLog::new(format!("ai.tool.{name}"))
+                .actor(&job.owner)
+                .object("ai_conversation", &job.conversation_id)
+                .path(tools::summary(&name, &input));
+            log = if failed { log.failure() } else { log.success() };
+            state.host.audit(log).await;
+            progress(state, run, job, tokens).await;
+            if stopped {
+                return false;
+            }
+        } else {
+            // Execute all parallel-safe tools simultaneously!
+            progress(state, run, job, tokens).await;
+            let futs = batch.iter().map(|(_, name, input, _, kept)| {
+                let state = state.clone();
+                let owner = job.owner.clone();
+                let avail = job.tools.clone();
+                let conv = job.conversation_id.clone();
+                let name = name.clone();
+                let input = input.clone();
+                let kept = kept.clone();
+                async move {
+                    tools::execute_kept(&state, &owner, &avail, &conv, &name, &input, kept.as_deref()).await
+                }
+            });
+            let outcomes = tokio::select! {
+                biased;
+                _ = run.stopped.notified() => None,
+                results = futures::future::join_all(futs) => Some(results),
+            };
+            let stopped = outcomes.is_none();
+            let results: Vec<Option<Result<tools::Output, String>>> = match outcomes {
+                Some(list) => list.into_iter().map(Some).collect(),
+                None => (0..batch.len()).map(|_| None).collect(),
+            };
+            run.with(|s| {
+                for ((at, name, _, _, _), outcome) in batch.iter().zip(results.iter()) {
+                    let block = &mut s.blocks[*at];
+                    match outcome {
+                        Some(Ok(output)) => {
+                            block["status"] = json!("done");
+                            block["output"] = json!(tools::cap(
+                                &output.text,
+                                tools::MAX_RESULT,
+                                name == tools::RUN_COMMAND
+                            ));
+                            if let Some(image) = &output.image {
+                                block["image"] = image.clone();
+                            }
+                        }
+                        Some(Err(error)) => {
+                            block["status"] = json!("error");
+                            block["error"] = json!(tools::cap(error, 4000, false));
+                        }
+                        None => {
+                            block["status"] = json!("error");
+                            block["error"] = json!("Stopped while it ran.");
+                        }
+                    }
+                }
+            });
+            for ((_, name, input, _, _), outcome) in batch.iter().zip(results.iter()) {
+                let failed = !matches!(outcome, Some(Ok(_)));
+                let mut log = AuditLog::new(format!("ai.tool.{name}"))
+                    .actor(&job.owner)
+                    .object("ai_conversation", &job.conversation_id)
+                    .path(tools::summary(name, input));
+                log = if failed { log.failure() } else { log.success() };
+                state.host.audit(log).await;
+            }
+            progress(state, run, job, tokens).await;
+            if stopped {
+                return false;
+            }
         }
     }
 }

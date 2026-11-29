@@ -38,6 +38,8 @@ pub struct Agent {
     pub db: SqlitePool,
     pub secrets: Arc<Secrets>,
     pub ai: Arc<Runs>,
+    pub jobs: Arc<super::jobs::Jobs>,
+    pub subagents: Arc<super::subagents::Subagents>,
     pub host: Host,
     /// The wait before a reply tries a step again ([`crate::run::RETRY_WAIT`];
     /// shorter in tests).
@@ -54,6 +56,8 @@ impl Agent {
             db,
             secrets: state.secrets.clone(),
             ai: Runs::new(),
+            jobs: super::jobs::Jobs::new(),
+            subagents: super::subagents::Subagents::new(),
             data_dir: state.data_dir().to_path_buf(),
             host: Host::BuiltIn(Box::new(state.clone())),
             retry_wait: crate::run::RETRY_WAIT,
@@ -66,6 +70,8 @@ impl Agent {
             db,
             secrets,
             ai: Runs::new(),
+            jobs: super::jobs::Jobs::new(),
+            subagents: super::subagents::Subagents::new(),
             data_dir,
             host: Host::Remote(Arc::new(host)),
             retry_wait: crate::run::RETRY_WAIT,

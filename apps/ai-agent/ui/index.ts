@@ -14,6 +14,12 @@ import { appIconSvg, iconSvg } from "../../core/icons";
 import { debounceTask, getRealtime } from "../../core/realtime";
 import { confirmDialog, contextMenu, copyText, dialogOpen, errorMessage, promptDialog } from "../../core/ui";
 import { agentAvatar, providerMark } from "./marks";
+import {
+  createActivityPanelView,
+  createActivityStrip,
+  createArtifactsHub,
+  type ActivityPanelView,
+} from "./activity";
 import { artifactCard, artifactKey, createArtifactView, type ArtifactView } from "./artifact";
 import { createAttachments, picture, sentFiles } from "./attachments";
 import { askCard } from "./ask";
@@ -56,8 +62,11 @@ import {
   type ContentBlock,
   type Conversation,
   type ConversationDetail,
+  type ArtifactHistoryItem,
   type ConversationEvent,
   type DeltaEvent,
+  type JobEvent,
+  type SubagentEvent,
   type Effort,
   type Message,
   type MessageEvent,
@@ -215,6 +224,72 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     autocomplete: "off",
   });
   const list = h("nav", { class: "ai-list", ariaLabel: "Chats" });
+  type SideMode = "chats" | "artifacts";
+  type ChatFilter = "all" | "running" | "pinned";
+  let sideMode: SideMode = "chats";
+  let chatFilter: ChatFilter = "all";
+  const expandedParents = new Set<string>();
+
+  const artifactsHub = createArtifactsHub(ctx, (item: ArtifactHistoryItem) => {
+    ctx.root.classList.remove("ai-side-open");
+    if (current?.conversation.id === item.conversationId) {
+      openArtifact(item.callId);
+    } else {
+      void openConversation(item.conversationId, { place: { artifact: item.callId } });
+    }
+  });
+
+  const sideTabChats = h(
+    "button",
+    { class: "ai-side-tab is-active", type: "button", onClick: () => setSideMode("chats") },
+    iconSvg("compose", 13),
+    h("span", {}, "Chats"),
+  );
+  const sideTabArtifacts = h(
+    "button",
+    { class: "ai-side-tab", type: "button", onClick: () => setSideMode("artifacts") },
+    iconSvg("layers", 13),
+    h("span", {}, "Artifacts"),
+  );
+  const sideTabs = h("div", { class: "ai-side-tabs", role: "tablist" }, sideTabChats, sideTabArtifacts);
+
+  const filterRow = h("div", { class: "ai-filter-row" });
+  function renderChatFilters(): void {
+    const specs: Array<{ id: ChatFilter; label: string }> = [
+      { id: "all", label: "All" },
+      { id: "running", label: "Active" },
+      { id: "pinned", label: "Pinned" },
+    ];
+    filterRow.replaceChildren(
+      ...specs.map((f) =>
+        h(
+          "button",
+          {
+            class: `ai-filter-pill${chatFilter === f.id ? " is-active" : ""}`,
+            type: "button",
+            onClick: () => {
+              chatFilter = f.id;
+              renderChatFilters();
+              renderList();
+            },
+          },
+          f.label,
+        ),
+      ),
+    );
+  }
+  renderChatFilters();
+
+  function setSideMode(mode: SideMode): void {
+    sideMode = mode;
+    sideTabChats.classList.toggle("is-active", mode === "chats");
+    sideTabArtifacts.classList.toggle("is-active", mode === "artifacts");
+    search.placeholder = mode === "chats" ? "Search chats & history" : "Search artifacts";
+    filterRow.classList.toggle("hidden", mode !== "chats");
+    list.classList.toggle("hidden", mode !== "chats");
+    artifactsHub.el.classList.toggle("hidden", mode !== "artifacts");
+    if (mode === "artifacts") void artifactsHub.load(search.value);
+  }
   // The workspace whose chats the list shows (and new chats start in).
   let shownWorkspace: string | null = readLocal(WORKSPACE_KEY) || null;
   let draftWorkspace: string | null = shownWorkspace;
@@ -277,8 +352,11 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     ),
     wsSwitch,
     newButton,
+    sideTabs,
     h("label", { class: "ai-search-wrap" }, iconSvg("search", 14), search),
+    filterRow,
     list,
+    artifactsHub.el,
     h("div", { class: "ai-side-foot" }, updater.el, allowanceEl, settingsButton),
   );
 
@@ -411,7 +489,38 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     usage.el,
   );
   const dropHint = h("div", { class: "ai-drop-hint", ariaHidden: true }, iconSvg("attach", 22), h("span", {}, "Drop files to add them"));
-  const main = h("section", { class: "ai-main" }, head, scrollArea, composer, dropHint);
+  const parentBanner = h("div", { class: "ai-parent-banner hidden" });
+  const activityCallbacks = {
+    onOpenSubagent: (subConvId: string) => void openConversation(subConvId),
+    onStopSubagent: (subId: string) => {
+      if (!current) return;
+      void ctx.api
+        .post(`/api/ai/conversations/${encodeURIComponent(current.conversation.id)}/subagents/${encodeURIComponent(subId)}/stop`)
+        .then(() => ctx.toast.info("Subagent stopped."))
+        .catch((err) => ctx.toast.error(errorMessage(err)));
+    },
+    onMessageSubagent: (subId: string, msg: string) => {
+      if (!current) return;
+      void ctx.api
+        .post(`/api/ai/conversations/${encodeURIComponent(current.conversation.id)}/subagents/${encodeURIComponent(subId)}/message`, { message: msg })
+        .then(() => ctx.toast.success("Sent to subagent."))
+        .catch((err) => ctx.toast.error(errorMessage(err)));
+    },
+    onKillJob: (jobId: string) => {
+      if (!current) return;
+      void ctx.api
+        .post(`/api/ai/conversations/${encodeURIComponent(current.conversation.id)}/jobs/${encodeURIComponent(jobId)}/stop`)
+        .then(() => ctx.toast.info(`Stopped ${jobId}.`))
+        .catch((err) => ctx.toast.error(errorMessage(err)));
+    },
+    onOpenArtifact: (convId: string, callId: string) => {
+      if (current?.conversation.id === convId) openArtifact(callId);
+      else void openConversation(convId, { place: { artifact: callId } });
+    },
+    onOpenPanel: () => openActivityPanel(),
+  };
+  const activityStrip = createActivityStrip(activityCallbacks);
+  const main = h("section", { class: "ai-main" }, head, parentBanner, scrollArea, activityStrip.el, composer, dropHint);
   const settingsHost = h("section", { class: "ai-settings hidden" });
   const scrim = h("div", { class: "ai-scrim" });
   // The panel beside the chat: tabs of artifacts, files and web pages
@@ -447,6 +556,59 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     panelButton.title = tabs === 1 ? "Show the panel (1 tab)" : `Show the panel (${tabs} tabs)`;
   }
 
+  function openActivityPanel(): void {
+    const subs = current?.subagents ?? [];
+    const jobs = current?.jobs ?? [];
+    const ro = Boolean(current?.readOnly);
+    const existing = panel.get("activity") as ActivityPanelView | undefined;
+    if (existing) {
+      existing.update(subs, jobs, ro);
+      panel.activate("activity");
+      panel.setHidden(false);
+      syncPanel();
+      return;
+    }
+    const view = createActivityPanelView(activityCallbacks);
+    view.update(subs, jobs, ro);
+    panel.open(view);
+    panel.setHidden(false);
+    syncPanel();
+  }
+
+  function syncActivity(): void {
+    const subs = current?.subagents ?? [];
+    const jobs = current?.jobs ?? [];
+    const ro = Boolean(current?.readOnly);
+    activityStrip.update(subs, jobs, ro);
+    const view = panel.get("activity") as ActivityPanelView | undefined;
+    if (view) view.update(subs, jobs, ro);
+    const parentId = current?.conversation.parentId;
+    if (parentId) {
+      const parentTitle = current?.parentTitle || "Parent chat";
+      const roleName = current?.conversation.subagentName || current?.conversation.title || "Subagent";
+      const task = current?.conversation.subagentTask || "";
+      const bannerNodes: HTMLElement[] = [
+        h(
+          "button",
+          {
+            class: "btn btn-ghost btn-sm ai-parent-back",
+            type: "button",
+            onClick: () => void openConversation(parentId),
+          },
+          iconSvg("chevronLeft", 14),
+          h("span", {}, `Back to ${parentTitle}`),
+        ),
+        h("span", { class: "ai-parent-badge" }, iconSvg("sparkle", 12), h("span", {}, `Subagent · ${roleName}`)),
+      ];
+      if (task) bannerNodes.push(h("span", { class: "ai-parent-task small muted", title: task }, task));
+      parentBanner.replaceChildren(...bannerNodes);
+      parentBanner.classList.remove("hidden");
+    } else {
+      parentBanner.classList.add("hidden");
+      parentBanner.replaceChildren();
+    }
+  }
+
   function tabsState(): Pick<Params, "tabs" | "active" | "hidden"> {
     const views = panel.views();
     const tabs: SavedTab[] = [];
@@ -462,6 +624,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   }
 
   function toSaved(spec: TabSpec): SavedTab | null {
+    if (spec.t === "activity") return null;
     if (spec.t === "artifact") return { a: spec.callId };
     const target = spec.target;
     if (target.path) return { p: target.path };
@@ -757,7 +920,10 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       { anchor: guard, ariaLabel: "Permissions" },
     );
   });
-  search.addEventListener("input", () => renderList());
+  search.addEventListener("input", () => {
+    if (sideMode === "chats") renderList();
+    searchRefresh.run();
+  });
   input.addEventListener("input", () => {
     autoGrow();
     updateComposer();
@@ -850,15 +1016,21 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     void usage.refresh();
   }
 
-  async function loadList(): Promise<void> {
+  async function loadList(q?: string): Promise<void> {
+    const query = (q ?? search.value).trim();
+    const url = query ? `/api/ai/conversations?q=${encodeURIComponent(query)}` : "/api/ai/conversations";
     try {
-      const body = await ctx.api.get<{ items: Conversation[] }>("/api/ai/conversations");
+      const body = await ctx.api.get<{ items: Conversation[] }>(url);
       conversations = body.items;
     } catch (error) {
       ctx.toast.error(errorMessage(error));
     }
     renderList();
   }
+  const searchRefresh = debounceTask(() => {
+    if (sideMode === "artifacts") void artifactsHub.load(search.value);
+    else void loadList(search.value);
+  }, 220);
 
   async function openConversation(id: string, options_: { quiet?: boolean; place?: Params } = {}): Promise<void> {
     closeSettings();
@@ -1233,6 +1405,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   // --------------------------------------------------------- rendering
   function renderAll(resetScroll: boolean): void {
     renderList();
+    syncActivity();
     renderPicker();
     renderThread();
     updateTitle();
@@ -1274,13 +1447,37 @@ function mountAgentApp(ctx: AppContext): AppInstance {
 
   function renderList(): void {
     const query = search.value.trim().toLowerCase();
-    const items = conversations.filter(
-      (c) => (!query || c.title.toLowerCase().includes(query)) && (!shownWorkspace || c.workspaceId === shownWorkspace),
-    );
+    const items = conversations.filter((c) => {
+      if (c.parentId) return false;
+      if (shownWorkspace && c.workspaceId !== shownWorkspace) return false;
+      if (chatFilter === "pinned" && !c.pinnedAt) return false;
+      if (
+        chatFilter === "running" &&
+        !c.running &&
+        !c.waiting &&
+        !(c.activeSubagents && c.activeSubagents > 0) &&
+        !(c.activeJobs && c.activeJobs > 0)
+      ) {
+        return false;
+      }
+      return true;
+    });
     list.replaceChildren();
     if (!items.length) {
       list.appendChild(
-        h("p", { class: "ai-list-empty small muted" }, query ? "No chats match." : shownWorkspace ? "No chats in this workspace yet." : "No chats yet."),
+        h(
+          "p",
+          { class: "ai-list-empty small muted" },
+          query
+            ? "No chats match."
+            : chatFilter === "running"
+              ? "No active chats or background agents."
+              : chatFilter === "pinned"
+                ? "No pinned chats yet."
+                : shownWorkspace
+                  ? "No chats in this workspace yet."
+                  : "No chats yet.",
+        ),
       );
       return;
     }
@@ -1288,15 +1485,60 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       list.appendChild(h("div", { class: "ai-list-group" }, group.label));
       for (const item of group.items) {
         const active = current?.conversation.id === item.id;
+        const subs = item.subagents ?? [];
+        const hasSubs = subs.length > 0;
+        const activeSubs = item.activeSubagents ?? subs.filter((s) => s.running).length;
+        const activeJobs = item.activeJobs ?? 0;
+        const anyBgRunning = activeSubs > 0 || activeJobs > 0;
+        const isSubOpen = Boolean(current?.conversation.parentId === item.id);
+        const expanded = expandedParents.has(item.id) || isSubOpen || activeSubs > 0;
+
+        const badges: Array<HTMLElement | null> = [];
+        if (activeSubs > 0) {
+          badges.push(h("span", { class: "ai-list-pill is-running", title: `${activeSubs} subagent(s) running` }, `${activeSubs} ag`));
+        } else if (hasSubs) {
+          badges.push(h("span", { class: "ai-list-pill", title: `${subs.length} subagent(s)` }, `${subs.length} ag`));
+        }
+        if (activeJobs > 0) {
+          badges.push(h("span", { class: "ai-list-pill is-running", title: `${activeJobs} background process(es) running` }, `${activeJobs} bg`));
+        }
+
+        const expandBtn = hasSubs
+          ? h(
+              "button",
+              {
+                class: "ai-list-expand",
+                type: "button",
+                title: expanded ? "Hide subagents" : "Show subagents",
+                ariaLabel: expanded ? "Hide subagents" : "Show subagents",
+                onClick: (event) => {
+                  event.stopPropagation();
+                  if (expandedParents.has(item.id)) expandedParents.delete(item.id);
+                  else expandedParents.add(item.id);
+                  renderList();
+                },
+              },
+              iconSvg(expanded ? "chevronDown" : "chevronRight", 11),
+            )
+          : null;
+
         const row = h(
-          "button",
+          "div",
           {
             class: `ai-list-item${active ? " is-active" : ""}`,
-            type: "button",
+            role: "button",
+            tabIndex: 0,
             title: item.title || "New chat",
             onClick: () => {
               ctx.root.classList.remove("ai-side-open");
               void openConversation(item.id);
+            },
+            onKeyDown: (event: KeyboardEvent) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                ctx.root.classList.remove("ai-side-open");
+                void openConversation(item.id);
+              }
             },
             onContextMenu: (event) => {
               event.preventDefault();
@@ -1309,15 +1551,48 @@ function mountAgentApp(ctx: AppContext): AppInstance {
               ]);
             },
           },
+          expandBtn,
           h("span", { class: "ai-list-title" }, item.title || "New chat"),
-          item.pinnedAt && !item.running && !item.waiting ? h("span", { class: "ai-list-pin", title: "Pinned", ariaHidden: true }, iconSvg("pin", 12)) : null,
-          item.running
-            ? h("span", { class: "ai-dot", title: "Writing a reply" })
+          ...badges,
+          item.pinnedAt && !item.running && !item.waiting && !anyBgRunning
+            ? h("span", { class: "ai-list-pin", title: "Pinned", ariaHidden: true }, iconSvg("pin", 12))
+            : null,
+          item.running || anyBgRunning
+            ? h("span", { class: "ai-dot", title: item.running ? "Writing a reply" : "Subagents or background jobs running" })
             : item.waiting
               ? h("span", { class: "ai-dot is-waiting", title: "Waiting for your answer" })
               : null,
         );
         list.appendChild(row);
+
+        if (hasSubs && expanded) {
+          const subWrap = h("div", { class: "ai-list-subs" });
+          for (const sub of subs) {
+            const subActive = current?.conversation.id === sub.id;
+            subWrap.appendChild(
+              h(
+                "button",
+                {
+                  class: `ai-list-sub${subActive ? " is-active" : ""}`,
+                  type: "button",
+                  title: sub.task ? `${sub.name}: ${sub.task}` : sub.name,
+                  onClick: () => {
+                    ctx.root.classList.remove("ai-side-open");
+                    void openConversation(sub.id);
+                  },
+                },
+                iconSvg("sparkle", 11),
+                h("span", { class: "ai-list-title" }, sub.name || "Subagent"),
+                sub.running
+                  ? h("span", { class: "ai-dot", title: "Subagent running" })
+                  : sub.waiting
+                    ? h("span", { class: "ai-dot is-waiting", title: "Waiting for approval" })
+                    : null,
+              ),
+            );
+          }
+          list.appendChild(subWrap);
+        }
       }
     }
   }
@@ -1855,6 +2130,41 @@ function mountAgentApp(ctx: AppContext): AppInstance {
               h("span", {}, "Open"),
             )
           : null,
+        block.name === "spawn_agent" && block.status === "done" && block.output
+          ? (() => {
+              try {
+                const parsed = JSON.parse(block.output) as { conversationId?: string; id?: string };
+                const targetId = parsed.conversationId || parsed.id;
+                if (!targetId) return null;
+                return h(
+                  "button",
+                  {
+                    class: "btn btn-ghost btn-sm ai-tool-view",
+                    type: "button",
+                    title: "Open subagent chat & artifacts",
+                    onClick: () => void openConversation(targetId),
+                  },
+                  iconSvg("external", 13),
+                  h("span", {}, "Open chat"),
+                );
+              } catch {
+                return null;
+              }
+            })()
+          : null,
+        (block.name === "start_background" || (block.name === "run_command" && typeof block.input === "object" && block.input && (block.input as { background?: unknown }).background === true)) && block.status === "done"
+          ? h(
+              "button",
+              {
+                class: "btn btn-ghost btn-sm ai-tool-view",
+                type: "button",
+                title: "Inspect background processes",
+                onClick: () => openActivityPanel(),
+              },
+              iconSvg("activity", 13),
+              h("span", {}, "Processes"),
+            )
+          : null,
         block.name === "use_app" && (block.status === "done" || block.status === "running") && (!block.server || block.document)
           ? h(
               "button",
@@ -2216,13 +2526,62 @@ function mountAgentApp(ctx: AppContext): AppInstance {
         if (current?.conversation.id === event.conversation.id) openNew();
         return;
       }
-      upsertConversation(event.conversation);
+      if (!event.conversation.parentId) {
+        upsertConversation(event.conversation);
+      }
       if (current?.conversation.id === event.conversation.id) {
         const running = current.conversation.running;
         current.conversation = { ...current.conversation, ...event.conversation, running: running || event.conversation.running };
         renderPicker();
         updateTitle();
         updateComposer();
+      }
+    }),
+    realtime.on<SubagentEvent>("ai.subagent", (event) => {
+      const parent = conversations.find((c) => c.id === event.parentId);
+      if (parent) {
+        const subs = [...(parent.subagents ?? [])];
+        const idx = subs.findIndex((s) => s.id === event.subagent.id);
+        const preview = {
+          id: event.subagent.id,
+          name: event.subagent.name,
+          task: event.subagent.task,
+          running: event.subagent.running,
+          waiting: event.subagent.waiting,
+          updatedAt: event.subagent.updatedAt,
+        };
+        if (idx >= 0) subs[idx] = preview;
+        else subs.push(preview);
+        parent.subagents = subs;
+        parent.subagentCount = subs.length;
+        parent.activeSubagents = subs.filter((s) => s.running).length;
+        renderList();
+      }
+      if (current?.conversation.id === event.parentId) {
+        const listSubs = [...(current.subagents ?? [])];
+        const at = listSubs.findIndex((s) => s.id === event.subagent.id);
+        if (at >= 0) listSubs[at] = event.subagent;
+        else listSubs.push(event.subagent);
+        current.subagents = listSubs;
+        syncActivity();
+      }
+      if (sideMode === "artifacts" && event.subagent.artifactCount > 0) {
+        void artifactsHub.load(search.value);
+      }
+    }),
+    realtime.on<JobEvent>("ai.job", (event) => {
+      const chat = conversations.find((c) => c.id === event.conversationId);
+      if (current?.conversation.id === event.conversationId) {
+        const listJobs = [...(current.jobs ?? [])];
+        const at = listJobs.findIndex((j) => j.id === event.job.id);
+        if (at >= 0) listJobs[at] = { ...listJobs[at], ...event.job };
+        else listJobs.push(event.job);
+        current.jobs = listJobs;
+        if (chat) chat.activeJobs = listJobs.filter((j) => j.status === "running").length;
+        syncActivity();
+        renderList();
+      } else if (chat) {
+        void loadList();
       }
     }),
     realtime.on("ai.config", () => {
@@ -2292,6 +2651,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     for (const entry of bodies.values()) if (entry.frame) window.cancelAnimationFrame(entry.frame);
     allowanceRefresh.cancel();
     quotaRefresh.cancel();
+    searchRefresh.cancel();
+    activityStrip.dispose();
     usage.dispose();
     modelMenu.close();
     workspaces.close();
