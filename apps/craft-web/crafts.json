@@ -104,7 +104,7 @@
     {
       "package": "effectcraft",
       "name": "EffectCraft",
-      "version": "0.25.1",
+      "version": "0.26.0",
       "repo": "effectcraft",
       "summary": "Motion graphics and compositing.",
       "homepage": "https://getartcraft.com/apps/effectcraft",
@@ -201,7 +201,7 @@
     {
       "package": "soundcraft",
       "name": "SoundCraft",
-      "version": "0.20.1",
+      "version": "0.21.0",
       "repo": "soundcraft",
       "summary": "Digital audio workstation for recording and mixing.",
       "homepage": "https://getartcraft.com/apps/soundcraft",
