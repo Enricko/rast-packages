@@ -11,6 +11,16 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.12.0",
+    date: "2026-11-29",
+    items: [
+      "Add any file to a message: a zip, a video, a build. Pictures, PDFs and text go to the model as before; other and larger files (up to 500 MB, set in Settings → Tools) go to your files in /AI Agent/Uploads and the agent works with them there.",
+      "Type / in the message box for commands: /plan, /goal, /interview, /browser, /search, /new and your skills, with what each does.",
+      "The agent asks before it guesses: when a request leaves a choice open (which domain, which style), it asks in a short form you answer in words, by one choice or by several.",
+      "Each finished reply suggests what to ask next; a click sends it. Administrators also get tiles to build an app with Studio or build and deploy a site.",
+    ],
+  },
+  {
     version: "1.11.0",
     date: "2026-11-29",
     items: [

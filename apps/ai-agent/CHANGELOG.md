@@ -7,6 +7,8 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-11-29
+
 ### Added
 
 - **Files of any kind and size in a message.** Images, PDFs and text up
