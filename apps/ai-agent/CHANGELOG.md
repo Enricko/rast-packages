@@ -7,6 +7,8 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.17.1] - 2026-12-01
+
 ### Added
 - **Top models for subagents, and Auto** (`src/recommend.rs`). Administrators
   keep top models across providers in Settings → Agents, each with what it is

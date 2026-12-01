@@ -11,6 +11,15 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.17.1",
+    date: "2026-12-01",
+    items: [
+      "Top models for subagents: in Settings → Agents, under the agents, add the models you trust from any provider and what each is good at. RAST AI gives every subagent the one that fits its work, and an agent set to Auto takes one with quota left.",
+      "Start subagents from a new chat: Agents → Spawn works before the first message. The chat is named after the task and RAST AI comes back with the results when the subagent ends.",
+      "Antigravity offers the same models as the Antigravity app, and each account's list follows its plan at every quota check, so Explorer and the Fast pick always use a model Google still serves.",
+    ],
+  },
+  {
     version: "1.17.0",
     date: "2026-12-01",
     items: [
