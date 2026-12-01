@@ -45,6 +45,37 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 - `GET /api/ai/library`: every account's agents and skills with who made
   each and which the account may change; Settings → Agents and Skills for
   everyone.
+- **Quota from the provider, as 9router shows it.** Antigravity asks
+  `retrieveUserQuotaSummary` (its 5-hour and weekly pools: Claude & GPT,
+  Gemini, Gemini Argon) and adds the image models' own limits from
+  `fetchAvailableModels`; a pool whose models are all spent shows as used up.
+  Claude plans ask `GET /api/oauth/usage` (5 hours, week, each model's week,
+  scoped weeks) when Quota opens or refreshes, every 5 minutes at most. A
+  reply's headers update the windows they name and keep the others until
+  they reset (`accounts::merge_quota`). Each row shows a dot by what is left
+  (green above 70 %, yellow from 30 %, red below), the bar of what is left,
+  used of total or the share used, and the reset as a countdown and a time;
+  rows hide per provider kind (kept in the browser). Windows the provider
+  reported in the last 15 minutes say "Live"; what RAST counts is under
+  "Counted by RAST".
+- **Chat defaults per account**: the effort and the tools that run without
+  asking, picked in any chat, start every new chat (`PUT
+  /api/ai/chat-defaults`, `chatDefaults` in `GET /api/ai/options`).
+
+### Changed (UI)
+- Settings has its menu in the sidebar (Models, Assistant, People, Account)
+  and one centred column; the overview's tiles follow the same groups.
+- Providers lists every provider RAST knows by how it is reached
+  (subscription plans, model makers, gateways, fast open models, your
+  network, custom compatible) as small cards with how many accounts are
+  connected and an on/off switch, with search and Connected/Not connected
+  filters; a connected card opens the provider's page (connections with
+  each one's tightest limit, models, details).
+- Tools shows the tools as small cards (the whole story on hover) and its
+  switches grouped under Access and Chats.
+- The bar under the message box shows each limit as a short name, a small
+  bar and the share left; its popover uses the Quota rows.
+- A new chat's head names its model as soon as the list loads.
 
 ### Changed (API)
 - `PUT`/`DELETE /api/ai/skills/{id}` and `/api/ai/agents/{id}` take the

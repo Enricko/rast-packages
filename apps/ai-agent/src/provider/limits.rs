@@ -182,8 +182,35 @@ fn counted(what: &str, limit: f64, remaining: f64, resets_at: Option<i64>) -> Wi
     }
 }
 
-fn clamp_percent(value: f64) -> f64 {
+pub(crate) fn clamp_percent(value: f64) -> f64 {
     (value.clamp(0.0, 100.0) * 10.0).round() / 10.0
+}
+
+/// A reset time as providers send it: an RFC 3339 date, or a number of
+/// seconds or milliseconds since the epoch (only times still ahead count).
+pub(crate) fn reset_at(value: &Value, now_ms: i64) -> Option<i64> {
+    let at = match value {
+        Value::String(text) => {
+            let text = text.trim();
+            match text.parse::<f64>() {
+                Ok(number) => number_time(number),
+                Err(_) => chrono::DateTime::parse_from_rfc3339(text)
+                    .ok()
+                    .map(|t| t.timestamp_millis())?,
+            }
+        }
+        Value::Number(number) => number_time(number.as_f64()?),
+        _ => return None,
+    };
+    (at > now_ms).then_some(at)
+}
+
+fn number_time(number: f64) -> i64 {
+    if number < 1e12 {
+        (number * 1000.0) as i64
+    } else {
+        number as i64
+    }
 }
 
 fn count_name(what: &str) -> String {
@@ -218,7 +245,8 @@ fn unified_name(key: &str) -> String {
             if model.is_empty() {
                 period
             } else {
-                format!("{period} ({model})")
+                // As Claude's usage page names them: "Weekly (Opus)".
+                format!("{period} ({})", count_name(model))
             }
         }
     }

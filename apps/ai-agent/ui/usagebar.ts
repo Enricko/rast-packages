@@ -8,13 +8,17 @@ import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
 import { providerMark } from "./marks";
 import { openPopover, type Popover } from "./popover";
+import { quotaTable } from "./quota";
 import {
   chatStats,
   contextWindow,
   countedFigures,
   formatTokens,
-  leftTone,
+  quotaTone,
+  shortWindowName,
   shownAccount,
+  windowLeft,
+  type QuotaWindow,
   timeLeft,
   usageBars,
   type ChatQuota,
@@ -50,7 +54,8 @@ export function createUsageBar(ctx: AppContext, source: UsageBarSource): UsageBa
   const tokensText = h("span", {});
   const tokens = h("span", { class: "ai-usage-item", title: "Tokens this chat used, and the share of its input read back from the provider's cache" }, iconSvg("database", 13), tokensText);
   const quotaText = h("span", { class: "ai-usage-quota-text" });
-  const quota = h("button", { class: "ai-usage-item ai-usage-quota", type: "button", title: "Usage limits" }, iconSvg("gauge", 13), quotaText);
+  const quotaIcon = h("span", { class: "ai-usage-quota-icon" }, iconSvg("gauge", 13));
+  const quota = h("button", { class: "ai-usage-item ai-usage-quota", type: "button", title: "Usage limits" }, quotaIcon, quotaText);
   quota.setAttribute("aria-haspopup", "dialog");
   quota.setAttribute("aria-expanded", "false");
   const ring = contextRing();
@@ -90,15 +95,13 @@ export function createUsageBar(ctx: AppContext, source: UsageBarSource): UsageBa
     const account = provider ? shownAccount(provider, now) : null;
     const bars = account ? usageBars(account, now, model) : [];
     quota.classList.toggle("hidden", !provider || !account);
+    quotaIcon.replaceChildren(provider ? providerMark(provider.kind, 14) : iconSvg("gauge", 13));
     if (provider && bars.length) {
       quotaText.replaceChildren(
         h("span", { class: "ai-usage-quota-name" }, provider.name),
-        ...bars.slice(0, 2).flatMap((bar, i) => [
-          ...(i ? [h("span", { class: "ai-usage-sep" }, "·")] : []),
-          h("span", { class: `ai-usage-quota-bar is-${leftTone(100 - bar.used) || "none"}` }, barText(bar, now)),
-        ]),
+        ...chips(bars.slice(0, 2)),
       );
-      quota.title = `${provider.name}: ${bars.map((b) => `${b.name} ${b.used}% used${b.resetsAt ? `, resets in ${timeLeft(b.resetsAt - now)}` : ""}`).join("; ")}`;
+      quota.title = `${provider.name}: ${bars.map((b) => `${b.name} ${100 - b.used}% left${b.resetsAt ? `, resets in ${timeLeft(b.resetsAt - now)}` : ""}`).join("; ")}`;
     } else if (provider && account) {
       // A provider that reports no limits: what RAST counted for it.
       const figures = countedFigures(account).filter((f) => f.key !== "day");
@@ -106,7 +109,7 @@ export function createUsageBar(ctx: AppContext, source: UsageBarSource): UsageBa
         h("span", { class: "ai-usage-quota-name" }, provider.name),
         ...figures.flatMap((f, i) => [
           ...(i ? [h("span", { class: "ai-usage-sep" }, "·")] : []),
-          h("span", { class: "ai-usage-quota-bar is-none" }, `${f.short} ${formatTokens(f.tokens)} tok`),
+          h("span", { class: "ai-usage-q is-none" }, h("span", { class: "ai-usage-q-name" }, f.short), `${formatTokens(f.tokens)} tok`),
         ]),
       );
       quota.title = `${provider.name}, counted by RAST: ${figures.map((f) => `${f.name.toLowerCase()} ${formatTokens(f.tokens)} tokens in ${f.calls} call${f.calls === 1 ? "" : "s"}`).join("; ")}`;
@@ -190,8 +193,27 @@ export function createUsageBar(ctx: AppContext, source: UsageBarSource): UsageBa
   };
 }
 
-function barText(bar: UsageBar, now: number): string {
-  return bar.resetsAt ? `${timeLeft(bar.resetsAt - now)} ${bar.used}%` : `${bar.used}%`;
+/** The limits in the bar, by short name ("5h", "Week") unless two would
+ * read the same. */
+function chips(bars: UsageBar[]): HTMLElement[] {
+  const short = bars.map((bar) => shortWindowName(bar.name));
+  const clash = new Set(short).size < short.length;
+  return bars.map((bar, i) => barChip(bar, clash ? bar.name : short[i]!));
+}
+
+/** One limit in the bar: its short name, a small bar of what is left and
+ * the share left ("5h ▬▬ 100%"). */
+function barChip(bar: UsageBar, name: string): HTMLElement {
+  const left = Math.max(0, Math.min(100, 100 - bar.used));
+  const fill = h("span", { class: "ai-usage-q-fill" });
+  fill.style.width = `${left}%`;
+  return h(
+    "span",
+    { class: `ai-usage-q is-${quotaTone(left)}` },
+    h("span", { class: "ai-usage-q-name" }, name),
+    h("span", { class: "ai-usage-q-track" }, fill),
+    h("span", { class: "ai-usage-q-pct" }, `${left}%`),
+  );
 }
 
 function providerBlock(
@@ -224,7 +246,7 @@ function providerBlock(
     ),
     ...accounts.flatMap((account, i) => [
       several ? h("div", { class: "ai-qp-account" }, who(account) ?? h("span", { class: "ai-qp-who" }, `Account ${i + 1}`)) : null,
-      ...(counted ? countedRows(account) : usageBars(account, now, model).map((bar) => barRow(bar, now))),
+      ...(counted ? countedRows(account) : [quotaTable(ranked(account, model), { now, compact: true, kind: provider.kind })]),
     ]),
     counted ? h("div", { class: "ai-qp-note small muted" }, "Counted by RAST from the chats on this server.") : null,
   );
@@ -241,16 +263,11 @@ function countedRows(account: ChatQuotaAccount): HTMLElement[] {
   );
 }
 
-function barRow(bar: UsageBar, now: number): HTMLElement {
-  const fill = h("span", { class: "ai-qp-fill" });
-  fill.style.width = `${Math.max(0, Math.min(100, bar.used))}%`;
-  return h(
-    "div",
-    { class: `ai-qp-bar is-${leftTone(100 - bar.used) || "none"}` },
-    h("span", { class: "ai-qp-name" }, bar.name),
-    h("span", { class: "ai-qp-value" }, bar.resetsAt ? `${bar.used}% · ${timeLeft(bar.resetsAt - now)}` : `${bar.used}%`),
-    h("span", { class: "ai-qp-track", role: "meter", ariaLabel: `${bar.name}: ${bar.used}% used` }, fill),
-  );
+/** The account's windows, its model's first (as the bar picks them). */
+function ranked(account: ChatQuotaAccount, model: string): QuotaWindow[] {
+  const windows = (account.quota.windows ?? []).filter((w) => windowLeft(w) !== null);
+  const rank = (w: QuotaWindow) => (!w.models?.length ? 1 : model && w.models.includes(model) ? 0 : 2);
+  return windows.map((w, i) => ({ w, i })).sort((a, b) => rank(a.w) - rank(b.w) || a.i - b.i).map(({ w }) => w);
 }
 
 function agoText(ms: number): string {

@@ -76,6 +76,7 @@ import {
   type SubagentEvent,
   type SubagentSummary,
   type Effort,
+  type ChatDefaults,
   type Message,
   type MessageEvent,
   type Options,
@@ -371,6 +372,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     { class: "btn btn-ghost btn-icon btn-sm ai-side-close", type: "button", title: "Hide chats", ariaLabel: "Hide chats" },
     iconSvg("menu", 16),
   );
+  // While Settings is open the sidebar holds its menu instead of the chats.
+  const settingsNav = h("nav", { class: "ai-set-nav", ariaLabel: "Settings" });
   const side = h(
     "aside",
     { class: "ai-side" },
@@ -388,6 +391,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     filterRow,
     list,
     artifactsHub.el,
+    settingsNav,
     h("div", { class: "ai-side-foot" }, updater.el, allowanceEl, settingsButton),
   );
 
@@ -1207,6 +1211,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   async function loadOptions(): Promise<void> {
     try {
       options = await ctx.api.get<Options>("/api/ai/options");
+      if (!current) applyDefaults();
     } catch (error) {
       options = null;
       ctx.toast.error(errorMessage(error));
@@ -1214,6 +1219,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     renderPicker();
     renderAllowance();
     updateComposer();
+    // The head names the model once the list says which it is.
+    updateTitle();
     syncActivity();
     if (!current) renderThread();
     void usage.refresh();
@@ -1316,6 +1323,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     current = null;
     draftAllowed = [];
     draftEffort = storedEffort();
+    applyDefaults();
     draftSpace = shownSpace;
     draftWorkspace = shownSpace ? null : shownWorkspace;
     ctx.saveState({});
@@ -1338,12 +1346,14 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     ctx.saveState({ settings: true });
     main.classList.add("hidden");
     settingsHost.classList.remove("hidden");
+    side.classList.add("is-settings");
     syncPanel();
     ctx.root.classList.remove("ai-side-open");
     if (!settings) {
       settings = mountSettings({
         ctx,
         host: settingsHost,
+        nav: settingsNav,
         isAdmin,
         onClose: () => {
           closeSettings();
@@ -1362,6 +1372,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   function closeSettings(): void {
     if (settingsHost.classList.contains("hidden")) return;
     settingsHost.classList.add("hidden");
+    side.classList.remove("is-settings");
     main.classList.remove("hidden");
     syncPanel();
     updateTitle();
@@ -1500,13 +1511,14 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     if (isAdmin && tools.includes("run_command") && !allowed.includes("run_command")) {
       const ok = await confirmDialog({
         title: "Allow everything",
-        message: "The agent will run commands as root on this server without asking, in this chat. You can still stop a reply, and every command shows in the chat.",
+        message: "The agent will run commands as root on this server without asking, in this chat and in your new chats until you pick another mode. You can still stop a reply, and every command shows in the chat.",
         confirmLabel: "Allow everything",
         danger: true,
         within: ctx.root,
       });
       if (!ok) return;
     }
+    void saveDefaults({ allowedTools: tools });
     if (!current) {
       draftAllowed = tools;
       updateComposer();
@@ -1515,10 +1527,29 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     await patchConversation({ allowedTools: tools });
   }
 
+  /** New chats start with what the account picked last (kept on the
+   * server, so every device does). */
+  function applyDefaults(): void {
+    const kept = options?.chatDefaults;
+    if (!kept) return;
+    draftEffort = EFFORTS.some((e) => e.id === kept.effort) ? (kept.effort as Effort) : "";
+    draftAllowed = [...kept.allowedTools];
+  }
+
+  async function saveDefaults(change: Partial<ChatDefaults>): Promise<void> {
+    try {
+      const saved = await ctx.api.put<{ chatDefaults: ChatDefaults }>("/api/ai/chat-defaults", change);
+      if (options) options.chatDefaults = saved.chatDefaults;
+    } catch {
+      // An older server keeps no defaults: this browser still keeps the effort.
+    }
+  }
+
   /** How hard the model thinks: this chat's, and new chats' from now on. */
   async function setEffort(effort: Effort): Promise<void> {
     writeLocal(EFFORT_KEY, effort);
     draftEffort = effort;
+    void saveDefaults({ effort });
     if (!current) {
       updateComposer();
       return;

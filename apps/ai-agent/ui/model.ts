@@ -444,6 +444,14 @@ export interface Options {
   fileLimit?: number;
   /** What the chat box offers after `/`. */
   commands?: CommandInfo[];
+  /** What this account's new chats start with: the effort and permissions
+   * it picked last, on any device (absent from older servers). */
+  chatDefaults?: ChatDefaults;
+}
+
+export interface ChatDefaults {
+  effort: string;
+  allowedTools: string[];
 }
 
 export interface DeltaEvent {
@@ -912,6 +920,54 @@ export function parseTokens(text: string): number | null {
 }
 
 /** A bar's tone by what is left: plenty, getting low, nearly out. */
+/** A quota row's colour, as 9router's tracker: green above 70% left,
+ * yellow from 30%, red below. */
+export function quotaTone(left: number | null): "good" | "mid" | "low" | "none" {
+  if (left === null) return "none";
+  return left > 70 ? "good" : left >= 30 ? "mid" : "low";
+}
+
+/** When a window starts again, counted down: "1h 11m", "2d 6h 11m", "<1m". */
+export function countdown(ms: number): string {
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 1) return "<1m";
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  const mins = minutes % 60;
+  if (days) return `${days}d ${hours}h ${mins}m`;
+  if (hours) return `${hours}h ${mins}m`;
+  return `${mins}m`;
+}
+
+/** When a window starts again, as a time: "Today, 2:24 AM", "Tomorrow,
+ * 9:10 AM", "Dec 3, 9:10 AM". */
+export function resetLabel(at: number, now: number): string {
+  const date = new Date(at);
+  const today = new Date(now);
+  today.setHours(0, 0, 0, 0);
+  const day = 86_400_000;
+  const time = date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true });
+  if (at >= today.getTime() && at < today.getTime() + day) return `Today, ${time}`;
+  if (at >= today.getTime() + day && at < today.getTime() + 2 * day) return `Tomorrow, ${time}`;
+  return `${date.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${time}`;
+}
+
+/** A window's figures for its row: the share left, and what was used
+ * ("978 / 1,000" when the provider counts, "2% used" when it gives a share). */
+export function quotaFigures(w: QuotaWindow): { left: number | null; used: string } {
+  const left = windowLeft(w);
+  if (w.limit !== undefined && w.limit > 0) {
+    return { left, used: `${(w.used ?? 0).toLocaleString("en-US")} / ${w.limit.toLocaleString("en-US")}` };
+  }
+  return { left, used: left === null ? "" : `${Math.round((100 - left) * 10) / 10}% used` };
+}
+
+/** Whether the provider itself reported the account's limits lately (not
+ * what RAST counted): within the last 15 minutes. */
+export function liveQuota(account: { quota: AccountQuota }, now: number): boolean {
+  return Boolean(account.quota.windows?.length && account.quota.checkedAt && now - account.quota.checkedAt < 15 * 60_000);
+}
+
 export function leftTone(left: number | null): "ok" | "mid" | "low" | "" {
   if (left === null) return "";
   return left >= 50 ? "ok" : left >= 20 ? "mid" : "low";
@@ -1765,6 +1821,27 @@ function windowName(name: string): string {
   if (lower === "5 hours" || lower === "5h" || lower === "5-hour") return "5-hour window";
   if (lower === "week" || lower === "7 days") return "Weekly";
   return name;
+}
+
+/** A window's name in the bar under the message box: "5h", "Week",
+ * "Week (Opus)", or the name itself ("Gemini 3.1 Flash Image"). */
+export function shortWindowName(name: string): string {
+  const lower = name.trim().toLowerCase();
+  const scoped = /\(([^)]+)\)\s*$/.exec(name.trim());
+  const inner = scoped?.[1]?.trim() ?? "";
+  const period = (text: string): string | null => {
+    const t = text.toLowerCase();
+    if (/^(5 ?h|5 hours?|5-hour( window)?)$/.test(t)) return "5h";
+    if (/^(weekly|week|7 ?d|7 days)$/.test(t)) return "Week";
+    if (/^(daily|day|24 ?h)$/.test(t)) return "Day";
+    return null;
+  };
+  // "Gemini (5h)", "Claude & GPT (Weekly)": the period is what tells them apart here.
+  if (scoped && period(inner)) return period(inner)!;
+  // "Weekly (Opus)": the period, then the model.
+  const head = scoped ? name.trim().slice(0, scoped.index).trim() : name.trim();
+  if (scoped && period(head)) return `${period(head)} (${inner})`;
+  return period(lower) ?? name.trim();
 }
 
 /** The account a provider's chip shows: the first that may answer and has limits, else the first that may answer. */

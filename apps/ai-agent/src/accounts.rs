@@ -315,6 +315,46 @@ pub async fn wake(pool: &SqlitePool, id: &str) -> AppResult<()> {
 }
 
 /// Keep the limits an answer reported for the account.
+/// What a reply reported, over what the account last said: the windows the
+/// reply named take their new values, the others (a plan's per-model or
+/// image limits, read from its usage page) stay until the next check.
+pub async fn merge_quota(pool: &SqlitePool, id: &str, quota: &Quota) {
+    if quota.is_empty() {
+        return;
+    }
+    let kept: Quota =
+        sqlx::query_scalar::<_, String>("SELECT quota FROM ai_providers WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+    store_quota(pool, id, &merged(kept, quota)).await;
+}
+
+/// A reply's windows over the kept ones: same-named windows take the new
+/// figures, the rest stay until their reset time passes (a window that
+/// started again would show old use).
+fn merged(kept: Quota, reported: &Quota) -> Quota {
+    let mut windows = reported.windows.clone();
+    for window in kept.windows {
+        let over = window.resets_at.is_some_and(|at| at <= reported.checked_at);
+        if !over
+            && !windows
+                .iter()
+                .any(|w| w.name.eq_ignore_ascii_case(&window.name))
+        {
+            windows.push(window);
+        }
+    }
+    Quota {
+        windows,
+        checked_at: reported.checked_at,
+    }
+}
+
 pub async fn store_quota(pool: &SqlitePool, id: &str, quota: &Quota) {
     if quota.is_empty() {
         return;
@@ -548,6 +588,34 @@ pub fn in_words(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_updates_its_windows_and_keeps_the_others_until_they_reset() {
+        let window =
+            |name: &str, used: f64, resets_at: Option<i64>| crate::provider::limits::Window {
+                name: name.into(),
+                used_percent: Some(used),
+                resets_at,
+                ..Default::default()
+            };
+        let kept = Quota {
+            windows: vec![
+                window("5 hours", 10.0, Some(5_000)),
+                window("Weekly", 40.0, Some(90_000)),
+                window("Weekly (Opus)", 70.0, Some(1_500)),
+            ],
+            checked_at: 1_000,
+        };
+        let reported = Quota {
+            windows: vec![window("5 HOURS", 25.0, Some(6_000))],
+            checked_at: 2_000,
+        };
+        let next = merged(kept, &reported);
+        let names: Vec<&str> = next.windows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["5 HOURS", "Weekly"]);
+        assert_eq!(next.windows[0].used_percent, Some(25.0));
+        assert_eq!(next.checked_at, 2_000);
+    }
 
     #[test]
     fn a_kept_limit_frees_up_as_the_oldest_use_leaves() {

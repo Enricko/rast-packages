@@ -120,7 +120,10 @@ pub fn catalog(
 
 /// Whether the plan says on demand what an account has left ([`quota`]).
 pub fn reports_quota(kind: Kind) -> bool {
-    matches!(kind, Kind::Codex | Kind::Antigravity | Kind::GeminiCli)
+    matches!(
+        kind,
+        Kind::Codex | Kind::Antigravity | Kind::GeminiCli | Kind::Claude
+    )
 }
 
 /// What a signed-in account has left, asked now (blocking HTTP): the windows
@@ -140,6 +143,7 @@ pub fn quota(
         Kind::GeminiCli => {
             gemini_cli::quota(base_url, token, account, now_ms).map(|w| (w, String::new()))
         }
+        Kind::Claude => claude::usage(base_url, token, now_ms).map(|w| (w, String::new())),
         _ => return None,
     })
 }

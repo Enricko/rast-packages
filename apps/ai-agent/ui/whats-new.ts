@@ -19,6 +19,10 @@ export const WHATS_NEW: Release[] = [
       "Two agents come built in: Explorer looks things up and changes nothing, Worker carries out a whole job with your tools. Settings → Agents lists them beside the ones made in Settings or in chats.",
       "Skills in every chat: RAST AI knows which skills there are and reads one when it fits your request, or when you start it with its /command.",
       "RAST AI makes agents and skills itself: ask it to remember a way of working or to make a specialist, and it saves one for every account. The card in the chat opens or deletes it, and Settings shows who made each.",
+      "Quota shows each account's limits as the provider reports them: Antigravity's 5-hour and weekly pools per model group and its image model, Claude plans' 5-hour, weekly and per-model weeks, each row with what is left, used of total and when it resets. Hide a row with its eye button.",
+      "The limits under the message box read at a glance: a small bar and the share left for the windows of the model you chat with.",
+      "Providers lists every provider by how you reach it, with how many accounts each has connected; a provider's page holds its connections, models and details. Settings has its menu in the sidebar.",
+      "New chats start with the effort and the permissions you picked last, on every device.",
     ],
   },
   {

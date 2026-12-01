@@ -37,6 +37,7 @@ use crate::{
 pub fn routes() -> Router<Agent> {
     Router::new()
         .route("/api/ai/options", get(options))
+        .route("/api/ai/chat-defaults", put(set_chat_defaults))
         .route("/api/ai/whats-new", post(whats_new_seen))
         .route("/api/ai/usage", get(my_usage))
         .route("/api/ai/quota", get(my_quota))
@@ -409,6 +410,7 @@ async fn options(State(state): State<Agent>, user: AuthUser) -> AppResult<Json<V
     let seen = crate::db::get_setting(&state.db, &whats_new_key(user.id)).await;
     Ok(Json(json!({
         "isAdmin": user.is_admin(),
+        "chatDefaults": chat_defaults(&state, user.id).await,
         "version": ai::app::VERSION,
         "whatsNewSeen": seen,
         "configured": configured > 0,
@@ -418,6 +420,61 @@ async fn options(State(state): State<Agent>, user: AuthUser) -> AppResult<Json<V
         "fileLimit": ai::files::max_upload(&state.db).await,
         "commands": ai::commands::list(&state.db).await,
     })))
+}
+
+fn chat_defaults_key(user_id: i64) -> String {
+    format!("ai.chat-defaults.{user_id}")
+}
+
+/// What an account's new chats start with: the effort and the tools that
+/// run without asking it last picked (`{"effort": "", "allowedTools": []}`
+/// until it picks).
+async fn chat_defaults(state: &Agent, user_id: i64) -> Value {
+    let kept = crate::db::get_setting(&state.db, &chat_defaults_key(user_id))
+        .await
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or_else(|| json!({}));
+    // Kept values that no longer pass (a tool renamed, an effort removed)
+    // fall back to the defaults.
+    let effort = kept["effort"]
+        .as_str()
+        .filter(|e| ai::Effort::parse(e).is_ok())
+        .unwrap_or("");
+    let tools: Vec<String> = kept["allowedTools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|name| tools::may_skip_asking(name))
+        .map(str::to_string)
+        .collect();
+    json!({"effort": effort, "allowedTools": tools})
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChatDefaults {
+    effort: Option<String>,
+    allowed_tools: Option<Vec<String>>,
+}
+
+/// PUT /api/ai/chat-defaults — the effort and permissions this account's
+/// new chats start with (the ones it picked last, on any device).
+async fn set_chat_defaults(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Json(body): Json<ChatDefaults>,
+) -> AppResult<Json<Value>> {
+    let mut next = chat_defaults(&state, user.id).await;
+    if let Some(effort) = &body.effort {
+        let effort = ai::Effort::parse(effort).map_err(AppError::bad_request)?;
+        next["effort"] = json!(effort.map_or("", ai::Effort::as_str));
+    }
+    if let Some(list) = &body.allowed_tools {
+        next["allowedTools"] = json!(allowed_tool_list(list)?);
+    }
+    crate::db::set_setting(&state.db, &chat_defaults_key(user.id), &next.to_string()).await?;
+    Ok(Json(json!({ "chatDefaults": next })))
 }
 
 fn whats_new_key(user_id: i64) -> String {
@@ -5406,7 +5463,13 @@ async fn check_stale_quotas(state: &Agent, providers: &[ai::Provider]) {
             if account.paused || !can_check(&account) || !account.has_credentials() {
                 continue;
             }
-            if now - account.quota.checked_at < 120_000 {
+            // Claude's usage page refuses callers that ask often.
+            let fresh_for = if account.kind == Kind::Claude {
+                300_000
+            } else {
+                120_000
+            };
+            if now - account.quota.checked_at < fresh_for {
                 continue;
             }
             let recently = ASKED

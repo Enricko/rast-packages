@@ -10,6 +10,7 @@ import { iconSvg } from "../../core/icons";
 import { confirmDialog, copyText, errorMessage, modal } from "../../core/ui";
 import { agentAvatar, providerMark } from "./marks";
 import { dailyChart, formatEstimate, usageCard, usageModels, usageTotals } from "./usage";
+import { quotaTable } from "./quota";
 import {
   allowanceLimits,
   formatTokens,
@@ -34,14 +35,12 @@ import {
   type ProviderAccount,
   type QuotaAccount,
   type QuotaOverview,
-  type QuotaWindow,
   type Rotation,
   accountState,
   countedBars,
   leftTone,
   parseTokens,
   resetIn,
-  windowLeft,
   type CountedBar,
   type KeptLimits,
   type Conversation,
@@ -51,6 +50,11 @@ import {
   type Skill,
   type Library,
   madeLabel,
+  liveQuota,
+  quotaTone,
+  shortWindowName,
+  windowLeft,
+  type QuotaWindow,
   type MemoryItem,
   type MemoryView,
   type Space,
@@ -67,12 +71,12 @@ export interface SettingsView {
   destroy(): void;
 }
 
-type Page = "home" | "providers" | "quota" | "agents" | "skills" | "tools" | "limits" | "chats" | "prices" | "usage" | "memory" | "github";
+type Page = "home" | "providers" | "provider" | "quota" | "agents" | "skills" | "tools" | "limits" | "chats" | "prices" | "usage" | "memory" | "github";
 /** The pages everyone has: every account's agents and skills (theirs to
  * change when RAST AI made them for them), and their own memory and GitHub. */
 const PERSONAL: ReadonlyArray<Page> = ["agents", "skills", "memory", "github"];
 
-const PAGES: Array<{ id: Exclude<Page, "home">; label: string; icon: string; hue: number }> = [
+const PAGES: Array<{ id: Exclude<Page, "home" | "provider">; label: string; icon: string; hue: number }> = [
   { id: "providers", label: "Providers", icon: "database", hue: 212 },
   { id: "quota", label: "Quota", icon: "gauge", hue: 20 },
   { id: "agents", label: "Agents", icon: "sparkle", hue: 268 },
@@ -84,6 +88,40 @@ const PAGES: Array<{ id: Exclude<Page, "home">; label: string; icon: string; hue
   { id: "usage", label: "Usage", icon: "activity", hue: 340 },
   { id: "memory", label: "Memory", icon: "memory", hue: 290 },
   { id: "github", label: "GitHub", icon: "github", hue: 230 },
+];
+
+/** The Providers page's sections (9router's: sign-in plans first). */
+const PROVIDER_SECTIONS: Array<{ id: string; label: string; about: string }> = [
+  { id: "plan", label: "Subscription plans", about: "Sign in with an account you pay for" },
+  { id: "maker", label: "Model makers", about: "An API key from the lab" },
+  { id: "gateway", label: "Gateways", about: "Many models behind one key" },
+  { id: "fast", label: "Fast open models", about: "Open models on fast hardware" },
+  { id: "local", label: "On your network", about: "Models on your own machines" },
+  { id: "custom", label: "Custom compatible", about: "Any OpenAI- or Anthropic-compatible endpoint" },
+];
+
+/** What each page is for, under its title. */
+const PAGE_HINTS: Partial<Record<Page, string>> = {
+  providers: "Model providers and their accounts",
+  quota: "What each account has left, from its provider",
+  prices: "USD per million tokens, for estimates and limits",
+  agents: "Specialists RAST AI starts for a job",
+  skills: "Instructions RAST AI reads when they fit",
+  tools: "What RAST AI may use, and how",
+  memory: "What RAST AI remembers about you",
+  limits: "Token limits per account, group or everyone",
+  usage: "Tokens and estimated cost per account",
+  chats: "Every account's chats",
+  github: "Your GitHub account",
+};
+
+/** The settings menu beside the pages (everyone else sees the groups
+ * without administrator pages). */
+const NAV_GROUPS: Array<{ label: string; admin: boolean; pages: Array<Exclude<Page, "home" | "provider">> }> = [
+  { label: "Models", admin: true, pages: ["providers", "quota", "prices"] },
+  { label: "Assistant", admin: false, pages: ["agents", "skills", "tools", "memory"] },
+  { label: "People", admin: true, pages: ["limits", "usage", "chats"] },
+  { label: "Account", admin: false, pages: ["github"] },
 ];
 
 const SEARCH_LABELS: Record<SearchSettings["kind"], string> = {
@@ -121,6 +159,8 @@ function formError(status: HTMLElement, error: unknown): never {
 export function mountSettings(options: {
   ctx: AppContext;
   host: HTMLElement;
+  /** Where the settings menu goes (the window's sidebar). */
+  nav?: HTMLElement;
   /** Everyone else sees only their own pages (memory, GitHub). */
   isAdmin: boolean;
   onClose: () => void;
@@ -144,6 +184,8 @@ export function mountSettings(options: {
   let quotaAuto = false;
   /** Quota's filter: a provider kind, or every provider. */
   let quotaKind = "all";
+  /** What the Quota page shows (redrawn when a row is hidden). */
+  let quotaData: QuotaOverview | null = null;
   const stopQuotaTimer = (): void => {
     if (quotaTimer) window.clearInterval(quotaTimer);
     quotaTimer = 0;
@@ -152,11 +194,17 @@ export function mountSettings(options: {
 
   const back = h("button", { class: "btn btn-ghost btn-sm ai-set-back", type: "button" }, iconSvg("arrowLeft", 15), h("span", {}, "Chats"));
   const title = h("h2", { class: "ai-set-title" }, "Settings");
+  const hint = h("span", { class: "ai-set-subhead" });
+  /** Providers: the one whose page is open, and the list's search and filter. */
+  let providerId: string | null = null;
+  let providerQuery = "";
+  let providerFilter: "all" | "on" | "off" = "all";
   const actions = h("div", { class: "ai-set-actions" });
   const body = h("div", { class: "ai-set-body" });
-  host.append(h("header", { class: "ai-set-head" }, back, title, actions), body);
+  host.append(h("header", { class: "ai-set-head" }, back, h("div", { class: "ai-set-titles" }, title, hint), actions), body);
   back.addEventListener("click", () => {
     if (page === "home") options.onClose();
+    else if (page === "provider") show("providers");
     else if (page === "usage" && usageUser !== null) {
       usageUser = null;
       render();
@@ -178,6 +226,40 @@ export function mountSettings(options: {
     if (!disposed) render();
   }
 
+  /** The settings menu in the sidebar: back to the chats, the overview,
+   * then the pages by group. */
+  function renderNav(): void {
+    const nav = options.nav;
+    if (!nav) return;
+    const current = page === "provider" ? "providers" : page;
+    const item = (id: Page, label: string, icon: string, hue: number) => {
+      const mark = h("span", { class: "ai-set-nav-icon" }, iconSvg(icon, 15));
+      mark.style.setProperty("--tile-hue", String(hue));
+      const button = h("button", { class: `ai-set-nav-item${current === id ? " is-active" : ""}`, type: "button", onClick: () => show(id) }, mark, h("span", {}, label));
+      if (current === id) button.setAttribute("aria-current", "page");
+      return button;
+    };
+    const groups = NAV_GROUPS.filter((g) => isAdmin || !g.admin).map((g) => {
+      const pages = g.pages.filter((id) => isAdmin || PERSONAL.includes(id));
+      return pages.length
+        ? h(
+            "div",
+            { class: "ai-set-nav-group" },
+            h("span", { class: "ai-set-nav-label" }, g.label),
+            ...pages.map((id) => {
+              const info = PAGES.find((p) => p.id === id)!;
+              return item(id, info.label, info.icon, info.hue);
+            }),
+          )
+        : null;
+    });
+    nav.replaceChildren(
+      h("button", { class: "ai-set-nav-back", type: "button", onClick: () => options.onClose() }, iconSvg("arrowLeft", 14), h("span", {}, "Back to chats")),
+      item("home", "Overview", "grid", 220),
+      ...groups.filter((g): g is HTMLDivElement => g !== null),
+    );
+  }
+
   function show(next: Page): void {
     page = next;
     usageUser = null;
@@ -187,8 +269,13 @@ export function mountSettings(options: {
 
   function render(): void {
     const label = PAGES.find((p) => p.id === page)?.label;
-    title.textContent = label ?? "Settings";
-    back.lastElementChild!.textContent = page === "home" ? "Chats" : page === "usage" && usageUser !== null ? "Usage" : "Settings";
+    title.textContent = page === "provider" ? (overview?.providers.find((p) => p.id === providerId)?.name ?? "Provider") : (label ?? "Settings");
+    hint.textContent = page === "provider" ? (overview?.providers.find((p) => p.id === providerId)?.kindLabel ?? "") : (PAGE_HINTS[page] ?? "");
+    const nested = page === "provider" || (page === "usage" && usageUser !== null);
+    back.lastElementChild!.textContent = page === "home" ? "Chats" : page === "provider" ? "Providers" : page === "usage" && usageUser !== null ? "Usage" : "Settings";
+    // With the menu beside the pages, Back is only for pages inside a page.
+    back.classList.toggle("is-top", Boolean(options.nav) && !nested);
+    renderNav();
     actions.replaceChildren();
     body.replaceChildren();
     if (page !== "quota") stopQuotaTimer();
@@ -212,6 +299,8 @@ export function mountSettings(options: {
         return renderHome(overview);
       case "providers":
         return renderProviders(overview);
+      case "provider":
+        return renderProvider(overview);
       case "quota":
         // Codex plans are asked as the page opens (once a minute at most).
         return void renderQuota(undefined, true);
@@ -236,11 +325,11 @@ export function mountSettings(options: {
   function renderHome(data: Overview): void {
     const usedToday = data.usage.reduce((sum, u) => sum + u.today, 0);
     const spentToday = data.usage.reduce((sum, u) => sum + u.costToday, 0);
-    const counts: Record<Exclude<Page, "home">, string> = {
+    const counts: Record<Exclude<Page, "home" | "provider">, string> = {
       providers: data.providers.length ? `${data.providers.length} connected` : "None yet",
       quota: quotaSummary(data.providers),
-      agents: data.agents.length ? `${data.agents.length}` : "None yet",
-      skills: data.skills.length ? `${data.skills.length}` : "None yet",
+      agents: data.agents.length ? `${data.agents.length} agent${data.agents.length === 1 ? "" : "s"}` : "None yet",
+      skills: data.skills.length ? `${data.skills.length} skill${data.skills.length === 1 ? "" : "s"}` : "None yet",
       tools: data.search.configured ? `Web search: ${SEARCH_LABELS[data.search.kind]}` : "Files, commands, web pages",
       limits: data.limits.length ? `${data.limits.length} rule${data.limits.length === 1 ? "" : "s"}` : "No limits",
       chats: "All accounts",
@@ -256,22 +345,26 @@ export function mountSettings(options: {
         : null,
       agents: data.agents.length ? h("span", { class: "ai-stack" }, ...data.agents.slice(0, 5).map((a) => agentAvatar(a.name, 22))) : null,
     };
-    const grid = h("div", { class: "ai-tiles" });
-    for (const item of PAGES) {
-      const icon = h("span", { class: "ai-tile-icon" }, iconSvg(item.icon, 20));
-      icon.style.setProperty("--tile-hue", String(item.hue));
-      grid.appendChild(
-        h(
-          "button",
-          { class: "ai-tile", type: "button", onClick: () => show(item.id) },
-          h("span", { class: "ai-tile-top" }, icon, peek[item.id] ?? null),
-          h("span", { class: "ai-tile-label" }, item.label),
-          h("span", { class: "ai-tile-value small muted" }, counts[item.id]),
-        ),
-      );
-    }
     if (!data.providers.length) body.appendChild(connectFirst());
-    body.appendChild(grid);
+    // The tiles in the menu's groups.
+    for (const group of NAV_GROUPS) {
+      const grid = h("div", { class: "ai-tiles" });
+      for (const id of group.pages) {
+        const item = PAGES.find((p) => p.id === id)!;
+        const icon = h("span", { class: "ai-tile-icon" }, iconSvg(item.icon, 20));
+        icon.style.setProperty("--tile-hue", String(item.hue));
+        grid.appendChild(
+          h(
+            "button",
+            { class: "ai-tile", type: "button", onClick: () => show(item.id) },
+            h("span", { class: "ai-tile-top" }, icon, peek[item.id] ?? null),
+            h("span", { class: "ai-tile-label" }, item.label),
+            h("span", { class: "ai-tile-value small muted" }, counts[item.id]),
+          ),
+        );
+      }
+      body.append(h("h3", { class: "ai-set-group" }, group.label), grid);
+    }
   }
 
   /** Everyone else's settings: their own pages. */
@@ -370,63 +463,293 @@ export function mountSettings(options: {
   }
 
   // ---------------------------------------------------------- providers
+  /** Providers, as 9router lists them: every provider RAST knows, by how
+   * it is reached, each a small card saying how many accounts are
+   * connected. A connected card opens its page; any other connects it. */
   function renderProviders(data: Overview): void {
     if (data.providers.some((p) => (p.accounts?.length ?? 0) > 1) || data.rotation?.mode === "round") {
       actions.appendChild(rotationControl(data.rotation ?? { mode: "fill", sticky: 1 }, "Round robin for all", (next) => saveRotation(null, next)));
     }
-    addButton("Add provider", () => pickProvider());
-    if (!data.providers.length) {
-      body.appendChild(connectFirst());
-      return;
-    }
-    const grid = h("div", { class: "ai-cards" });
-    for (const p of data.providers) {
-      const models = `${p.models.length} model${p.models.length === 1 ? "" : "s"}`;
-      const accounts = p.accounts ?? [];
-      const keyText = (icon: string, text: string, warn = false) =>
-        h("span", { class: `ai-card-key${warn ? " is-warn" : " muted"}`, title: text }, iconSvg(icon, 12), h("span", { class: "ai-card-key-text" }, text));
-      grid.appendChild(
+    const search = h("input", {
+      class: "ai-search ai-prov-search",
+      type: "search",
+      placeholder: `Search ${data.kinds.length} providers`,
+      value: providerQuery,
+      autocomplete: "off",
+    });
+    const connectedCount = data.providers.length;
+    const filters: Array<[typeof providerFilter, string, number]> = [
+      ["all", "All", data.kinds.filter((k) => k.group !== "custom").length + data.providers.filter((p) => kindOf(data, p)?.group === "custom").length],
+      ["on", "Connected", connectedCount],
+      ["off", "Not connected", data.kinds.filter((k) => k.group !== "custom" && !data.providers.some((p) => p.kind === k.id)).length],
+    ];
+    const chipEls = filters.map(([id, label, count]) =>
+      h(
+        "button",
+        {
+          class: `ai-quota-chip${providerFilter === id ? " is-on" : ""}`,
+          type: "button",
+          ariaPressed: providerFilter === id,
+          onClick: () => {
+            providerFilter = id;
+            render();
+          },
+        },
+        h("span", {}, label),
+        h("span", { class: "ai-quota-chip-count" }, String(count)),
+      ),
+    );
+    const sections = h("div", { class: "ai-prov-sections" });
+    const draw = () => {
+      const q = providerQuery.trim().toLowerCase();
+      const groups = PROVIDER_SECTIONS.map((section) => {
+        const kinds = data.kinds.filter((k) => k.group === section.id);
+        const tiles: HTMLElement[] = [];
+        for (const kind of kinds) {
+          const mine = data.providers.filter((p) => p.kind === kind.id);
+          const hit = (name: string) => !q || `${name} ${kind.label} ${kind.about} ${kind.id}`.toLowerCase().includes(q);
+          if (section.id === "custom") {
+            for (const p of mine) if (providerFilter !== "off" && hit(p.name)) tiles.push(providerTile(kind, p));
+            if (providerFilter !== "on" && hit(kind.label)) tiles.push(providerTile(kind, null));
+            continue;
+          }
+          if (mine.length) {
+            for (const p of mine) if (providerFilter !== "off" && hit(p.name)) tiles.push(providerTile(kind, p));
+          } else if (providerFilter !== "on" && hit(kind.label)) {
+            tiles.push(providerTile(kind, null));
+          }
+        }
+        // Connected ones first, as 9router sorts them.
+        tiles.sort((x, y) => Number(y.classList.contains("is-connected")) - Number(x.classList.contains("is-connected")));
+        if (!tiles.length) return null;
+        const connected = tiles.filter((t) => t.classList.contains("is-connected")).length;
+        return h(
+          "section",
+          { class: "ai-prov-section" },
+          h(
+            "div",
+            { class: "ai-prov-section-head" },
+            h("h3", {}, section.label),
+            connected ? h("span", { class: "ai-prov-count is-on" }, `${connected} connected`) : null,
+            h("span", { class: "ai-prov-about small muted" }, section.about),
+          ),
+          h("div", { class: "ai-prov-grid" }, ...tiles),
+        );
+      });
+      const shown = groups.filter((g): g is HTMLElement => g !== null);
+      sections.replaceChildren(...shown);
+      if (!shown.length) sections.appendChild(h("p", { class: "ai-set-empty muted" }, "No provider matches. Any OpenAI- or Anthropic-compatible endpoint works under Custom."));
+    };
+    search.addEventListener("input", () => {
+      providerQuery = search.value;
+      draw();
+    });
+    body.appendChild(h("div", { class: "ai-prov-toolbar" }, h("label", { class: "ai-search-wrap ai-prov-searchbox" }, iconSvg("search", 14), search), h("div", { class: "ai-quota-chips" }, ...chipEls)));
+    if (!connectedCount) body.appendChild(h("p", { class: "ai-prov-first" }, iconSvg("sparkle", 14), h("span", {}, "Connect a provider below and RAST AI is ready to chat.")));
+    body.appendChild(sections);
+    draw();
+  }
+
+  function kindOf(data: Overview, p: AdminProvider): ProviderKind | undefined {
+    return data.kinds.find((k) => k.id === p.kind);
+  }
+
+  /** One provider card: its logo, name and how many accounts are connected
+   * (a custom kind without a provider is the card that adds one). */
+  function providerTile(kind: ProviderKind, p: AdminProvider | null): HTMLElement {
+    if (!p) {
+      const custom = kind.group === "custom";
+      return h(
+        "div",
+        { class: `ai-prov-tile${custom ? " is-add" : ""}` },
         h(
-          "div",
-          { class: `ai-card${p.enabled ? "" : " is-off"}` },
+          "button",
+          { class: "ai-prov-main", type: "button", title: kind.about, onClick: () => editProvider(null, kind) },
+          h("span", { class: "ai-prov-logo" }, providerMark(kind.id, 30)),
           h(
-            "button",
-            { class: "ai-card-main", type: "button", onClick: () => editProvider(p) },
-            h(
-              "span",
-              { class: "ai-card-head" },
-              providerMark(p.kind, 34),
-              h("span", { class: "ai-card-names" }, h("span", { class: "ai-card-title" }, p.name), h("span", { class: "ai-card-sub small muted" }, p.kindLabel)),
-            ),
-            h(
-              "span",
-              { class: "ai-card-foot small" },
-              h("span", { class: `ai-pill${p.enabled ? " is-on" : ""}` }, p.enabled ? "On" : "Off"),
-              h("span", { class: "muted ai-card-count" }, models),
-              accounts.length > 1
-                ? keyText("users", `${accounts.length} accounts`)
-                : p.signsIn
-                  ? keyText("user", p.signedIn ? p.signedIn.email || "Signed in" : "Not signed in", !p.signedIn)
-                  : p.hasKey
-                    ? keyText("key", p.keyHint)
-                    : null,
-            ),
+            "span",
+            { class: "ai-prov-text" },
+            h("span", { class: "ai-prov-name" }, kind.label),
+            h("span", { class: "ai-prov-status" }, custom ? "Add an endpoint" : kind.signsIn ? "Sign in to connect" : "Not connected"),
           ),
-          h(
-            "button",
-            {
-              class: "btn btn-ghost btn-icon btn-sm ai-card-delete",
-              type: "button",
-              title: "Delete",
-              ariaLabel: `Delete ${p.name}`,
-              onClick: () => void remove("provider", p.name, `/api/ai/providers/${p.id}`),
-            },
-            iconSvg("trash", 14),
-          ),
+          h("span", { class: "ai-prov-go" }, iconSvg("plus", 14)),
         ),
       );
     }
-    body.appendChild(grid);
+    const accounts = p.accounts?.length ? p.accounts : [];
+    const count = accounts.length || 1;
+    const waiting = accounts.filter((a) => !a.paused && !a.ready).length;
+    const tone = !p.enabled ? "off" : waiting ? "warn" : "on";
+    const status = !p.enabled ? "Turned off" : waiting ? `${count - waiting} of ${count} connected` : `${count} connected`;
+    const toggle = switchControl({ label: `${p.name} on`, checked: p.enabled, onChange: (on) => void setProviderEnabled(p, on) });
+    toggle.el.classList.add("ai-account-switch", "ai-prov-switch");
+    return h(
+      "div",
+      { class: `ai-prov-tile is-connected${p.enabled ? "" : " is-off"}` },
+      h(
+        "button",
+        { class: "ai-prov-main", type: "button", title: `${p.name}: accounts and models`, onClick: () => openProvider(p.id) },
+        h("span", { class: "ai-prov-logo" }, providerMark(kind.id, 30)),
+        h(
+          "span",
+          { class: "ai-prov-text" },
+          h("span", { class: "ai-prov-name" }, p.name),
+          h("span", { class: `ai-prov-status is-${tone}` }, h("span", { class: "ai-prov-dot" }), status),
+        ),
+      ),
+      toggle.el,
+    );
+  }
+
+  function openProvider(id: string): void {
+    providerId = id;
+    show("provider");
+  }
+
+  async function setProviderEnabled(p: AdminProvider, enabled: boolean): Promise<void> {
+    try {
+      await ctx.api.put(`/api/ai/providers/${p.id}`, { kind: p.kind, name: p.name, baseUrl: p.baseUrl, models: p.models, enabled });
+      ctx.toast.success(enabled ? `${p.name} is on` : `${p.name} is off`);
+    } catch (error) {
+      ctx.toast.error(errorMessage(error));
+    }
+    await load();
+  }
+
+  /** A provider's page (9router's): its connections, then its models,
+   * then where it answers. */
+  function renderProvider(data: Overview): void {
+    const p = data.providers.find((x) => x.id === providerId);
+    const info = p ? kindOf(data, p) : undefined;
+    if (!p || !info) {
+      body.appendChild(h("p", { class: "ai-set-empty muted" }, "This provider was removed."));
+      return;
+    }
+    const toggle = switchControl({ label: p.enabled ? "On" : "Off", checked: p.enabled, onChange: (on) => void setProviderEnabled(p, on) });
+    toggle.el.classList.add("ai-prov-onoff");
+    actions.append(
+      toggle.el,
+      h("button", { class: "btn btn-sm", type: "button", onClick: () => editProvider(p) }, iconSvg("edit", 13), h("span", {}, "Edit")),
+      h(
+        "button",
+        {
+          class: "btn btn-ghost btn-icon btn-sm",
+          type: "button",
+          title: "Delete",
+          ariaLabel: `Delete ${p.name}`,
+          onClick: () =>
+            void remove("provider", p.name, `/api/ai/providers/${p.id}`).then(() => {
+              if (!overview?.providers.some((x) => x.id === p.id)) show("providers");
+            }),
+        },
+        iconSvg("trash", 14),
+      ),
+    );
+    const now = Date.now();
+    const accounts = p.accounts ?? [];
+    const refreshed = () => void load();
+    const add = h("button", { class: "btn btn-sm", type: "button" }, iconSvg("plus", 13), h("span", {}, p.signsIn ? "Sign in another" : "Add a key"));
+    add.addEventListener("click", () => {
+      if (p.signsIn) signIn(null, info, { addTo: p, onDone: refreshed });
+      else addKeyAccount(p, refreshed);
+    });
+    const connections = accounts.map((account, index) => {
+      const state = accountState(account, now, p.signsIn);
+      // The tightest limit the provider reported.
+      const top = (account.quota.windows ?? [])
+        .map((w) => ({ w, left: windowLeft(w) }))
+        .filter((x): x is { w: QuotaWindow; left: number } => x.left !== null)
+        .sort((a, b) => a.left - b.left)[0];
+      const left = top?.left ?? null;
+      const sw = switchControl({
+        label: `${account.label} answers`,
+        checked: !account.paused,
+        onChange: (on) => void setAccount(p, account, { paused: !on }),
+      });
+      sw.el.classList.add("ai-account-switch");
+      return h(
+        "div",
+        { class: `ai-conn${account.paused ? " is-off" : ""}` },
+        h(
+          "button",
+          { class: "ai-conn-main", type: "button", onClick: () => openAccount(p, info, account.id, refreshed) },
+          h("span", { class: `ai-conn-dot is-${state.tone}` }),
+          h(
+            "span",
+            { class: "ai-conn-text" },
+            h("span", { class: "ai-conn-label", title: account.label }, account.label, account.signedIn?.plan ? h("span", { class: "ai-pill" }, planLabel(account.signedIn.plan)) : null),
+            h("span", { class: "ai-conn-state small muted" }, `#${index + 1} · ${state.label}`),
+          ),
+          top && left !== null
+            ? h("span", { class: `ai-conn-quota is-${quotaTone(left)}`, title: `${top.w.name}: ${left}% left` }, `${shortWindowName(top.w.name)} ${left}% left`)
+            : null,
+          iconSvg("chevronRight", 14),
+        ),
+        sw.el,
+      );
+    });
+    const models = p.models;
+    const shownModels = models.slice(0, 24);
+    body.append(
+      h(
+        "section",
+        { class: "ai-prov-page" },
+        h(
+          "div",
+          { class: "ai-prov-hero" },
+          h("span", { class: "ai-prov-logo is-big" }, providerMark(info.id, 40)),
+          h(
+            "span",
+            { class: "ai-prov-text" },
+            h("span", { class: "ai-prov-name" }, p.name),
+            h("span", { class: "small muted" }, info.about),
+          ),
+        ),
+        h(
+          "div",
+          { class: "ai-prov-block" },
+          h("div", { class: "ai-prov-block-head" }, h("h3", {}, "Connections"), h("span", { class: "ai-prov-count" }, String(accounts.length || 1)), add),
+          accounts.length ? h("div", { class: "ai-conns" }, ...connections) : h("p", { class: "small muted" }, p.hasKey ? `Key ${p.keyHint}` : "Its key is set under Edit."),
+          accounts.length > 1
+            ? rotationControl(p.rotation ?? { mode: "fill", sticky: 1 }, "Round robin", (next) => saveRotation(p.id, next))
+            : h("p", { class: "field-hint" }, "Add another account and replies switch to it when this one reaches its limit."),
+        ),
+        h(
+          "div",
+          { class: "ai-prov-block" },
+          h(
+            "div",
+            { class: "ai-prov-block-head" },
+            h("h3", {}, "Models"),
+            h("span", { class: "ai-prov-count" }, String(models.length)),
+            h("button", { class: "btn btn-sm", type: "button", onClick: () => editProvider(p) }, iconSvg("edit", 13), h("span", {}, "Choose")),
+          ),
+          models.length
+            ? h(
+                "div",
+                { class: "ai-prov-models" },
+                ...shownModels.map((m) => h("span", { class: "ai-prov-model", title: m }, m)),
+                models.length > shownModels.length ? h("span", { class: "ai-prov-model is-more" }, `+${models.length - shownModels.length} more`) : null,
+              )
+            : h("p", { class: "small muted" }, "Choose the models people can pick."),
+        ),
+        h(
+          "div",
+          { class: "ai-prov-block" },
+          h("div", { class: "ai-prov-block-head" }, h("h3", {}, "Details")),
+          h(
+            "dl",
+            { class: "ai-prov-facts" },
+            h("dt", {}, "Kind"),
+            h("dd", {}, p.kindLabel),
+            ...(p.effectiveBaseUrl ? [h("dt", {}, "Address"), h("dd", { class: "ai-mono" }, p.effectiveBaseUrl)] : []),
+            ...(p.signsIn ? [] : [h("dt", {}, "Key"), h("dd", {}, p.hasKey ? p.keyHint : "None")]),
+            h("dt", {}, "Added"),
+            h("dd", {}, relativeTime(p.createdAt)),
+          ),
+        ),
+      ),
+    );
   }
 
   /** Step 1 of adding a provider: which one. */
@@ -1283,7 +1606,7 @@ export function mountSettings(options: {
           account.signedIn?.plan ? h("span", { class: "ai-pill" }, planLabel(account.signedIn.plan)) : null,
         ),
         windows.length
-          ? h("div", { class: "ai-quota-rows" }, ...windows.map((w) => quotaRow(w, now)))
+          ? quotaTable(windows, { now })
           : h("p", { class: "small muted" }, "Its limits show here once the provider reports them. Quota has what RAST counted."),
         h("div", { class: "ai-account-actions" }, ...buttons),
       ),
@@ -1410,23 +1733,6 @@ export function mountSettings(options: {
 
   /** One limit window, as 9router shows it: its name and what is left, a
    * bar coloured by what is left, the counts and when it resets. */
-  function quotaRow(w: QuotaWindow, now: number): HTMLElement {
-    const left = windowLeft(w);
-    const fill = h("span", { class: "ai-quota-fill" });
-    fill.style.width = `${left === null ? 0 : left}%`;
-    const counts = w.limit !== undefined ? `${formatTokens(w.used ?? 0)} / ${formatTokens(w.limit)}` : left === null ? "" : `${Math.round(100 - left)}% used`;
-    const reset = w.resetsAt ? (w.resetsAt > now ? `Resets ${resetIn(w.resetsAt - now)}` : "Reset") : "";
-    return h(
-      "div",
-      { class: `ai-quota-row is-${leftTone(left) || "none"}` },
-      h("span", { class: "ai-quota-name", title: w.name }, w.name),
-      h("span", { class: "ai-quota-left small" }, left === null ? "—" : `${Math.round(left)}% left`),
-      h("span", { class: "ai-quota-bar", role: "meter", ariaLabel: `${w.name}: ${left === null ? "unknown" : `${Math.round(left)}% left`}` }, fill),
-      h("span", { class: "ai-quota-used small muted" }, counts),
-      h("span", { class: "ai-quota-reset small muted" }, reset),
-    );
-  }
-
   /** What RAST counted in a window, as a bar against the account's limit. */
   function countedRow(bar: CountedBar, now: number, setLimit: () => void): HTMLElement {
     const fill = h("span", { class: "ai-quota-fill" });
@@ -1507,6 +1813,7 @@ export function mountSettings(options: {
       if (disposed || page !== "quota") return;
     }
     const shown = data;
+    quotaData = data;
     const scroll = body.scrollTop;
     actions.replaceChildren();
     body.replaceChildren();
@@ -1637,64 +1944,64 @@ export function mountSettings(options: {
     );
     const windows = account.quota.windows ?? [];
     const resting = account.resting && account.resting.until > now ? account.resting : null;
-    const status = h(
-      "div",
-      { class: "ai-quota-state small" },
-      h("span", { class: `ai-account-state is-${state.tone}` }, state.label),
-      resting ? h("span", { class: "muted" }, resting.reason) : null,
-      resting
-        ? h(
-            "button",
-            { class: "btn btn-sm", type: "button", onClick: () => void setAccount(provider, account, { wake: true }).then((next) => next && void renderQuota()) },
-            "Use now",
-          )
-        : null,
-    );
-    // Without limits from the provider: what RAST counted, against the
-    // limits kept in RAST, and per model.
-    const counted = windows.length
-      ? null
+    // Only what needs a look: a rest, a pause, a missing sign-in, a failed check.
+    const notice =
+      state.tone === "ok" && !account.checkError
+        ? null
+        : h(
+            "div",
+            { class: `ai-quota-notice is-${state.tone === "ok" ? "warn" : state.tone}` },
+            iconSvg(state.tone === "off" ? "pause" : "warning", 14),
+            h("span", {}, account.checkError && state.tone === "ok" ? `Could not ask ${provider.kindLabel}: ${account.checkError}` : state.label),
+            resting ? h("span", { class: "muted" }, resting.reason) : null,
+            resting
+              ? h(
+                  "button",
+                  { class: "btn btn-sm", type: "button", onClick: () => void setAccount(provider, account, { wake: true }).then((next) => next && void renderQuota()) },
+                  "Use now",
+                )
+              : null,
+          );
+    const live = liveQuota(account, now);
+    const checked = account.quota.checkedAt ? `${live ? "Live" : "Reported"} · ${relativeTime(account.quota.checkedAt)}` : "";
+    const limits = windows.length
+      ? quotaTable(windows, { now, kind: provider.kind, onChange: () => void renderQuota(quotaData ?? undefined), note: checked })
       : h(
           "div",
-          { class: "ai-quota-rows" },
-          ...countedBars(account, provider.accounts).map((bar) => countedRow(bar, now, () => void openLimits(provider.id, account, account.limits ?? {}))),
+          { class: "ai-qt" },
+          h("div", { class: "ai-qt-head" }, h("span", {}, `${provider.kindLabel} reports no limits · counted by RAST`)),
+          h(
+            "div",
+            { class: "ai-quota-rows" },
+            ...countedBars(account, provider.accounts).map((bar) => countedRow(bar, now, () => void openLimits(provider.id, account, account.limits ?? {}))),
+          ),
         );
-    const models = windows.length ? null : account.models.length ? modelBars(account) : h("p", { class: "ai-quota-quiet small muted" }, "Unused in the last 7 days");
     const totals = account.counted;
-    const foot = h(
-      "div",
-      { class: "ai-quota-foot small muted" },
-      h("span", {}, `${formatTokens(totals.hours5.tokens)} tokens in 5 h · ${formatTokens(totals.week.tokens)} in 7 days`),
-      account.checkError
-        ? h("span", { class: "ai-quota-error", title: account.checkError }, iconSvg("warning", 12), account.checkError)
-        : account.quota.checkedAt
-          ? h("span", {}, `Checked ${relativeTime(account.quota.checkedAt)}`)
-          : null,
+    const counted = h(
+      "details",
+      { class: "ai-quota-more small" },
+      h("summary", { class: "muted" }, `Counted by RAST: ${formatTokens(totals.hours5.tokens)} tokens in 5 h · ${formatTokens(totals.week.tokens)} in 7 days`),
+      account.models.length ? modelBars(account) : h("p", { class: "ai-quota-quiet muted" }, "Unused in the last 7 days"),
     );
+    const who = [account.label, count > 1 ? `#${index + 1}` : ""].filter(Boolean).join(" · ");
     return h(
       "article",
       { class: `ai-quota-card${account.paused || !provider.enabled ? " is-off" : ""}` },
       h(
         "header",
         { class: "ai-quota-head" },
-        providerMark(provider.kind, 30),
+        h("span", { class: "ai-quota-logo" }, providerMark(provider.kind, 30)),
         h(
           "span",
           { class: "ai-card-names" },
-          h("span", { class: "ai-card-title", title: account.label }, account.label),
-          h(
-            "span",
-            { class: "ai-quota-sub small muted" },
-            account.signedIn?.plan ? h("span", { class: "ai-pill" }, planLabel(account.signedIn.plan)) : null,
-            h("span", {}, count > 1 ? `#${index + 1}` : provider.kindLabel),
-          ),
+          h("span", { class: "ai-card-title" }, provider.name, account.signedIn?.plan ? h("span", { class: "ai-pill" }, planLabel(account.signedIn.plan)) : null),
+          h("span", { class: "ai-quota-sub small muted", title: account.label }, who || provider.kindLabel),
         ),
         tools,
       ),
-      status,
-      windows.length ? h("div", { class: "ai-quota-rows" }, ...windows.map((w) => quotaRow(w, now))) : counted,
-      models,
-      foot,
+      notice,
+      limits,
+      counted,
     );
   }
 
@@ -1980,34 +2287,60 @@ export function mountSettings(options: {
   // -------------------------------------------------------------- tools
   function renderTools(data: Overview): void {
     const search = data.search;
-    const items: Array<[string, string, string]> = [
-      ["folder", "Files", "List, read, find and write files in the person's home and the shared folders they can open (accounts that may use File Station)."],
-      ["monitor", "Server files", "Administrators: anything RAST's service account can read. Others: read only, never RAST's data, people's files, home folders or secrets (secret values show as [hidden])."],
-      ["terminal", "Commands", "Administrators: as root on this server, once Terminal is turned on. Others: on the server read-only, as an account without privileges and without network; nothing they run can change the server."],
-      ["external", "Web pages", "Public pages only; addresses on this server or private networks are refused."],
-      [
-        "browser",
-        "Browser",
-        data.browser?.chrome
-          ? "Chrome on this server for pages that need clicks and forms, with a screenshot of each step. Public web only; it runs boxed in as an account without privileges, once Terminal is turned on."
-          : "Opens pages, clicks and fills in forms with a screenshot of each step, once Google Chrome is installed on this server (Linux 64-bit .deb) and Terminal is turned on.",
-      ],
-      ["network", "Web search", search.configured ? `Through ${SEARCH_LABELS[search.kind]}.` : "Needs a search service, below."],
+    // Each tool: a short line, the whole story on hover.
+    const items: Array<{ icon: string; label: string; short: string; detail: string; state?: "off" | "warn" }> = [
+      {
+        icon: "folder",
+        label: "Files",
+        short: "Home and shared folders",
+        detail: "List, read, find and write files in the person's home and the shared folders they can open (accounts that may use File Station).",
+      },
+      {
+        icon: "monitor",
+        label: "Server files",
+        short: "Read the server",
+        detail: "Administrators: anything RAST's service account can read. Others: read only, never RAST's data, people's files, home folders or secrets (secret values show as [hidden]).",
+      },
+      {
+        icon: "terminal",
+        label: "Commands",
+        short: "Root for administrators",
+        detail: "Administrators: as root on this server, once Terminal is turned on. Others: on the server read-only, as an account without privileges and without network; nothing they run can change the server.",
+      },
+      { icon: "external", label: "Web pages", short: "Public pages", detail: "Public pages only; addresses on this server or private networks are refused." },
+      data.browser?.chrome
+        ? {
+            icon: "browser",
+            label: "Browser",
+            short: "Clicks and forms, with screenshots",
+            detail: "Chrome on this server for pages that need clicks and forms, with a screenshot of each step. Public web only; it runs boxed in as an account without privileges, once Terminal is turned on.",
+          }
+        : {
+            icon: "browser",
+            label: "Browser",
+            short: "Needs Google Chrome",
+            detail: "Opens pages, clicks and fills in forms with a screenshot of each step, once Google Chrome is installed on this server (Linux 64-bit .deb) and Terminal is turned on.",
+            state: "warn",
+          },
+      search.configured
+        ? { icon: "network", label: "Web search", short: `Through ${SEARCH_LABELS[search.kind]}`, detail: `Searches the web through ${SEARCH_LABELS[search.kind]}.` }
+        : { icon: "network", label: "Web search", short: "Connect a search service", detail: "Connect Brave Search, Tavily or a SearXNG server under Web search, below.", state: "off" },
     ];
     body.append(
       h(
         "div",
-        { class: "ai-tool-info" },
-        ...items.map(([icon, label, detail]) =>
+        { class: "ai-tool-grid" },
+        ...items.map((item) =>
           h(
             "div",
-            { class: "ai-tool-info-row" },
-            h("span", { class: "ai-tile-icon" }, iconSvg(icon, 18)),
-            h("span", {}, h("span", { class: "ai-row-title" }, label), h("span", { class: "ai-row-detail small muted" }, detail)),
+            { class: `ai-tool-card${item.state ? ` is-${item.state}` : ""}`, title: item.detail },
+            h("span", { class: "ai-tile-icon" }, iconSvg(item.icon, 18)),
+            h("span", { class: "ai-tool-card-text" }, h("span", { class: "ai-tool-card-name" }, item.label), h("span", { class: "small muted" }, item.short)),
           ),
         ),
       ),
-      h("p", { class: "ai-set-note small muted" }, "Every tool call shows in the chat and runs only once its owner allows it (or lets that kind run). Turn tools off per agent in Agents."),
+      h("p", { class: "ai-set-note small muted" }, "Each tool call shows in the chat and runs once its owner allows it. Agents can have fewer tools."),
+      h("h3", { class: "ai-set-subtitle" }, "Access"),
     );
     const serverAccess = switchControl({
       label: "Let people who are not administrators read the server",
@@ -2075,19 +2408,24 @@ export function mountSettings(options: {
         }
       },
     });
-    body.append(h("div", { class: "ai-set-switch" }, suggest.el));
     body.append(
-      h("h3", { class: "ai-set-subtitle" }, "Files in chats"),
+      h("h3", { class: "ai-set-subtitle" }, "Chats"),
+      h("div", { class: "ai-set-switch" }, suggest.el),
       h(
         "div",
         { class: "ai-set-row-actions ai-file-limit-row" },
-        h("label", { class: "small" }, "Largest file", largest, h("span", { class: "muted" }, "MiB")),
+        h(
+          "span",
+          { class: "ai-file-limit-text" },
+          h("span", { class: "ai-row-title" }, "Largest file in a message"),
+          h(
+            "span",
+            { class: "small muted", title: `Images, PDFs and text up to 10 MiB go to the model as they are; other and larger files go to the person's files in ${UPLOAD_FOLDER} and RAST AI works with them through its tools. RAST's own upload limit applies too.` },
+            `Small images, PDFs and text go to the model; the rest to ${UPLOAD_FOLDER}.`,
+          ),
+        ),
+        h("label", { class: "ai-file-limit-input" }, largest, h("span", { class: "muted" }, "MiB")),
         saveLargest,
-      ),
-      h(
-        "p",
-        { class: "ai-set-note small muted" },
-        `Any kind of file. Images, PDFs and text up to 10 MiB go to the model as they are; other and larger files go to the person's files in ${UPLOAD_FOLDER} and the agent works with them through its tools. RAST's own upload limit applies too.`,
       ),
     );
     const detail = search.configured

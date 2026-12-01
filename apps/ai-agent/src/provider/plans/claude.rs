@@ -133,6 +133,108 @@ pub(crate) fn catalog(base_url: &str, token: &str, _account: &str) -> Result<Vec
     parse_catalog(&body)
 }
 
+/// What the plan has left now, from Claude's own usage page
+/// (`{origin}/api/oauth/usage`, as Claude Code's `/usage` reads it): the
+/// 5-hour and weekly windows, and the weekly ones kept per model.
+pub(crate) fn usage(
+    base_url: &str,
+    token: &str,
+    now_ms: i64,
+) -> Result<Vec<super::super::limits::Window>, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    let origin = base.strip_suffix("/v1").unwrap_or(base);
+    if origin.is_empty() {
+        return Err("Claude has no address; set its base URL".into());
+    }
+    let response = agent(LIST_TIMEOUT)
+        .get(format!("{origin}/api/oauth/usage"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .header("User-Agent", user_agent())
+        .header("Accept", "application/json")
+        .call()
+        .map_err(|e| format!("cannot reach Claude: {e}"))?;
+    let status = response.status().as_u16();
+    let body = read_limited(response.into_body(), 1024 * 1024);
+    if !(200..300).contains(&status) {
+        return Err(refusal(status, &body).unwrap_or_else(|| generic_refusal(status, &body)));
+    }
+    parse_usage(&body, now_ms)
+}
+
+/// `{five_hour: {utilization, resets_at}, seven_day: {…},
+/// seven_day_<model>: {…}, limits: [{kind: "weekly_scoped", percent,
+/// resets_at, scope: {model: {display_name}}}]}`; `utilization` is the
+/// share used (0–100).
+pub(crate) fn parse_usage(
+    body: &str,
+    now_ms: i64,
+) -> Result<Vec<super::super::limits::Window>, String> {
+    use super::super::limits::{clamp_percent, reset_at, Window};
+    let value: Value = serde_json::from_str(body)
+        .map_err(|_| "Claude answered with something other than its usage".to_string())?;
+    let mut windows: Vec<Window> = Vec::new();
+    let mut push = |name: String, used: Option<f64>, resets: &Value| {
+        let Some(used) = used else { return };
+        if windows.iter().any(|w| w.name.eq_ignore_ascii_case(&name)) {
+            return;
+        }
+        windows.push(Window {
+            name,
+            used_percent: Some(clamp_percent(used)),
+            resets_at: reset_at(resets, now_ms),
+            ..Window::default()
+        });
+    };
+    for (key, name) in [("five_hour", "5 hours"), ("seven_day", "Weekly")] {
+        let w = &value[key];
+        push(name.into(), w["utilization"].as_f64(), &w["resets_at"]);
+    }
+    if let Some(object) = value.as_object() {
+        let mut scoped: Vec<(&String, &Value)> = object
+            .iter()
+            .filter(|(key, _)| key.starts_with("seven_day_"))
+            .collect();
+        scoped.sort_by(|a, b| a.0.cmp(b.0));
+        for (key, w) in scoped {
+            let model = key.trim_start_matches("seven_day_").replace('_', " ");
+            push(
+                format!("Weekly ({})", capitalized(&model)),
+                w["utilization"].as_f64(),
+                &w["resets_at"],
+            );
+        }
+    }
+    for limit in value["limits"].as_array().into_iter().flatten() {
+        if limit["kind"] != "weekly_scoped" {
+            continue;
+        }
+        let model = limit
+            .pointer("/scope/model/display_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if model.is_empty() {
+            continue;
+        }
+        push(
+            format!("Weekly ({model})"),
+            limit["percent"].as_f64(),
+            &limit["resets_at"],
+        );
+    }
+    Ok(windows)
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 /// Where the catalog lives: `?beta=true` is part of the subscription
 /// endpoint's address (the Messages API returns its own list without it).
 fn catalog_url(base_url: &str) -> String {
@@ -411,5 +513,29 @@ mod tests {
         sorted.dedup();
         assert_eq!(sorted.len(), models.len());
         assert_eq!(protocol_for("claude-sonnet-5"), Protocol::Anthropic);
+    }
+
+    /// Claude's usage page: the 5-hour and weekly windows, the weekly ones
+    /// per model (as keys or as scoped limits), each once.
+    #[test]
+    fn the_usage_page_reads_every_window() {
+        let now = 1_800_000_000_000_i64;
+        let body = r#"{"five_hour":{"utilization":87.0,"resets_at":"2027-01-15T10:00:00Z"},
+            "seven_day":{"utilization":12,"resets_at":"2027-01-20T10:00:00+00:00"},
+            "seven_day_opus":{"utilization":40,"resets_at":null},
+            "seven_day_oauth_apps":null,
+            "limits":[{"kind":"weekly_scoped","percent":5,"resets_at":"2027-01-20T10:00:00Z","scope":{"model":{"display_name":"Fable"}}},
+                      {"kind":"weekly_scoped","percent":40,"scope":{"model":{"display_name":"opus"}}}]}"#;
+        let windows = parse_usage(body, now).unwrap();
+        let names: Vec<&str> = windows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["5 hours", "Weekly", "Weekly (Opus)", "Weekly (Fable)"]
+        );
+        assert_eq!(windows[0].used_percent, Some(87.0));
+        assert!(windows[0].resets_at.is_some());
+        assert_eq!(windows[2].resets_at, None);
+        assert!(parse_usage("<html>", now).is_err());
+        assert!(parse_usage("{}", now).unwrap().is_empty());
     }
 }

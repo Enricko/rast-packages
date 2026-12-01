@@ -764,8 +764,49 @@ pub(crate) fn fetch_quota(
     Ok(parse_quota_windows(&body, now_ms))
 }
 
-fn available_models_body(
+pub(crate) fn available_models_body(
     base_url: &str,
+    token: &str,
+    account: &str,
+    identity: &[(&'static str, String)],
+) -> Result<String, String> {
+    internal_post(
+        base_url,
+        "fetchAvailableModels",
+        "the model list",
+        token,
+        account,
+        identity,
+    )
+}
+
+/// What an Antigravity account has left per pool and window, from the
+/// IDE's own quota summary (`v1internal:retrieveUserQuotaSummary`, as
+/// 9router reads it): "Gemini (5h)", "Gemini (Weekly)", "Claude & GPT (5h)", …
+pub(crate) fn fetch_quota_summary(
+    base_url: &str,
+    token: &str,
+    account: &str,
+    identity: &[(&'static str, String)],
+    now_ms: i64,
+) -> Result<Vec<super::limits::Window>, String> {
+    let body = internal_post(
+        base_url,
+        "retrieveUserQuotaSummary",
+        "the quota summary",
+        token,
+        account,
+        identity,
+    )?;
+    Ok(parse_quota_summary(&body, now_ms))
+}
+
+/// `POST {base}/v1internal:{method} {project}` with the bearer and the
+/// client's identity headers; the answer's text.
+fn internal_post(
+    base_url: &str,
+    method: &str,
+    what: &str,
     token: &str,
     account: &str,
     identity: &[(&'static str, String)],
@@ -774,8 +815,13 @@ fn available_models_body(
     if base.is_empty() {
         return Err("Google's Cloud Code has no address; set its base URL".into());
     }
-    let url = format!("{base}/v1internal:fetchAvailableModels");
-    let body = json!({"project": account}).to_string();
+    let url = format!("{base}/v1internal:{method}");
+    let body = if account.is_empty() {
+        json!({})
+    } else {
+        json!({"project": account})
+    }
+    .to_string();
     let mut request = agent(LIST_TIMEOUT)
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
@@ -794,12 +840,185 @@ fn available_models_body(
         let said = refusal(status, &text);
         let said = said.split_once("): ").map(|(_, said)| said).unwrap_or("");
         return Err(if said.is_empty() {
-            format!("Google's Cloud Code refused the model list (HTTP {status})")
+            format!("Google's Cloud Code refused {what} (HTTP {status})")
         } else {
-            format!("Google's Cloud Code refused the model list (HTTP {status}): {said}")
+            format!("Google's Cloud Code refused {what} (HTTP {status}): {said}")
         });
     }
     Ok(text)
+}
+
+/// The pool a quota summary group names (Gemini, Claude & GPT, Gemini
+/// Argon), in the order the cards show them, and the catalog family whose
+/// models draw from it.
+fn summary_family(name: &str) -> Option<(usize, &'static str, usize)> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("argon") {
+        Some((2, "Gemini Argon", 2))
+    } else if lower.contains("gemini") {
+        Some((0, "Gemini", 1))
+    } else if lower.contains("claude") || lower.contains("gpt") {
+        Some((1, "Claude & GPT", 0))
+    } else {
+        None
+    }
+}
+
+/// `{groups: [{displayName, buckets: [{window: "5h"|"weekly"|…, bucketId,
+/// displayName, remainingFraction, resetTime, disabled}]}]}` (or under
+/// `quotaSummary`): one window per pool and period, the 5-hour ones first.
+/// A disabled 5-hour bucket (the week ran out) counts as used up; a
+/// disabled weekly one is left out.
+pub(crate) fn parse_quota_summary(body: &str, now_ms: i64) -> Vec<super::limits::Window> {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let groups = value
+        .get("groups")
+        .or_else(|| value.pointer("/quotaSummary/groups"))
+        .and_then(Value::as_array);
+    // (weekly, family order) → window
+    let mut found: Vec<(bool, usize, super::limits::Window)> = Vec::new();
+    for group in groups.into_iter().flatten() {
+        let name = group["displayName"].as_str().unwrap_or_default();
+        let Some((order, family, _)) = summary_family(name) else {
+            continue;
+        };
+        for bucket in group["buckets"].as_array().into_iter().flatten() {
+            let period = bucket["window"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let text = format!(
+                "{} {}",
+                bucket["bucketId"].as_str().unwrap_or_default(),
+                bucket["displayName"].as_str().unwrap_or_default()
+            )
+            .to_ascii_lowercase();
+            let weekly = period == "weekly" || text.contains("weekly");
+            let session = period == "5h"
+                || period == "daily"
+                || text.contains("five hour")
+                || text.contains("5h")
+                || text.contains("daily");
+            if !weekly && !session {
+                continue;
+            }
+            let disabled = bucket["disabled"] == true;
+            if disabled && weekly {
+                continue;
+            }
+            let left = if disabled {
+                0.0
+            } else {
+                match bucket["remainingFraction"].as_f64() {
+                    Some(f) => f.clamp(0.0, 1.0),
+                    None => continue,
+                }
+            };
+            if found.iter().any(|(w, o, _)| *w == weekly && *o == order) {
+                continue;
+            }
+            found.push((
+                weekly,
+                order,
+                super::limits::Window {
+                    name: format!("{family} ({})", if weekly { "Weekly" } else { "5h" }),
+                    used_percent: Some(((1.0 - left) * 1000.0).round() / 10.0),
+                    resets_at: super::limits::reset_at(&bucket["resetTime"], now_ms),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    found.sort_by_key(|(weekly, order, _)| (*weekly, *order));
+    found.into_iter().map(|(_, _, w)| w).collect()
+}
+
+/// The quota summary's windows with what the model list adds: each pool's
+/// models (so a chat shows the windows of its model), the image models'
+/// own limits between the 5-hour and weekly ones, and a 5-hour window
+/// marked used up when every model of its pool is (the summary can lag).
+pub(crate) fn with_catalog(
+    mut summary: Vec<super::limits::Window>,
+    catalog: Option<&str>,
+    now_ms: i64,
+) -> Vec<super::limits::Window> {
+    let models = catalog
+        .and_then(|body| serde_json::from_str::<Value>(body).ok())
+        .and_then(|v| v.get("models").and_then(Value::as_object).cloned())
+        .unwrap_or_default();
+    let mut images = Vec::new();
+    for window in &mut summary {
+        let Some((_, _, catalog_family)) = summary_family(&window.name) else {
+            continue;
+        };
+        let mut pool: Vec<(String, f64, Option<i64>)> = Vec::new();
+        for (id, model) in &models {
+            if !usable_model(id) || hidden(model) || quota_family(id).0 != catalog_family {
+                continue;
+            }
+            // Argon has its own pool; Gemini's leaves it out.
+            if catalog_family == 1 && id.to_ascii_lowercase().contains("argon") {
+                continue;
+            }
+            let info = &model["quotaInfo"];
+            let left = info["remainingFraction"]
+                .as_f64()
+                .or_else(|| info.get("resetTime").map(|_| 0.0))
+                .unwrap_or(1.0);
+            pool.push((
+                id.clone(),
+                left,
+                super::limits::reset_at(&info["resetTime"], now_ms),
+            ));
+        }
+        pool.sort_by(|a, b| a.0.cmp(&b.0));
+        let session = window.name.ends_with("(5h)");
+        if session
+            && !pool.is_empty()
+            && pool.iter().all(|(_, left, _)| *left <= 0.0)
+            && window.used_percent.is_some_and(|u| u < 100.0)
+        {
+            window.used_percent = Some(100.0);
+            if let Some(latest) = pool.iter().filter_map(|(_, _, at)| *at).max() {
+                window.resets_at = Some(latest);
+            }
+        }
+        window.models = pool.into_iter().map(|(id, _, _)| id).collect();
+    }
+    for (id, model) in &models {
+        if !id.to_ascii_lowercase().contains("image") || hidden(model) {
+            continue;
+        }
+        let info = &model["quotaInfo"];
+        let Some(left) = info["remainingFraction"]
+            .as_f64()
+            .or_else(|| info.get("resetTime").map(|_| 0.0))
+        else {
+            continue;
+        };
+        let name = model["displayName"]
+            .as_str()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        images.push(super::limits::Window {
+            name,
+            used_percent: Some(((1.0 - left.clamp(0.0, 1.0)) * 1000.0).round() / 10.0),
+            resets_at: super::limits::reset_at(&info["resetTime"], now_ms),
+            models: vec![id.clone()],
+            ..Default::default()
+        });
+    }
+    images.sort_by(|a, b| a.name.cmp(&b.name));
+    let at = summary
+        .iter()
+        .position(|w| !w.name.ends_with("(5h)"))
+        .unwrap_or(summary.len());
+    summary.splice(at..at, images);
+    summary
 }
 
 /// The limits in a catalog: each model's `quotaInfo {remainingFraction,
@@ -1636,5 +1855,82 @@ mod tests {
         assert_eq!(windows[3].resets_at, None);
         assert!(parse_quota_windows("{}", now).is_empty());
         assert!(parse_quota_windows("not json", now).is_empty());
+    }
+
+    /// The quota summary gives each pool's 5-hour and weekly windows (5-hour
+    /// first, Gemini before Claude & GPT); a disabled 5-hour bucket is used
+    /// up, a disabled weekly one is left out. The model list adds each
+    /// pool's models and the image models' own limit between them.
+    #[test]
+    fn the_quota_summary_names_each_pool_and_window() {
+        let now = 1_800_000_000_000_i64;
+        let soon = "2027-01-15T10:00:00Z";
+        let summary = json!({"quotaSummary": {"groups": [
+            {"displayName": "Claude and GPT models", "buckets": [
+                {"window": "5h", "remainingFraction": 1, "resetTime": soon},
+                {"window": "weekly", "remainingFraction": 0.5, "resetTime": soon}
+            ]},
+            {"displayName": "Gemini models", "buckets": [
+                {"bucketId": "gemini-weekly", "remainingFraction": 0.022, "resetTime": soon},
+                {"bucketId": "gemini-5h", "disabled": true, "resetTime": soon}
+            ]},
+            {"displayName": "Gemini 4 Argon", "buckets": [
+                {"window": "weekly", "disabled": true, "remainingFraction": 1}
+            ]},
+            {"displayName": "Tab completions", "buckets": [{"window": "5h", "remainingFraction": 1}]}
+        ]}})
+        .to_string();
+        let windows = parse_quota_summary(&summary, now);
+        let names: Vec<&str> = windows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Gemini (5h)",
+                "Claude & GPT (5h)",
+                "Gemini (Weekly)",
+                "Claude & GPT (Weekly)"
+            ]
+        );
+        assert_eq!(windows[0].used_percent, Some(100.0));
+        assert_eq!(windows[1].used_percent, Some(0.0));
+        assert_eq!(windows[2].used_percent, Some(97.8));
+        assert_eq!(windows[3].used_percent, Some(50.0));
+        assert!(windows[3].resets_at.is_some());
+        assert!(parse_quota_summary("{}", now).is_empty());
+
+        let catalog = json!({"models": {
+            "gemini-3.1-pro-high": {"quotaInfo": {"remainingFraction": 0.0, "resetTime": soon}},
+            "gemini-4-argon-low": {"quotaInfo": {"remainingFraction": 0.9}},
+            "claude-sonnet-4-6": {"quotaInfo": {"remainingFraction": 0.0, "resetTime": soon}},
+            "gpt-oss-120b-medium": {"quotaInfo": {"remainingFraction": 0.4}},
+            "gemini-3.1-flash-image": {"displayName": "Gemini 3.1 Flash Image", "quotaInfo": {"remainingFraction": 0.02, "resetTime": soon}}
+        }})
+        .to_string();
+        let merged = with_catalog(windows, Some(&catalog), now);
+        let names: Vec<&str> = merged.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Gemini (5h)",
+                "Claude & GPT (5h)",
+                "Gemini 3.1 Flash Image",
+                "Gemini (Weekly)",
+                "Claude & GPT (Weekly)"
+            ]
+        );
+        assert_eq!(merged[0].models, ["gemini-3.1-pro-high"]);
+        assert_eq!(
+            merged[1].models,
+            ["claude-sonnet-4-6", "gpt-oss-120b-medium"]
+        );
+        // One Claude model still has some left: the 5-hour window stands.
+        assert_eq!(merged[1].used_percent, Some(0.0));
+        assert_eq!(merged[2].used_percent, Some(98.0));
+        assert_eq!(merged[2].models, ["gemini-3.1-flash-image"]);
+        // Without the model list, the summary alone.
+        assert_eq!(
+            with_catalog(parse_quota_summary(&summary, now), None, now).len(),
+            4
+        );
     }
 }

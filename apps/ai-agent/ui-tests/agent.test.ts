@@ -19,6 +19,12 @@ import {
   viewOfUrl,
 } from "../src/apps/agent/view";
 import {
+  countdown,
+  liveQuota,
+  quotaFigures,
+  quotaTone,
+  resetLabel,
+  shortWindowName,
   madeLabel,
   noticeLines,
   savedItem,
@@ -881,4 +887,47 @@ test("who made an agent or skill reads as a short badge", () => {
   assert.equal(madeLabel("ai", ""), "RAST AI");
   assert.equal(madeLabel("admin", "an administrator"), "");
   assert.equal(madeLabel(undefined, ""), "");
+});
+
+test("quota rows read as 9router's: tone by what is left, countdown and reset time", () => {
+  assert.equal(quotaTone(100), "good");
+  assert.equal(quotaTone(71), "good");
+  assert.equal(quotaTone(70), "mid");
+  assert.equal(quotaTone(30), "mid");
+  assert.equal(quotaTone(29.9), "low");
+  assert.equal(quotaTone(null), "none");
+
+  const minute = 60_000;
+  assert.equal(countdown(30_000), "<1m");
+  assert.equal(countdown(71 * minute), "1h 11m");
+  assert.equal(countdown((2 * 1440 + 6 * 60 + 11) * minute + 5_000), "2d 6h 11m");
+  assert.equal(countdown(45 * minute), "45m");
+
+  const now = new Date(2026, 11, 1, 1, 0).getTime();
+  assert.match(resetLabel(new Date(2026, 11, 1, 2, 24).getTime(), now), /^Today, 2:24\sAM$/u);
+  assert.match(resetLabel(new Date(2026, 11, 2, 21, 5).getTime(), now), /^Tomorrow, 9:05\sPM$/u);
+  assert.match(resetLabel(new Date(2026, 11, 3, 9, 10).getTime(), now), /^Dec 3, 9:10\sAM$/u);
+
+  const counted = quotaFigures({ name: "Requests", used: 978, limit: 1000 });
+  assert.equal(counted.used, "978 / 1,000");
+  assert.equal(Math.round((counted.left ?? 0) * 10) / 10, 2.2);
+  const share = quotaFigures({ name: "Weekly", usedPercent: 97.8 });
+  assert.equal(share.used, "97.8% used");
+  assert.equal(Math.round((share.left ?? 0) * 10) / 10, 2.2);
+  assert.deepEqual(quotaFigures({ name: "Weekly" }), { left: null, used: "" });
+
+  const windows = [{ name: "5 hours", usedPercent: 10 }];
+  assert.equal(liveQuota({ quota: { windows, checkedAt: now - 5 * minute } }, now), true);
+  assert.equal(liveQuota({ quota: { windows, checkedAt: now - 20 * minute } }, now), false);
+  assert.equal(liveQuota({ quota: { windows: [], checkedAt: now } }, now), false);
+});
+
+test("the bar under the message box names windows briefly", () => {
+  assert.equal(shortWindowName("5 hours"), "5h");
+  assert.equal(shortWindowName("Weekly"), "Week");
+  assert.equal(shortWindowName("Gemini (5h)"), "5h");
+  assert.equal(shortWindowName("Claude & GPT (Weekly)"), "Week");
+  assert.equal(shortWindowName("Weekly (Opus)"), "Week (Opus)");
+  assert.equal(shortWindowName("Gemini 3.1 Flash Image"), "Gemini 3.1 Flash Image");
+  assert.equal(shortWindowName("Daily"), "Day");
 });

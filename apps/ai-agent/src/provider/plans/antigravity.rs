@@ -150,20 +150,38 @@ pub(crate) fn catalog(base_url: &str, token: &str, account: &str) -> Result<Vec<
     )
 }
 
-/// What the account has left: the same catalog's `quotaInfo` per model.
+/// What the account has left: the IDE's quota summary (each pool's 5-hour
+/// and weekly windows) with the catalog's image models and each pool's
+/// models; when the summary cannot be read, the catalog's `quotaInfo` per
+/// model, grouped by pool.
 pub(crate) fn quota(
     base_url: &str,
     token: &str,
     account: &str,
     now_ms: i64,
 ) -> Result<Vec<super::super::limits::Window>, String> {
-    cloud_code::fetch_quota(
-        &chat_base(base_url),
-        token,
-        account,
-        &extra_headers("", "", account),
-        now_ms,
-    )
+    let base = chat_base(base_url);
+    let mut identity = extra_headers("", "", account);
+    let catalog = cloud_code::available_models_body(&base, token, account, &identity);
+    identity.push(("X-Client-Name", "antigravity".to_string()));
+    identity.push(("X-Client-Version", client_version().to_string()));
+    match cloud_code::fetch_quota_summary(&base, token, account, &identity, now_ms) {
+        Ok(summary) if !summary.is_empty() => Ok(cloud_code::with_catalog(
+            summary,
+            catalog.as_deref().ok(),
+            now_ms,
+        )),
+        _ => catalog.map(|body| cloud_code::parse_quota_windows(&body, now_ms)),
+    }
+}
+
+/// The client version in the user agent (`antigravity/cli/<version> …`).
+fn client_version() -> &'static str {
+    cloud_code::ANTIGRAVITY_USER_AGENT
+        .split_whitespace()
+        .next()
+        .and_then(|first| first.rsplit('/').next())
+        .unwrap_or("1.0.0")
 }
 
 pub(crate) fn fallback_models() -> &'static [&'static str] {

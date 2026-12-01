@@ -425,7 +425,7 @@ async fn reply(state: &Agent, runs: &Runs, run: &Arc<Active>, mut job: ReplyJob)
                 ms,
             } => {
                 retries = 0;
-                super::accounts::store_quota(&state.db, &job.account_id, &quota).await;
+                super::accounts::merge_quota(&state.db, &job.account_id, &quota).await;
                 count(state, &job, &mut tokens, usage, ms).await;
                 if let Some(title) = job.naming.take() {
                     super::naming::start(
