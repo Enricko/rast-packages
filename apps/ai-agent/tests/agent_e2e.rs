@@ -2718,13 +2718,14 @@ async fn ai_agent_tools_ask_before_acting() {
         .iter()
         .filter_map(|t| t["function"]["name"].as_str())
         .collect();
-    // Questions for the person, and their memory and chats, go with every
-    // agent.
+    // Reading skills, questions for the person, and their memory and chats,
+    // go with every agent.
     assert_eq!(
         offered,
         vec![
             "list_files",
             "read_file",
+            "skill",
             "ask",
             "memory",
             "search_chats",
