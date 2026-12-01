@@ -296,11 +296,21 @@ export interface PublicProvider {
   recommended?: { fast: string | null; strong: string | null } | null;
 }
 
+/** One of the administrators' top models for subagents, with what it is
+ * good at. */
+export interface TopRecommendation {
+  providerId: string;
+  model: string;
+  note: string;
+}
+
 /** An agent's model may name a kind of work instead of a model, as Claude
- * Code's haiku/opus/inherit: picked among the chat's provider's models. */
-export type ModelTier = "inherit" | "fast" | "strong";
+ * Code's haiku/opus/inherit: picked among the chat's provider's models; or
+ * "auto": one of the administrators' top models with quota left. */
+export type ModelTier = "auto" | "inherit" | "fast" | "strong";
 
 export const MODEL_TIERS: Array<{ id: ModelTier; label: string; hint: string }> = [
+  { id: "auto", label: "Auto", hint: "A top model with quota left" },
   { id: "inherit", label: "Same as the chat", hint: "The model of the chat that starts it" },
   { id: "fast", label: "Fast", hint: "Lookups, reading, small steps" },
   { id: "strong", label: "Strong", hint: "Hard reasoning, big changes" },
@@ -308,16 +318,18 @@ export const MODEL_TIERS: Array<{ id: ModelTier; label: string; hint: string }> 
 
 export function tierOf(model: string | null | undefined): ModelTier | null {
   const m = (model ?? "").trim().toLowerCase();
+  if (m === "auto") return "auto";
   if (m === "inherit" || m === "same") return "inherit";
   if (m === "fast" || m === "haiku") return "fast";
   if (m === "strong" || m === "opus") return "strong";
   return null;
 }
 
-/** An agent's model in a few words: "Fast model", "Chat's model",
+/** An agent's model in a few words: "Auto", "Fast model", "Chat's model",
  * "Antigravity · gemini-3-flash". */
 export function agentModelLabel(model: string, providerName: string | null): string {
   const tier = tierOf(model);
+  if (tier === "auto") return "Auto";
   if (tier === "fast") return "Fast model";
   if (tier === "strong") return "Strong model";
   if (tier === "inherit" || !model.trim()) return "Chat's model";
@@ -480,6 +492,7 @@ export interface Options {
   whatsNewSeen?: string | null;
   configured: boolean;
   providers: PublicProvider[];
+  topRecommendations?: TopRecommendation[];
   agents: PublicAgent[];
   allowance: Allowance;
   /** The largest file a message takes (absent from older servers). */
@@ -876,6 +889,7 @@ export function chatTotals(messages: Array<Pick<Message, "inputTokens" | "output
 export interface Overview {
   kinds: ProviderKind[];
   providers: AdminProvider[];
+  topRecommendations?: TopRecommendation[];
   agents: AdminAgent[];
   skills: Skill[];
   limits: LimitRule[];

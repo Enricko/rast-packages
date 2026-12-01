@@ -4,7 +4,10 @@
 //! `strong` for the hardest work, `inherit` for the chat's own model. A
 //! tier resolves among the models the chat's provider offers (the same
 //! account and plan the chat already uses), leaving out models whose limits
-//! are spent on every account that could answer.
+//! are spent on every account that could answer. Administrators may also
+//! keep top models across providers, each with what it is good at: a chat's
+//! instructions list them for `spawn_agent`, and `auto` takes one with
+//! quota left at random.
 
 use std::collections::HashMap;
 
@@ -17,6 +20,9 @@ use super::Provider;
 /// A kind of work an agent's model may name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
+    /// A top model with quota left, at random (with none: any model of the
+    /// provider with quota left).
+    Auto,
     /// The chat's own model.
     Inherit,
     /// Quick and cheap: lookups, reading, small steps.
@@ -26,10 +32,11 @@ pub enum Tier {
 }
 
 impl Tier {
-    /// A tier named by an agent's model field ("fast", "strong", "inherit";
-    /// Claude Code's "haiku" and "opus" mean the same here).
+    /// A tier named by an agent's model field ("auto", "fast", "strong",
+    /// "inherit"; Claude Code's "haiku" and "opus" mean the same here).
     pub fn parse(text: &str) -> Option<Tier> {
         match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Tier::Auto),
             "inherit" | "same" => Some(Tier::Inherit),
             "fast" | "haiku" => Some(Tier::Fast),
             "strong" | "opus" => Some(Tier::Strong),
@@ -39,10 +46,275 @@ impl Tier {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Tier::Auto => "auto",
             Tier::Inherit => "inherit",
             Tier::Fast => "fast",
             Tier::Strong => "strong",
         }
+    }
+}
+
+/// Where the administrators' top models are kept (settings).
+pub const TOP_RECOMMENDATIONS_KEY: &str = "ai.top-recommendations";
+pub const MAX_TOP_RECOMMENDATIONS: usize = 32;
+/// The longest note on a top model.
+const MAX_NOTE: usize = 160;
+
+/// A model the administrators recommend for subagents, on any provider,
+/// with what it is good at: the chat's instructions list them, the model
+/// picks one by the work, and `auto` picks one with quota left at random.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopRecommendation {
+    pub provider_id: String,
+    pub model: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// The top models as kept, in the administrators' order.
+pub async fn top_recommendations(pool: &SqlitePool) -> Vec<TopRecommendation> {
+    let Some(raw) = crate::db::get_setting(pool, TOP_RECOMMENDATIONS_KEY).await else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<TopRecommendation>>(&raw).unwrap_or_default()
+}
+
+/// Keep the top models: each names a provider and one of its models (a
+/// repeat is dropped, a note trimmed to [`MAX_NOTE`] characters).
+pub async fn set_top_recommendations(
+    pool: &SqlitePool,
+    items: Vec<TopRecommendation>,
+) -> Result<Vec<TopRecommendation>, String> {
+    if items.len() > MAX_TOP_RECOMMENDATIONS {
+        return Err(format!(
+            "there are at most {MAX_TOP_RECOMMENDATIONS} top models"
+        ));
+    }
+    let providers = super::providers(pool).await.map_err(|e| e.to_string())?;
+    let mut kept: Vec<TopRecommendation> = Vec::with_capacity(items.len());
+    for item in items {
+        let provider_id = item.provider_id.trim().to_string();
+        let model = item.model.trim().to_string();
+        if provider_id.is_empty() || model.is_empty() {
+            return Err("each top model needs a provider and a model".into());
+        }
+        let Some(provider) = providers.iter().find(|p| p.id == provider_id) else {
+            return Err("pick a provider RAST AI has".into());
+        };
+        if !offers(provider, &model) {
+            return Err(format!("{} offers no model {model:?}", provider.name));
+        }
+        if kept
+            .iter()
+            .any(|k| k.provider_id == provider_id && k.model == model)
+        {
+            continue;
+        }
+        kept.push(TopRecommendation {
+            provider_id,
+            model,
+            note: item.note.trim().chars().take(MAX_NOTE).collect(),
+        });
+    }
+    let raw = serde_json::to_string(&kept).map_err(|e| e.to_string())?;
+    crate::db::set_setting(pool, TOP_RECOMMENDATIONS_KEY, &raw)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(kept)
+}
+
+/// Whether `provider` offers `model` (a provider without a list takes any).
+fn offers(provider: &Provider, model: &str) -> bool {
+    provider.models.is_empty() || provider.models.iter().any(|m| m == model)
+}
+
+/// A top model an account may use now, with its provider's name and whether
+/// its limits are spent on every account that could answer.
+#[derive(Debug, Clone)]
+pub struct Usable {
+    pub item: TopRecommendation,
+    pub provider_name: String,
+    pub spent: bool,
+}
+
+/// The top models on `providers` (those the account may use) that their
+/// provider still offers.
+pub async fn usable_top_recommendations(pool: &SqlitePool, providers: &[Provider]) -> Vec<Usable> {
+    let stored = top_recommendations(pool).await;
+    let now = crate::db::now_ms();
+    let mut accounts: HashMap<String, Vec<Provider>> = HashMap::new();
+    let mut out = Vec::new();
+    for item in stored {
+        let Some(provider) = providers.iter().find(|p| p.id == item.provider_id) else {
+            continue;
+        };
+        if !offers(provider, &item.model) {
+            continue;
+        }
+        if !accounts.contains_key(&provider.id) {
+            let of = super::accounts::of(pool, provider)
+                .await
+                .unwrap_or_default();
+            accounts.insert(provider.id.clone(), of);
+        }
+        let spent = spent(&accounts[&provider.id], &item.model, now);
+        out.push(Usable {
+            item,
+            provider_name: provider.name.clone(),
+            spent,
+        });
+    }
+    out
+}
+
+/// The top models with quota left, for a chat's instructions:
+/// `` - `model` (Provider): note `` per line ("" when there are none).
+pub async fn top_recommendations_catalog(pool: &SqlitePool, providers: &[Provider]) -> String {
+    let lines: Vec<String> = usable_top_recommendations(pool, providers)
+        .await
+        .into_iter()
+        .filter(|u| !u.spent)
+        .map(|u| {
+            if u.item.note.is_empty() {
+                format!("- `{}` ({})", u.item.model, u.provider_name)
+            } else {
+                format!(
+                    "- `{}` ({}): {}",
+                    u.item.model, u.provider_name, u.item.note
+                )
+            }
+        })
+        .collect();
+    lines.join("\n")
+}
+
+/// One of `items` at random (fresh UUID v4 bytes as the dice).
+fn pick_random<T>(items: &[T]) -> Option<&T> {
+    if items.is_empty() {
+        return None;
+    }
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    let roll = u64::from_le_bytes(bytes[..8].try_into().unwrap_or_default());
+    items.get((roll % items.len() as u64) as usize)
+}
+
+/// Whether a model name is for other work than a chat (images, speech, …).
+fn other_work(model: &str) -> bool {
+    words(model)
+        .iter()
+        .any(|w| OTHER_WORK.iter().any(|o| w.starts_with(o)))
+}
+
+/// `provider`'s chat models whose limits are not spent.
+async fn ready_models(pool: &SqlitePool, provider: &Provider, now: i64) -> Vec<String> {
+    let accounts = super::accounts::of(pool, provider)
+        .await
+        .unwrap_or_default();
+    provider
+        .models
+        .iter()
+        .filter(|m| !other_work(m) && !spent(&accounts, m, now))
+        .cloned()
+        .collect()
+}
+
+/// Where a subagent runs: `(provider id, model)` for the `wanted` model of
+/// `spawn_agent` or the agent, among `usable` (the providers the account may
+/// use); `provider_id` is the one it would run on (the agent's, else the
+/// chat's), `fallback` the chat's model.
+/// - `auto`: a top model with quota left at random; with none, a model of
+///   `provider_id` (else of any usable provider) with quota left at random.
+/// - `fast`, `strong`, `inherit`: among `provider_id`'s models ([`resolve_id`]).
+/// - a model name: `provider_id`'s when it offers it, else the top model of
+///   that name, else any usable provider's (one with quota left first);
+///   `"<provider id>|<model>"` names both.
+pub async fn resolve_subagent_target(
+    pool: &SqlitePool,
+    usable: &[Provider],
+    provider_id: Option<&str>,
+    wanted: &str,
+    fallback: &str,
+) -> (Option<String>, String) {
+    let wanted = wanted.trim();
+    let own = || provider_id.map(str::to_string);
+    if wanted.is_empty() {
+        return (own(), fallback.to_string());
+    }
+    match Tier::parse(wanted) {
+        Some(Tier::Auto) => {
+            let tops = usable_top_recommendations(pool, usable).await;
+            let ready: Vec<&TopRecommendation> =
+                tops.iter().filter(|u| !u.spent).map(|u| &u.item).collect();
+            if let Some(top) = pick_random(&ready) {
+                return (Some(top.provider_id.clone()), top.model.clone());
+            }
+            let now = crate::db::now_ms();
+            let preferred: Vec<&Provider> =
+                match provider_id.and_then(|id| usable.iter().find(|p| p.id == id)) {
+                    Some(provider) => vec![provider],
+                    None => usable.iter().collect(),
+                };
+            let mut candidates: Vec<(String, String)> = Vec::new();
+            for provider in preferred {
+                for model in ready_models(pool, provider, now).await {
+                    candidates.push((provider.id.clone(), model));
+                }
+            }
+            return match pick_random(&candidates) {
+                Some((id, model)) => (Some(id.clone()), model.clone()),
+                None => (own(), fallback.to_string()),
+            };
+        }
+        Some(_) => return (own(), resolve_id(pool, provider_id, wanted, fallback).await),
+        None => {}
+    }
+    if let Some((id, model)) = wanted.split_once('|') {
+        let (id, model) = (id.trim(), model.trim());
+        if let Some(provider) = usable.iter().find(|p| p.id == id) {
+            if !model.is_empty() && offers(provider, model) {
+                return (Some(provider.id.clone()), model.to_string());
+            }
+        }
+    }
+    let named = |provider: &Provider| {
+        provider
+            .models
+            .iter()
+            .find(|m| m.eq_ignore_ascii_case(wanted))
+            .cloned()
+    };
+    if let Some(provider) = provider_id.and_then(|id| usable.iter().find(|p| p.id == id)) {
+        if let Some(model) = named(provider) {
+            return (Some(provider.id.clone()), model);
+        }
+    }
+    let tops = usable_top_recommendations(pool, usable).await;
+    let top = tops
+        .iter()
+        .filter(|u| u.item.model.eq_ignore_ascii_case(wanted))
+        .min_by_key(|u| u.spent);
+    if let Some(top) = top {
+        return (Some(top.item.provider_id.clone()), top.item.model.clone());
+    }
+    let now = crate::db::now_ms();
+    let mut first: Option<(String, String)> = None;
+    for provider in usable {
+        let Some(model) = named(provider) else {
+            continue;
+        };
+        let accounts = super::accounts::of(pool, provider)
+            .await
+            .unwrap_or_default();
+        if !spent(&accounts, &model, now) {
+            return (Some(provider.id.clone()), model);
+        }
+        first.get_or_insert((provider.id.clone(), model));
+    }
+    match first {
+        Some((id, model)) => (Some(id), model),
+        // A name no provider lists: the provider it would run on tries it.
+        None => (own(), wanted.to_string()),
     }
 }
 
@@ -134,7 +406,7 @@ pub fn score(model: &str, tier: Tier) -> i32 {
     let fast = weights(&words, &FAST_WORDS).max().unwrap_or(0);
     let strong: i32 = weights(&words, &STRONG_WORDS).sum();
     match tier {
-        Tier::Inherit => 0,
+        Tier::Auto | Tier::Inherit => 0,
         Tier::Fast if fast > 0 => fast * 2 - strong,
         Tier::Strong if strong > 0 => strong * 2 - fast * 2,
         _ => 0,
@@ -221,6 +493,12 @@ pub async fn resolve(
     };
     if tier == Tier::Inherit {
         return fallback.to_string();
+    }
+    if tier == Tier::Auto {
+        let ready = ready_models(pool, provider, crate::db::now_ms()).await;
+        return pick_random(&ready)
+            .cloned()
+            .unwrap_or_else(|| fallback.to_string());
     }
     let accounts = super::accounts::of(pool, provider)
         .await
@@ -409,6 +687,83 @@ mod tests {
         assert!(full_for(&all, "anything", 2_000));
     }
 
+    /// Top models: kept only when their provider offers them; `auto` takes
+    /// one with quota left, a model name stays on the agent's provider when
+    /// that offers it and goes to the provider that does otherwise.
+    #[tokio::test]
+    async fn subagents_run_on_the_top_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::connect_with(&dir.path().join("agent.db"), 2, &crate::app::MIGRATOR)
+            .await
+            .unwrap();
+        for (id, models) in [
+            ("home", r#"["shared","home-flash"]"#),
+            ("top", r#"["shared","big"]"#),
+        ] {
+            sqlx::query(
+                "INSERT INTO ai_providers (id, kind, name, models, created_at, updated_at)
+                 VALUES (?, 'ollama', ?, ?, 1, 1)",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(models)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let top = |provider: &str, model: &str| TopRecommendation {
+            provider_id: provider.into(),
+            model: model.into(),
+            note: "  coding  ".into(),
+        };
+        assert!(set_top_recommendations(&pool, vec![top("top", "missing")])
+            .await
+            .is_err());
+        let kept = set_top_recommendations(&pool, vec![top("top", "big"), top("top", "big")])
+            .await
+            .unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].note, "coding");
+
+        let usable = crate::providers(&pool).await.unwrap();
+        let target = |wanted: &'static str| {
+            let (pool, usable) = (pool.clone(), usable.clone());
+            async move {
+                resolve_subagent_target(&pool, &usable, Some("home"), wanted, "chat-model").await
+            }
+        };
+        let on = |id: &str, model: &str| (Some(id.to_string()), model.to_string());
+        assert_eq!(target("auto").await, on("top", "big"));
+        assert_eq!(target("shared").await, on("home", "shared"));
+        assert_eq!(target("BIG").await, on("top", "big"));
+        assert_eq!(target("top|shared").await, on("top", "shared"));
+        assert_eq!(target("fast").await, on("home", "home-flash"));
+        assert_eq!(target("").await, on("home", "chat-model"));
+        assert_eq!(target("unlisted").await, on("home", "unlisted"));
+        assert_eq!(
+            top_recommendations_catalog(&pool, &usable).await,
+            "- `big` (top): coding"
+        );
+
+        // The top model spent: auto takes a model of the chat's provider.
+        let full =
+            r#"{"windows":[{"name":"Weekly","usedPercent":100.0,"models":[]}],"checkedAt":1}"#;
+        sqlx::query("UPDATE ai_providers SET quota = ? WHERE id = 'top'")
+            .bind(full)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let usable = crate::providers(&pool).await.unwrap();
+        let (provider, model) =
+            resolve_subagent_target(&pool, &usable, Some("home"), "auto", "chat-model").await;
+        assert_eq!(provider.as_deref(), Some("home"));
+        assert!(
+            ["shared", "home-flash"].contains(&model.as_str()),
+            "{model}"
+        );
+        assert_eq!(top_recommendations_catalog(&pool, &usable).await, "");
+    }
+
     #[test]
     fn versions_read_from_names() {
         assert_eq!(version("gemini-3.1-pro-high"), 3.1);
@@ -417,6 +772,8 @@ mod tests {
         assert_eq!(version("gpt-4o-mini"), 4.0);
         assert_eq!(version("gpt-oss-120b-medium"), 0.0);
         assert_eq!(version("openai/gpt-5.1"), 5.1);
+        assert_eq!(Tier::parse("auto"), Some(Tier::Auto));
+        assert_eq!(Tier::parse(" AUTO "), Some(Tier::Auto));
         assert_eq!(Tier::parse(" Haiku "), Some(Tier::Fast));
         assert_eq!(Tier::parse("opus"), Some(Tier::Strong));
         assert_eq!(Tier::parse("gemini-3-flash"), None);

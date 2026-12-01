@@ -109,6 +109,7 @@ pub fn routes() -> Router<Agent> {
         .route("/api/ai/server-access", put(put_server_access))
         .route("/api/ai/file-limit", put(put_file_limit))
         .route("/api/ai/suggest-next", put(put_suggest_next))
+        .route("/api/ai/top-recommendations", put(put_top_recommendations))
         .route(
             "/api/ai/memory",
             get(get_memory).post(add_memory).delete(forget_memory),
@@ -435,6 +436,11 @@ async fn options(State(state): State<Agent>, user: AuthUser) -> AppResult<Json<V
         "whatsNewSeen": seen,
         "configured": configured > 0,
         "providers": with_recommended(&state, &providers).await,
+        "topRecommendations": ai::recommend::usable_top_recommendations(&state.db, &providers)
+            .await
+            .into_iter()
+            .map(|usable| usable.item)
+            .collect::<Vec<_>>(),
         "agents": agents,
         "allowance": ai::allowance(&state.db, user.id, &limits).await?,
         "fileLimit": ai::files::max_upload(&state.db).await,
@@ -1872,6 +1878,17 @@ async fn reply_job(
         } else {
             String::new()
         },
+        models: if available.has(tools::SPAWN_AGENT) {
+            let usable: Vec<ai::Provider> = ai::providers(&state.db)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p.enabled && limits.allows(&p.id) && p.usable_by(user.id))
+                .collect();
+            ai::recommend::top_recommendations_catalog(&state.db, &usable).await
+        } else {
+            String::new()
+        },
     };
     let mut system = ai::system_prompt(
         resolved.agent.as_ref(),
@@ -2164,7 +2181,7 @@ async fn spawn_subagent(
     Path(id): Path<String>,
     Json(body): Json<SpawnSubagentBody>,
 ) -> AppResult<Json<Value>> {
-    let conversation = owned(&state, &user, &id, true).await?;
+    let mut conversation = owned(&state, &user, &id, true).await?;
     let summary = ai::subagents::spawn(
         &state,
         &user,
@@ -2181,6 +2198,34 @@ async fn spawn_subagent(
     )
     .await
     .map_err(AppError::bad_request)?;
+    // A new chat started with a subagent (from the Agents menu, before any
+    // message) is named after its task.
+    if conversation.title.is_empty() {
+        let now = now_ms();
+        let title = ai::title_from(&summary.task);
+        let named = sqlx::query(
+            "UPDATE ai_conversations SET title = ?, updated_at = ? WHERE id = ? AND title = ''",
+        )
+        .bind(&title)
+        .bind(now)
+        .bind(&conversation.id)
+        .execute(&state.db)
+        .await;
+        match named {
+            Ok(done) if done.rows_affected() == 1 => {
+                conversation.title = title;
+                conversation.updated_at = now;
+                let running = state.ai.running(&conversation.id);
+                state.host.publish_user_and_admin(
+                    "ai.conversation",
+                    user.id,
+                    json!({ "conversation": conversation.json(Some(&user.username), running) }),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "could not name a chat after its subagent"),
+        }
+    }
     Ok(Json(json!({ "subagent": summary.json() })))
 }
 
@@ -2440,7 +2485,11 @@ pub(crate) async fn go_on_with_news(state: &Agent, conversation_id: &str) -> Res
     let last = last_message(state, conversation_id)
         .await
         .map_err(|e| e.public_message())?;
-    if !last.is_some_and(|m| m.role == "assistant" && m.status == "done") {
+    // Its last reply done, or a new chat whose first work was a subagent.
+    if !last
+        .as_ref()
+        .is_none_or(|m| m.role == "assistant" && m.status == "done")
+    {
         return Ok(false);
     }
     if ai::notices::recent(state, conversation_id).await >= ai::notices::MAX_PER_HOUR {
@@ -2920,6 +2969,7 @@ async fn admin_overview(State(state): State<Agent>, admin: AdminUser) -> AppResu
         "kinds": kinds,
         "rotation": ai::accounts::default_rotation(&state.db).await,
         "providers": providers,
+        "topRecommendations": ai::recommend::top_recommendations(&state.db).await,
         "agents": ai::agents(&state.db).await?,
         "skills": ai::skills(&state.db).await?,
         "limits": ai::limit_rules(&state.db).await?,
@@ -3038,6 +3088,38 @@ async fn put_file_limit(
     .await;
     config_changed(&state, "fileLimit");
     Ok(Json(json!({ "fileLimit": body.max_bytes })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TopRecommendationsBody {
+    items: Vec<ai::recommend::TopRecommendation>,
+}
+
+/// PUT /api/ai/top-recommendations `{items: [{providerId, model, note}]}` —
+/// the top models for subagents, across providers (see
+/// [`ai::recommend::TopRecommendation`]).
+async fn put_top_recommendations(
+    State(state): State<Agent>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<TopRecommendationsBody>,
+) -> AppResult<Json<Value>> {
+    let saved = ai::recommend::set_top_recommendations(&state.db, body.items)
+        .await
+        .map_err(AppError::bad_request)?;
+    audit_admin(
+        &state,
+        &admin.0,
+        &ip,
+        "ai.top_recommendations.update",
+        "ai_settings",
+        "topRecommendations",
+        &format!("{} models", saved.len()),
+    )
+    .await;
+    config_changed(&state, "topRecommendations");
+    Ok(Json(json!({ "topRecommendations": saved })))
 }
 
 /// What the agent remembers about an account, and its choices for it.

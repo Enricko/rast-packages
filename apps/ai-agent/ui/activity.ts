@@ -26,6 +26,7 @@ import {
   type PublicAgent,
   type PublicProvider,
   type SubagentSummary,
+  type TopRecommendation,
 } from "./model";
 import type { TabView } from "./panel";
 import { openPopover, type Popover } from "./popover";
@@ -314,6 +315,7 @@ export function openSpawnSubagentModal(
   opts: {
     agents: PublicAgent[];
     providers: PublicProvider[];
+    topRecommendations?: TopRecommendation[];
     preset?: { mode?: "main" | "temporary"; agentId?: string };
     onSubmit(payload: SpawnSubagentPayload): Promise<void>;
   },
@@ -383,11 +385,23 @@ export function openSpawnSubagentModal(
   const modelInput = h("input", {
     class: "input",
     type: "text",
-    placeholder: "Leave blank to inherit the chat/agent model",
+    placeholder: "The agent's own · auto, fast, strong or a model",
   }) as HTMLInputElement;
   modelInput.setAttribute("list", "ai-spawn-models-list");
   const datalist = h("datalist", { id: "ai-spawn-models-list" });
   const seenModels = new Set<string>();
+  for (const tier of ["auto", "fast", "strong", "inherit"]) {
+    seenModels.add(tier);
+    datalist.append(h("option", { value: tier }));
+  }
+  for (const rec of opts.topRecommendations ?? []) {
+    if (!seenModels.has(rec.model)) {
+      seenModels.add(rec.model);
+      const option = h("option", { value: rec.model });
+      option.label = rec.note ? `Top model · ${rec.note}` : "Top model";
+      datalist.append(option);
+    }
+  }
   for (const p of opts.providers) {
     for (const m of p.models) {
       if (!seenModels.has(m)) {
@@ -567,6 +581,7 @@ export interface HarnessHeader {
   setTab(tab: HarnessTab): void;
   update(state: {
     hasConversation: boolean;
+    canSpawn: boolean;
     subagents: SubagentSummary[];
     jobs: BackgroundJob[];
     mainAgents: PublicAgent[];
@@ -591,6 +606,7 @@ export function createHarnessHeader(
   let activeTab: HarnessTab = "chat";
   let state = {
     hasConversation: false,
+    canSpawn: false,
     subagents: [] as SubagentSummary[],
     jobs: [] as BackgroundJob[],
     mainAgents: [] as PublicAgent[],
@@ -655,8 +671,7 @@ export function createHarnessHeader(
 
   function renderPopoverContent(): void {
     if (!popoverBody) return;
-    const { subagents, jobs, mainAgents, readOnly, isAdmin, hasConversation } = state;
-    const canSpawn = hasConversation && !readOnly;
+    const { subagents, jobs, mainAgents, readOnly, isAdmin, canSpawn } = state;
 
     const mainRows = mainAgents.map((a) =>
       h(

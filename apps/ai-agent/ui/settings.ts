@@ -55,6 +55,7 @@ import {
   tierExamples,
   tierOf,
   type ModelTier,
+  type TopRecommendation,
   liveQuota,
   quotaTone,
   shortWindowName,
@@ -2042,6 +2043,95 @@ export function mountSettings(options: {
       }),
       "No agents yet. RAST AI makes them too when you ask for one in a chat.",
     );
+    // The top models: RAST AI picks among them for subagents by the work,
+    // and an agent set to Auto takes one with quota left.
+    const tops = data.topRecommendations ?? [];
+    body.appendChild(h("h3", { class: "ai-set-subtitle" }, "Top models"));
+    rows(
+      tops.map((item, index) => {
+        const provider = data.providers.find((p) => p.id === item.providerId);
+        return row({
+          title: item.model,
+          lead: provider ? providerMark(provider.kind, 30) : agentAvatar(item.model, 30),
+          ...(provider?.enabled ? {} : { badge: "Off" }),
+          off: !provider?.enabled,
+          detail: [provider?.name ?? "Provider removed", item.note].filter(Boolean).join(" · "),
+          onClick: () => editTopModel(data, index),
+          onDelete: () => void saveTopModels(tops.filter((_, i) => i !== index)),
+        });
+      }),
+      "None yet: subagents set to Auto take any model of the chat's provider with quota left.",
+    );
+    body.appendChild(
+      h(
+        "div",
+        { class: "ai-set-row-actions" },
+        h("button", { class: "btn btn-sm", type: "button", onClick: () => editTopModel(data, null) }, iconSvg("plus", 13), h("span", {}, "Add a top model")),
+      ),
+    );
+  }
+
+  async function saveTopModels(items: TopRecommendation[]): Promise<TopRecommendation[]> {
+    const saved = await ctx.api.put<{ topRecommendations: TopRecommendation[] }>("/api/ai/top-recommendations", { items });
+    await load();
+    return saved.topRecommendations;
+  }
+
+  /** Add a top model (`index` null) or change one: a provider, one of its
+   * models and what it is good at (RAST AI reads it to pick). */
+  function editTopModel(data: Overview, index: number | null): void {
+    const tops = data.topRecommendations ?? [];
+    const existing = index === null ? null : tops[index];
+    const choices = data.providers.filter((p) => p.enabled && p.models.length);
+    if (!choices.length) {
+      ctx.toast.warning("Connect a provider with models first.");
+      return;
+    }
+    const provider = h("select", { class: "select" });
+    for (const p of choices) provider.appendChild(h("option", { value: p.id }, p.name));
+    provider.value = existing && choices.some((p) => p.id === existing.providerId) ? existing.providerId : (choices[0]?.id ?? "");
+    const model = h("select", { class: "select" });
+    const fillModels = (keep: string) => {
+      const p = choices.find((x) => x.id === provider.value);
+      const models = p?.models ?? [];
+      const tag = (m: string) => (m === p?.recommended?.strong ? " · Best" : m === p?.recommended?.fast ? " · Fast" : "");
+      model.replaceChildren(...models.map((m) => h("option", { value: m }, `${m}${tag(m)}`)));
+      model.value = models.includes(keep) ? keep : (models[0] ?? "");
+    };
+    fillModels(existing?.model ?? "");
+    provider.addEventListener("change", () => fillModels(""));
+    const note = h("input", { class: "input", value: existing?.note ?? "", autocomplete: "off", placeholder: "Coding and reviews, quick lookups, long documents…" });
+    note.maxLength = 160;
+    const status = h("div", { class: "field-error", hidden: true });
+    modal({
+      within: ctx.root,
+      title: existing ? "Top model" : "Add a top model",
+      body: h(
+        "div",
+        { class: "ai-form" },
+        h("div", { class: "ai-form-row" }, h("label", { class: "field" }, h("span", { class: "field-label" }, "Provider"), provider), h("label", { class: "field" }, h("span", { class: "field-label" }, "Model"), model)),
+        h("label", { class: "field" }, h("span", { class: "field-label" }, "Good at"), note, h("span", { class: "field-hint" }, "RAST AI reads this to pick the model for a subagent's work.")),
+        status,
+      ),
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: () => undefined },
+        {
+          label: existing ? "Save" : "Add",
+          variant: "primary",
+          keepOpen: true,
+          onClick: async (close) => {
+            const item: TopRecommendation = { providerId: provider.value, model: model.value, note: note.value.trim() };
+            const next = index === null ? [...tops, item] : tops.map((t, i) => (i === index ? item : t));
+            try {
+              await saveTopModels(next);
+              close();
+            } catch (error) {
+              formError(status, error);
+            }
+          },
+        },
+      ],
+    });
   }
 
   /** A built-in agent: what it does, its model, on or off (administrators). */
@@ -2303,9 +2393,11 @@ export function mountSettings(options: {
     fillModels(initial === "model" ? model.trim() : "");
     provider.addEventListener("change", () => fillModels(""));
     const pick = h("div", { class: "ai-form-row ai-model-pick" }, provider, named);
+    const tops = overview?.topRecommendations?.length ?? 0;
     const options: Array<{ id: ModelTier | "model"; label: string; hint: string; example?: string }> = [
       ...MODEL_TIERS.map((t) => {
-        const example = t.id === "inherit" ? undefined : tierExamples(providers, t.id, 1)[0];
+        const example =
+          t.id === "inherit" ? undefined : t.id === "auto" ? (tops ? `${tops} top model${tops === 1 ? "" : "s"}` : undefined) : tierExamples(providers, t.id, 1)[0];
         return { id: t.id, label: t.label, hint: t.hint, example };
       }),
       { id: "model", label: "One model", hint: "Always this provider and model" },
@@ -2345,7 +2437,7 @@ export function mountSettings(options: {
         h("span", { class: "field-label" }, "Model"),
         h("div", { class: "ai-tiers" }, ...cards.map((c) => c.el)),
         pick,
-        h("span", { class: "field-hint" }, "Fast and Strong are picked among the models of the chat's provider, leaving out models whose limits are used up."),
+        h("span", { class: "field-hint" }, "Auto takes a top model with quota left. Fast and Strong pick among the chat provider's models with limits left."),
       ),
       value: () => (choice === "model" ? { providerId: provider.value || null, model: named.value } : { providerId: null, model: choice }),
     };

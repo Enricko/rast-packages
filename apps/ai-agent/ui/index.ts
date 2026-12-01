@@ -568,16 +568,26 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       });
     },
     onSpawnSubagent: (preset) => {
-      if (!current) {
-        ctx.toast.info("Send a message or open a chat first to spawn subagents.");
+      if (current?.readOnly) return;
+      // From a new chat the subagent starts the chat (named after its task).
+      if (!current && !picker.value) {
+        ctx.toast.warning("Pick an agent or a model first.");
         return;
       }
-      const targetParent = current.conversation.id;
+      const parent = current?.conversation.id ?? null;
       openSpawnSubagentModal(ctx, {
         agents: options?.agents ?? [],
         providers: options?.providers ?? [],
+        topRecommendations: options?.topRecommendations ?? [],
         preset,
         onSubmit: async (payload) => {
+          const choice = picker.value;
+          if (!parent && !choice) {
+            ctx.toast.warning("Pick an agent or a model first.");
+            return;
+          }
+          const createdFresh = !parent;
+          const targetParent = parent ?? (await startChat(choice!));
           const res = await ctx.api.post<{ subagent: SubagentSummary }>(
             `/api/ai/conversations/${encodeURIComponent(targetParent)}/subagents`,
             payload,
@@ -587,7 +597,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
             const listSubs = [...(current.subagents ?? [])];
             if (!listSubs.some((s) => s.id === res.subagent.id)) listSubs.push(res.subagent);
             current.subagents = listSubs;
-            syncActivity();
+            if (createdFresh) renderAll(false);
+            else syncActivity();
             openSubagentPanel(res.subagent);
           }
         },
@@ -736,6 +747,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     const ro = Boolean(current?.readOnly);
     harnessHeader.update({
       hasConversation: Boolean(current),
+      canSpawn: !ro && (Boolean(current) || Boolean(picker.value)),
       subagents: subs,
       jobs,
       mainAgents,
@@ -1389,6 +1401,22 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     return heard.get(id) ?? 0;
   }
 
+  /** A new chat with the picker's agent or model and the draft's effort,
+   * tools and space, opened here: its first message or subagent follows. */
+  async function startChat(choice: NonNullable<typeof picker.value>): Promise<string> {
+    const created = await ctx.api.post<{ conversation: Conversation }>("/api/ai/conversations", {
+      ...choiceBody(choice),
+      effort: draftEffort,
+      allowedTools: draftAllowed,
+      ...(draftSpace ? { groupId: draftSpace } : draftWorkspace ? { workspaceId: draftWorkspace } : {}),
+    });
+    const id = created.conversation.id;
+    conversations = [created.conversation, ...conversations.filter((c) => c.id !== id)];
+    current = { conversation: created.conversation, messages: [], seq: 0, readOnly: false, space: spaceById(created.conversation.groupId) };
+    saveWindow();
+    return id;
+  }
+
   async function send(): Promise<void> {
     const text = input.value.trim();
     if (text === "/new") {
@@ -1410,19 +1438,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     }
     sendButton.disabled = true;
     try {
-      let id = current?.conversation.id;
-      if (!id) {
-        const created = await ctx.api.post<{ conversation: Conversation }>("/api/ai/conversations", {
-          ...choiceBody(choice),
-          effort: draftEffort,
-          allowedTools: draftAllowed,
-          ...(draftSpace ? { groupId: draftSpace } : draftWorkspace ? { workspaceId: draftWorkspace } : {}),
-        });
-        id = created.conversation.id;
-        conversations = [created.conversation, ...conversations.filter((c) => c.id !== id)];
-        current = { conversation: created.conversation, messages: [], seq: 0, readOnly: false, space: spaceById(created.conversation.groupId) };
-        saveWindow();
-      }
+      const id = current?.conversation.id ?? (await startChat(choice!));
       markStarted(id);
       const sent = await ctx.api.post<{ conversation: Conversation; message: Message; reply: Message }>(
         `/api/ai/conversations/${encodeURIComponent(id)}/messages`,
@@ -1999,6 +2015,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   function drawPickFace(): void {
     modelMenu.update();
     usage.update();
+    if (!current) syncActivity();
   }
 
   /** The provider and model that answer in this chat (or would, in a new one). */

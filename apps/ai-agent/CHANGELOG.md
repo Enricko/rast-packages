@@ -7,6 +7,20 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+### Added
+- **Top models for subagents, and Auto** (`src/recommend.rs`). Administrators
+  keep top models across providers in Settings → Agents, each with what it is
+  good at (`PUT /api/ai/top-recommendations`, kept in the setting
+  `ai.top-recommendations`). Every chat with `spawn_agent` lists those the
+  account may use and has quota for, and RAST AI gives each subagent the one
+  that fits its work; `auto` (for `spawn_agent`, an agent or the spawn form)
+  takes one with quota left at random, else a model of the chat's provider
+  with quota left. A model name stays on the agent's or chat's provider when
+  that offers it and otherwise runs where it is offered.
+- **Subagents from a new chat.** The Agents menu's Run and Spawn work before
+  the first message: the chat starts with the subagent, is named after its
+  task, and goes on by itself with the results when the subagent ends.
+
 ### Fixed
 - **Antigravity offers the models the Antigravity app does.** Its list is the
   app's own model menu (`agentModelSorts` in Google's catalog: Gemini 4 Neon,

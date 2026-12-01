@@ -2131,6 +2131,8 @@ pub struct Catalog {
     /// `- **name** (by …): what it is for`, one per line.
     pub skills: String,
     pub agents: String,
+    /// The top models for subagents (see [`recommend::TopRecommendation`]).
+    pub models: String,
 }
 
 /// Who RAST AI is, for a chat without an agent of its own.
@@ -2159,12 +2161,21 @@ fn team_rules(tools: &tools::Available, catalog: &Catalog) -> String {
             "- Looking around before answering (finding files, reading code or logs, web research): \
              hand it to Explorer, several at once for separate questions.",
         );
-        rules.push(
-            "- Pick the subagent's model by the work, as Claude Code does: Explorer already runs on \
-             a fast model; give spawn_agent model \"fast\" for lookups, reading and small steps, \
-             \"strong\" for hard reasoning, tricky bugs or big changes, and leave it out to use \
-             this chat's model.",
-        );
+        if catalog.models.is_empty() {
+            rules.push(
+                "- Pick the subagent's model by the work, as Claude Code does: Explorer already runs on \
+                 a fast model; give spawn_agent model \"fast\" for lookups, reading and small steps, \
+                 \"strong\" for hard reasoning, tricky bugs or big changes, and leave it out to use \
+                 this chat's model.",
+            );
+        } else {
+            rules.push(
+                "- Pick the subagent's model by the work from the top models below: give spawn_agent \
+                 the model whose note fits the task (several subagents may use different ones), or \
+                 \"auto\" when any of them does (one with quota left, at random). \"fast\" and \
+                 \"strong\" still pick among this chat's provider's models.",
+            );
+        }
         rules.push("- Short, simple work (one command, one file, a quick answer): do it yourself.");
     }
     if tools.has(tools::SKILL) && !catalog.skills.is_empty() {
@@ -2218,6 +2229,12 @@ fn team_rules(tools: &tools::Available, catalog: &Catalog) -> String {
         out.push_str(&format!(
             "\n\n## Agents (spawn_agent with agent: its name)\n{}",
             catalog.agents
+        ));
+    }
+    if tools.has(tools::SPAWN_AGENT) && !catalog.models.is_empty() {
+        out.push_str(&format!(
+            "\n\n## Top models (spawn_agent with model: its name)\n{}",
+            catalog.models
         ));
     }
     if tools.has(tools::SKILL) && !catalog.skills.is_empty() {

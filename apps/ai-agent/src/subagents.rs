@@ -563,9 +563,21 @@ pub async fn spawn(
         )
     };
 
-    // A tier ("fast", "strong", "inherit") becomes one of the provider's models.
-    let child_model = super::recommend::resolve_id(
+    // A tier ("auto", "fast", "strong", "inherit") or a model name becomes a
+    // provider and model the account may use: the top models may be on
+    // another provider than the chat's. Unreadable limits: the chat's own.
+    let limits = super::effective_limits(state, owner).await.ok();
+    let usable: Vec<super::Provider> = super::providers(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| {
+            p.enabled && p.usable_by(owner.id) && limits.as_ref().is_some_and(|l| l.allows(&p.id))
+        })
+        .collect();
+    let (child_provider_id, child_model) = super::recommend::resolve_subagent_target(
         &state.db,
+        &usable,
         child_provider_id.as_deref(),
         &child_model,
         &chat_model,
