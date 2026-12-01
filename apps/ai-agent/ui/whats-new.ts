@@ -11,6 +11,15 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.17.2",
+    date: "2026-12-01",
+    items: [
+      "When one account reaches its limit, the next account carries on with the reply. A limit holds back only the models it covers: an Antigravity account whose Gemini pool is spent still answers with Claude.",
+      "Round robin shares the use: each step of a reply goes to the next account, so a long agent reply spreads over all your accounts. Sticky now counts requests.",
+      "Accounts come back as soon as their quota does: every quota check updates which accounts can answer, and before a reply stops RAST AI checks what the other accounts have left.",
+    ],
+  },
+  {
     version: "1.17.1",
     date: "2026-12-01",
     items: [

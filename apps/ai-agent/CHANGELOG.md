@@ -7,6 +7,8 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.17.2] - 2026-12-01
+
 ### Changed
 - **Round robin goes by request** (`src/run.rs` `take_turn`), as 9router's
   does: each step of a reply takes the account whose turn it is (Sticky now
