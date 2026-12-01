@@ -510,6 +510,27 @@ fn fake_tool_reply(body: &Value) -> String {
                 json!({"repo": "octo/hello", "branch": "fix", "folder": "/GitHub/hello", "files": ["README.md"], "message": "Fix the readme"}),
             ));
         }
+        if text.contains("save a skill") {
+            calls.push((
+                "manage_skill",
+                json!({"action": "create", "name": "Deploy site", "description": "When a site goes live", "instructions": "1. Build.\n2. Upload."}),
+            ));
+        }
+        if text.contains("use the skill") {
+            calls.push(("skill", json!({"name": "deploy site"})));
+        }
+        if text.contains("make an agent") {
+            calls.push((
+                "manage_agent",
+                json!({"action": "create", "name": "Reviewer", "description": "Reviews code changes", "system_prompt": "You review code."}),
+            ));
+        }
+        if text.contains("delegate") {
+            calls.push((
+                "spawn_agent",
+                json!({"agent": "Explorer", "name": "Scout", "task": "look around", "model": "slow"}),
+            ));
+        }
         if text.contains("ask me") {
             calls.push((
                 "ask",
@@ -6171,4 +6192,265 @@ async fn ai_group_space_is_shared_by_its_members() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn rast_ai_makes_skills_and_agents_and_goes_on_when_background_work_ends() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    server.create_user("bob", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let bob = server.login("bob", USER_PASSWORD).await;
+    for name in ["alice", "bob"] {
+        let id = server.user_id(name).await;
+        let (status, _, body) = server
+            .request(
+                "PUT",
+                &format!("/api/users/{id}/access-rules"),
+                Some(json!({"folderRules": [], "appRules": [{"appId": "agent", "rule": "allow"}]})),
+                admin.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    install_ai_agent_app(&server, &admin, None).await;
+    suggestions_off(&server, &admin).await;
+    let (addr, log) = fake_provider();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/ai/providers",
+            Some(json!({
+                "kind": "custom",
+                "name": "Local",
+                "baseUrl": format!("http://{addr}/v1"),
+                "apiKey": "sk-test-secret-1234",
+                "models": ["tools", "slow"],
+            })),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let provider_id = body["provider"]["id"].as_str().unwrap().to_string();
+    let new_chat = |session: &Session| {
+        let headers = session.headers_with_csrf();
+        let server = &server;
+        let provider_id = provider_id.clone();
+        async move {
+            let (status, _, body) = server
+                .request(
+                    "POST",
+                    "/api/ai/conversations",
+                    Some(json!({"providerId": provider_id, "model": "tools"})),
+                    headers,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["conversation"]["id"].as_str().unwrap().to_string()
+        }
+    };
+    let library = |session: &Session| {
+        let headers = session.headers();
+        let server = &server;
+        async move {
+            let (status, _, body) = server
+                .request("GET", "/api/ai/library", None, headers)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    let last_system = || {
+        let requests = log.lock().unwrap();
+        let (_, _, sent) = requests.last().unwrap();
+        sent["messages"][0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+
+    // The built-in agents are there from the start, for everyone.
+    let lib = library(&bob).await;
+    let names: Vec<&str> = lib["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["name"].as_str())
+        .collect();
+    assert_eq!(names, ["Explorer", "Worker"], "{lib}");
+    assert_eq!(lib["agents"][0]["madeBy"], "builtin");
+    assert_eq!(lib["agents"][0]["mine"], false);
+
+    // Alice's chat saves a skill, without asking: every account has it.
+    let chat = new_chat(&alice).await;
+    let reply = ai_say(&server, &alice, &chat, "save a skill for deploys").await;
+    let calls = ai_tools(&reply);
+    assert_eq!(calls[0]["name"], "manage_skill", "{reply}");
+    assert_eq!(calls[0]["status"], "done", "{reply}");
+    let saved: Value = serde_json::from_str(calls[0]["output"].as_str().unwrap()).unwrap();
+    let skill_id = saved["id"].as_str().unwrap().to_string();
+    assert_eq!(saved["command"], "/deploy-site");
+    let theirs = library(&bob).await;
+    let skill = &theirs["skills"][0];
+    assert_eq!(skill["name"], "Deploy site", "{theirs}");
+    assert_eq!(skill["madeBy"], "ai");
+    assert_eq!(skill["maker"], "alice");
+    assert_eq!(skill["mine"], false);
+    assert_eq!(library(&alice).await["skills"][0]["mine"], true);
+    let (status, _, _) = server
+        .request(
+            "PUT",
+            &format!("/api/ai/skills/{skill_id}"),
+            Some(json!({"name": "Mine now", "instructions": "x"})),
+            bob.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "only its maker or an administrator"
+    );
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            &format!("/api/ai/skills/{skill_id}"),
+            Some(json!({"name": "Deploy site", "description": "When a site goes live", "instructions": "1. Build.\n2. Upload.\n3. Check it.", "userInvocable": false})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["skill"]["userInvocable"], false);
+
+    // Bob's chat lists it and reads it when it fits.
+    let chat_bob = new_chat(&bob).await;
+    let reply = ai_say(&server, &bob, &chat_bob, "use the skill to ship").await;
+    let calls = ai_tools(&reply);
+    assert_eq!(calls[0]["name"], "skill", "{reply}");
+    assert_eq!(calls[0]["status"], "done", "{reply}");
+    assert!(
+        calls[0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("3. Check it."),
+        "{reply}"
+    );
+    let system = last_system();
+    assert!(system.contains("You are RAST AI"), "{system}");
+    assert!(
+        system.contains("- **Deploy site** (by alice): When a site goes live"),
+        "{system}"
+    );
+    assert!(
+        system.contains("- **Explorer** (by RAST AI (built in))"),
+        "{system}"
+    );
+    assert!(
+        system.contains("Long jobs go to a subagent in the background"),
+        "{system}"
+    );
+
+    // An agent of Alice's, for everyone; Bob may not delete it.
+    let reply = ai_say(&server, &alice, &chat, "make an agent for reviews").await;
+    let calls = ai_tools(&reply);
+    assert_eq!(calls[0]["name"], "manage_agent", "{reply}");
+    assert_eq!(calls[0]["status"], "done", "{reply}");
+    let saved: Value = serde_json::from_str(calls[0]["output"].as_str().unwrap()).unwrap();
+    let agent_id = saved["id"].as_str().unwrap().to_string();
+    let (status, _, _) = server
+        .request(
+            "DELETE",
+            &format!("/api/ai/agents/{agent_id}"),
+            None,
+            bob.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // A subagent in the background: the chat ends its reply at once and goes
+    // on by itself when the subagent is done.
+    let reply = ai_say(&server, &alice, &chat, "delegate a look around").await;
+    let calls = ai_tools(&reply);
+    assert_eq!(calls[0]["name"], "spawn_agent", "{reply}");
+    assert_eq!(calls[0]["status"], "done", "{reply}");
+    let mut went_on = None;
+    for _ in 0..300 {
+        let body = ai_finished(&server, &alice, &chat).await;
+        let messages = body["messages"].as_array().unwrap().clone();
+        if let Some(at) = messages
+            .iter()
+            .position(|m| m["content"][0]["notice"] == true)
+        {
+            if messages.len() > at + 1 && messages.last().unwrap()["status"] == "done" {
+                went_on = Some((messages[at].clone(), messages.last().unwrap().clone()));
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let (notice, answer) = went_on.expect("the chat went on with the subagent's news");
+    let text = notice["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("<background-update>"), "{text}");
+    assert!(text.contains("Subagent \"Scout\""), "{text}");
+    assert!(text.contains("Once upon a time"), "{text}");
+    assert_eq!(answer["role"], "assistant");
+    // Its subagent ran as Explorer: reading tools only.
+    let requests = log.lock().unwrap().clone();
+    let child = requests
+        .iter()
+        .find(|(_, _, sent)| sent["model"] == "slow")
+        .expect("the subagent asked the model");
+    let offered: Vec<&str> = child.2["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(
+        offered.contains(&"read_file") && !offered.contains(&"write_file"),
+        "{offered:?}"
+    );
+    // The next reply's instructions list the new agent.
+    assert!(requests
+        .iter()
+        .any(|(_, _, sent)| sent["messages"][0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("- **Reviewer** (by alice): Reviews code changes")));
+    assert!(child.2["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("You are Explorer"));
+
+    // A built-in agent: an administrator turns it off; it stays.
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/ai/agents/builtin-worker",
+            Some(json!({"name": "Worker", "enabled": false})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["agent"]["enabled"], false);
+    assert!(!body["agent"]["description"].as_str().unwrap().is_empty());
+    let (status, _, _) = server
+        .request(
+            "DELETE",
+            "/api/ai/agents/builtin-worker",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let names: Vec<String> = library(&bob).await["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["name"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(names, ["Explorer", "Reviewer"]);
 }
