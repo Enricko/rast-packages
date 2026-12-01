@@ -46,6 +46,11 @@ impl Quota {
     }
 }
 
+/// [`Limit::reason`] of a used-up quota (a plan's window, a key's quota).
+pub const USAGE_LIMIT: &str = "Usage limit reached";
+/// [`Limit::reason`] of a refusal for asking too often.
+pub const RATE_LIMITED: &str = "Rate limited";
+
 /// The account reached a limit: rest it (until `until` when known).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Limit {
@@ -284,9 +289,9 @@ pub fn limit(status: u16, headers: &Headers, body: &str, now_ms: i64) -> Option<
         || lower.contains("insufficient_quota")
         || lower.contains("quota")
     {
-        "Usage limit reached".to_string()
+        USAGE_LIMIT.to_string()
     } else {
-        "Rate limited".to_string()
+        RATE_LIMITED.to_string()
     };
     Some(Limit { until, reason })
 }

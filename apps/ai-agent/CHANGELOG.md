@@ -7,6 +7,26 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+### Changed
+- **Round robin goes by request** (`src/run.rs` `take_turn`), as 9router's
+  does: each step of a reply takes the account whose turn it is (Sticky now
+  counts requests), so a long agent reply's steps spread over the accounts
+  instead of running one account down.
+
+### Fixed
+- **The next account takes over when one reaches its limit.** A usage
+  limit now goes on the account's window for that model, used up until the
+  reset the provider gave (`accounts::reached`), so the account still
+  answers its other models (Antigravity's Claude pool while its Gemini pool
+  is spent); other limits rest the whole account as before. Each check of
+  an account's limits ends the rest a refusal gave (`accounts::checked`):
+  Google's "resets in" can outlast the real reset, which left accounts with
+  quota resting for days and replies ending with "All accounts reached
+  their limits". Before a reply gives up, RAST AI asks the other accounts'
+  providers what is left (`recheck_accounts`). Choosing an account counts
+  only the windows of the reply's model, and the message counts the
+  accounts that are not set aside.
+
 ## [1.17.1] - 2026-12-01
 
 ### Added

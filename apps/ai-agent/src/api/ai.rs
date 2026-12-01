@@ -1744,9 +1744,8 @@ struct Prepared {
     api_key: Option<String>,
     /// The signed-in account (ChatGPT's account id), "" none.
     account: String,
-    /// The provider's account that answers, and the accounts taken.
+    /// The provider's account that answers first.
     account_id: String,
-    tried: Vec<String>,
     limits: ai::Effective,
 }
 
@@ -1768,12 +1767,12 @@ async fn prepare(
     let limits = ai::effective_limits(state, user).await?;
     ai::check_allowance(&state.db, user.id, &limits).await?;
     // The account that answers (the provider's turn order; see ai::accounts).
-    let mut tried = Vec::new();
     let picked = ai::accounts::pick(
         &state.db,
         &state.secrets,
         &resolved.provider,
-        &mut tried,
+        &resolved.model,
+        &[],
         true,
     )
     .await?
@@ -1795,7 +1794,6 @@ async fn prepare(
         api_key,
         account,
         account_id,
-        tried,
         limits,
     })
 }
@@ -1815,7 +1813,6 @@ async fn reply_job(
         api_key,
         account,
         account_id,
-        tried,
         limits,
     } = prepared;
     let earlier: Vec<ai::Message> = ai::messages(&state.db, &conversation.id)
@@ -1982,7 +1979,7 @@ async fn reply_job(
         message_id,
         provider_id: resolved.provider.id.clone(),
         account_id,
-        tried,
+        tried: Vec::new(),
         model: resolved.model,
         request,
         tools: available,
@@ -5571,7 +5568,10 @@ async fn check_quota(state: &Agent, account: &ai::Provider) -> Result<(), String
         windows: answer.windows,
         checked_at: now_ms(),
     };
-    ai::accounts::store_quota(&state.db, &account.id, &quota).await;
+    if !quota.is_empty() {
+        ai::accounts::store_quota(&state.db, &account.id, &quota).await;
+        ai::accounts::checked(&state.db, &account.id).await;
+    }
     // Antigravity's model menu changes without notice: the account's list
     // follows it, so a chat never asks for a model Google has retired.
     if let Some(models) = answer.models {
@@ -5581,6 +5581,57 @@ async fn check_quota(state: &Agent, account: &ai::Provider) -> Result<(), String
         }
     }
     Ok(())
+}
+
+/// Before a reply gives up because every account of its provider reached a
+/// limit: ask again for the limits of its other accounts that say on demand
+/// (each at most once a minute), as a refusal's reset can outlast the real
+/// one. Whether any answered.
+pub(crate) async fn recheck_accounts(state: &Agent, provider_id: &str, skip: &[String]) -> bool {
+    let Ok(Some(provider)) = ai::provider(&state.db, provider_id).await else {
+        return false;
+    };
+    let Ok(accounts) = ai::accounts::of(&state.db, &provider).await else {
+        return false;
+    };
+    let now = now_ms();
+    let mut answered = false;
+    for account in accounts {
+        let others_plan = provider.kind.signs_in()
+            && account.pool_id.is_some()
+            && account.owner_id != provider.owner_id;
+        if skip.contains(&account.id)
+            || others_plan
+            || account.paused
+            || !can_check(&account)
+            || !account.has_credentials()
+        {
+            continue;
+        }
+        let recently = ASKED
+            .lock()
+            .ok()
+            .and_then(|asked| asked.get(&account.id).copied())
+            .is_some_and(|at| now - at < 60_000);
+        if recently {
+            continue;
+        }
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            check_quota(state, &account),
+        )
+        .await
+        {
+            Ok(Ok(())) => answered = true,
+            Ok(Err(error)) => {
+                tracing::info!(account = %account.id, %error, "an AI account's limits could not be checked");
+            }
+            Err(_) => {
+                tracing::info!(account = %account.id, "an AI account's limits took too long to check")
+            }
+        }
+    }
+    answered
 }
 
 /// For the bar under the message box: ask again for the limits of the

@@ -262,7 +262,8 @@ type FakeLog = std::sync::Arc<std::sync::Mutex<Vec<(String, String, Value)>>>;
 /// A local OpenAI-compatible provider: lists three models, streams
 /// "Ahoy there!" (with reasoning, usage and its request limits) or, for the
 /// model `slow`, four words 700 ms apart. Chat requests need the key
-/// `sk-test-secret-1234`; the key `sk-limited-0000` has used up its plan
+/// `sk-test-secret-1234` (or a second account's `sk-test-secret-5678`);
+/// the key `sk-limited-0000` has used up its plan
 /// (429, back in an hour). The model `down` is always busy (503); `flaky`
 /// is busy at its first request, breaks off with "overloaded" after "Half "
 /// at its second, and answers from its third.
@@ -358,7 +359,7 @@ fn serve_fake(mut stream: std::net::TcpStream, log: &FakeLog) {
         );
         return;
     }
-    if auth != "Bearer sk-test-secret-1234" {
+    if auth != "Bearer sk-test-secret-1234" && auth != "Bearer sk-test-secret-5678" {
         let json = r#"{"error":{"message":"Invalid API key"}}"#;
         let _ = write!(
             stream,
@@ -1708,7 +1709,7 @@ async fn ai_provider_accounts_take_over_at_their_limits() {
             Some(json!({
                 "name": "Pool",
                 "baseUrl": base_url,
-                "models": ["fake-1"],
+                "models": ["fake-1", "tools"],
                 "rotation": {"mode": "round", "sticky": 1},
             })),
             admin.headers_with_csrf(),
@@ -1770,6 +1771,49 @@ async fn ai_provider_accounts_take_over_at_their_limits() {
         body["providers"][0]["accounts"][0]["counted"]["hours5"]["calls"], 5,
         "{body}"
     );
+
+    // Round robin goes by request: a reply's steps take turns too.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            &format!("/api/ai/providers/{provider_id}/accounts"),
+            Some(json!({"apiKey": "sk-test-secret-5678"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let third = body["provider"]["accounts"][2]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, _, body) = server
+        .request(
+            "POST",
+            "/api/ai/conversations",
+            Some(json!({"providerId": provider_id, "model": "tools", "allowedTools": ["list_files"]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    let steps_chat = body["conversation"]["id"].as_str().unwrap().to_string();
+    let before = log.lock().unwrap().len();
+    let reply = ai_say(&server, &admin, &steps_chat, "list my files").await;
+    assert_eq!(reply["status"], "done", "{reply}");
+    let step_keys: Vec<String> = log.lock().unwrap()[before..]
+        .iter()
+        .filter(|(line, _, body)| line.starts_with("POST") && body.get("tools").is_some())
+        .map(|(_, auth, _)| auth.clone())
+        .collect();
+    assert_eq!(step_keys.len(), 2, "{step_keys:?}");
+    assert_ne!(step_keys[0], step_keys[1], "{step_keys:?}");
+    let (status, _, body) = server
+        .request(
+            "DELETE",
+            &format!("/api/ai/providers/{provider_id}/accounts/{third}"),
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 
     // Removing the first account: the other's key takes its place.
     let (status, _, body) = server

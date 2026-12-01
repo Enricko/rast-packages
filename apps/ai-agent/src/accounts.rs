@@ -1,14 +1,19 @@
 //! One provider, several accounts (RAST AI settings → Providers).
 //!
 //! An account is a provider row whose `pool_id` names its provider; the
-//! provider row is its own first account. Each reply takes one account by
+//! provider row is its own first account. The account that answers goes by
 //! the provider's [`Rotation`]: **fill first** uses the first account that
 //! can answer and moves on when it reaches a limit; **round robin** takes
-//! the accounts in turn (`sticky` replies each), so they run down together.
-//! An account whose answer says it reached a limit rests until the reset the
-//! provider gave (else [`REST_WITHOUT_RESET_MS`]) and the reply goes on with
-//! the next account ([`super::run`]). Each answer's reported limits are kept
-//! with the account for the quota page.
+//! the accounts in turn for each request, a reply's steps too (`sticky`
+//! requests each, as 9router does), so they run down together.
+//! An account can answer a model while it is not resting and none of its
+//! limit windows covering the model is used up. When an answer says it
+//! reached a usage limit, the window for that model is marked used up until
+//! the reset the provider gave (Antigravity's Claude pool still answers while
+//! its Gemini pool is spent); other limits rest the whole account (without a
+//! reset: [`REST_WITHOUT_RESET_MS`]). The reply goes on with the next account
+//! ([`super::run`]). A check of an account's limits replaces what a refusal
+//! said, since the provider's own figures are the newer word.
 
 use std::{
     collections::HashMap,
@@ -19,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use super::{
-    provider::limits::{Limit, Quota},
+    provider::limits::{Limit, Quota, Window, RATE_LIMITED, USAGE_LIMIT},
     provider_from_row, Provider,
 };
 use crate::{
@@ -30,7 +35,7 @@ use crate::{
 
 /// How long an account rests after a limit the provider gave no reset for.
 pub const REST_WITHOUT_RESET_MS: i64 = 60_000;
-/// Replies in a row on one account, at most (round robin).
+/// Requests in a row on one account, at most (round robin).
 pub const MAX_STICKY: u32 = 100;
 /// Accounts per provider, at most.
 pub const MAX_ACCOUNTS: usize = 50;
@@ -53,7 +58,7 @@ pub enum Mode {
 pub struct Rotation {
     #[serde(default)]
     pub mode: Mode,
-    /// Replies in a row on one account before the next takes its turn.
+    /// Requests in a row on one account before the next takes its turn.
     #[serde(default = "one")]
     pub sticky: u32,
 }
@@ -134,6 +139,43 @@ pub fn ready(account: &Provider, now: i64) -> bool {
     usable(account) && account.resting_until.is_none_or(|until| until <= now)
 }
 
+/// Whether `account` can answer `model` now: [`ready`], and no limit window
+/// covering the model is used up.
+pub fn ready_for(account: &Provider, model: &str, now: i64) -> bool {
+    ready(account, now) && !full_for(&account.quota, model, now)
+}
+
+/// Whether a limit window covering `model` is used up until it resets.
+pub fn full_for(quota: &Quota, model: &str, now: i64) -> bool {
+    full_until(quota, model, now).is_some()
+}
+
+/// Until when a used-up window covering `model` lasts (the latest; a
+/// window without a reset time: `i64::MAX`).
+fn full_until(quota: &Quota, model: &str, now: i64) -> Option<i64> {
+    quota
+        .windows
+        .iter()
+        .filter(|w| covers(w, model))
+        .filter(|w| {
+            w.used_percent.is_some_and(|p| p >= 100.0)
+                || matches!((w.used, w.limit), (Some(used), Some(limit)) if limit > 0 && used >= limit)
+        })
+        .map(|w| w.resets_at.unwrap_or(i64::MAX))
+        .filter(|&at| at > now)
+        .max()
+}
+
+fn covers(window: &Window, model: &str) -> bool {
+    window.models.is_empty() || window.models.iter().any(|m| m == model)
+}
+
+/// When `account` can answer `model` again (`now` when it can).
+fn back_at(account: &Provider, model: &str, now: i64) -> i64 {
+    let rest = account.resting_until.filter(|&t| t > now).unwrap_or(now);
+    full_until(&account.quota, model, now).map_or(rest, |full| full.max(rest))
+}
+
 fn usable(account: &Provider) -> bool {
     !account.paused && account.has_credentials()
 }
@@ -143,18 +185,23 @@ fn usable(account: &Provider) -> bool {
 static TURNS: LazyLock<Mutex<HashMap<String, (String, u32)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// The account for the next reply, among the accounts not in `tried`.
-/// With `or_resting`, when every account rests the one back soonest tries
-/// anyway (its provider then says how long the limit lasts).
+/// The account for the next request on `model`, among the accounts not in
+/// `skip`. With `or_resting`, when none can answer the model the one back
+/// soonest tries anyway (its provider then says how long the limit lasts).
 pub fn choose(
     provider: &Provider,
     accounts: &[Provider],
+    model: &str,
     now: i64,
-    tried: &[String],
+    skip: &[String],
     or_resting: bool,
 ) -> Option<Provider> {
-    let open: Vec<&Provider> = accounts.iter().filter(|a| !tried.contains(&a.id)).collect();
-    let ready: Vec<&Provider> = open.iter().copied().filter(|a| ready(a, now)).collect();
+    let open: Vec<&Provider> = accounts.iter().filter(|a| !skip.contains(&a.id)).collect();
+    let ready: Vec<&Provider> = open
+        .iter()
+        .copied()
+        .filter(|a| ready_for(a, model, now))
+        .collect();
     if ready.is_empty() {
         if !or_resting {
             return None;
@@ -162,7 +209,7 @@ pub fn choose(
         return open
             .into_iter()
             .filter(|a| usable(a))
-            .min_by_key(|a| a.resting_until.unwrap_or(0))
+            .min_by_key(|a| back_at(a, model, now))
             .cloned();
     }
     let chosen = match provider.rotation.mode {
@@ -203,15 +250,17 @@ pub struct Picked {
     pub account_ref: String,
 }
 
-/// The account a reply on `provider` uses, with its credentials. An account
-/// whose sign-in cannot be refreshed is skipped for this reply. `tried`
-/// grows with each account taken. Without `or_resting`, only accounts that
-/// are not resting (to go on after a limit).
+/// The account a request on `provider` for `model` uses, with its
+/// credentials, leaving out the accounts in `skip` (those that reached a
+/// limit in this reply). An account whose sign-in cannot be refreshed is
+/// passed over. Without `or_resting`, only accounts that can answer the
+/// model now (to go on after a limit, or round robin's next turn).
 pub async fn pick(
     pool: &SqlitePool,
     secrets: &Secrets,
     provider: &Provider,
-    tried: &mut Vec<String>,
+    model: &str,
+    skip: &[String],
     or_resting: bool,
 ) -> AppResult<Option<Picked>> {
     let mut accounts = of(pool, provider).await?;
@@ -219,18 +268,20 @@ pub async fn pick(
     if provider.kind.signs_in() {
         accounts.retain(|a| a.pool_id.is_none() || a.owner_id == provider.owner_id);
     }
+    let mut passed: Vec<String> = skip.to_vec();
     let mut failed: Option<AppError> = None;
     loop {
-        let Some(account) = choose(provider, &accounts, now_ms(), tried, or_resting) else {
+        let Some(account) = choose(provider, &accounts, model, now_ms(), &passed, or_resting)
+        else {
             if let Some(error) = failed {
                 return Err(error);
             }
-            if or_resting && tried.is_empty() {
+            if or_resting && passed.is_empty() {
                 return Err(none_usable(provider, &accounts));
             }
             return Ok(None);
         };
-        tried.push(account.id.clone());
+        passed.push(account.id.clone());
         let credentials = if account.kind.signs_in() {
             super::signed_in_token(pool, secrets, &account)
                 .await
@@ -274,13 +325,74 @@ fn none_usable(provider: &Provider, accounts: &[Provider]) -> AppError {
     }
 }
 
-/// When the next of `accounts` is back (ms), for messages.
-pub fn back_soonest(accounts: &[Provider], now: i64) -> Option<i64> {
+/// When the next of `accounts` can answer `model` again (ms), for messages.
+pub fn back_soonest(accounts: &[Provider], model: &str, now: i64) -> Option<i64> {
     accounts
         .iter()
         .filter(|a| usable(a))
-        .filter_map(|a| a.resting_until.filter(|&t| t > now))
+        .map(|a| back_at(a, model, now))
+        .filter(|&t| t > now)
         .min()
+}
+
+/// The account reached `limit` answering `model`. A usage limit with a
+/// reset goes on the account's window for the model whose reset is nearest
+/// it, marked used up until then, so its other models still answer and the
+/// next check of its limits says what is left; any other limit (or an
+/// account without such a window) rests the whole account. Until when.
+pub async fn reached(pool: &SqlitePool, id: &str, model: &str, limit: &Limit, now: i64) -> i64 {
+    if let Some(until) = limit
+        .until
+        .filter(|&t| t > now && limit.reason == USAGE_LIMIT)
+    {
+        let mut quota: Quota =
+            sqlx::query_scalar::<_, String>("SELECT quota FROM ai_providers WHERE id = ?")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default();
+        let nearest = quota
+            .windows
+            .iter_mut()
+            .filter(|w| covers(w, model))
+            .min_by_key(|w| w.resets_at.map_or(i64::MAX, |at| (at - until).abs()));
+        if let Some(window) = nearest {
+            window.used_percent = Some(100.0);
+            if let Some(total) = window.limit {
+                window.used = Some(total);
+            }
+            window.resets_at = Some(until);
+            store_quota(pool, id, &quota).await;
+            note_seen(pool, id, until, now).await;
+            return until;
+        }
+    }
+    rest(pool, id, limit, now).await
+}
+
+/// After a check of the account's limits: a rest a refusal gave ends, as
+/// the provider's figures now say what is used up (a limit RAST keeps, or
+/// an account out of credits, stays).
+pub async fn checked(pool: &SqlitePool, id: &str) {
+    let woken = sqlx::query(
+        "UPDATE ai_providers SET resting_until = NULL, resting_reason = ''
+         WHERE id = ? AND resting_until IS NOT NULL AND resting_reason IN (?, ?)",
+    )
+    .bind(id)
+    .bind(USAGE_LIMIT)
+    .bind(RATE_LIMITED)
+    .execute(pool)
+    .await;
+    match woken {
+        Ok(done) if done.rows_affected() > 0 => {
+            tracing::info!(account = %id, "an AI account's rest ended with a check of its limits");
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "could not end an AI account's rest"),
+    }
 }
 
 /// Rest an account after a limit; returns until when.
@@ -735,31 +847,42 @@ mod tests {
             account("c", Some("p")),
         ];
         assert_eq!(
-            choose(&provider, &accounts, 10, &[], false).unwrap().id,
+            choose(&provider, &accounts, "m", 10, &[], false)
+                .unwrap()
+                .id,
             "p"
         );
         accounts[0].resting_until = Some(100);
         assert_eq!(
-            choose(&provider, &accounts, 10, &[], false).unwrap().id,
+            choose(&provider, &accounts, "m", 10, &[], false)
+                .unwrap()
+                .id,
             "b"
         );
         // Back after its rest.
         assert_eq!(
-            choose(&provider, &accounts, 100, &[], false).unwrap().id,
+            choose(&provider, &accounts, "m", 100, &[], false)
+                .unwrap()
+                .id,
             "p"
         );
         // Set aside, or already tried in this reply.
         accounts[1].paused = true;
         assert_eq!(
-            choose(&provider, &accounts, 10, &[], false).unwrap().id,
+            choose(&provider, &accounts, "m", 10, &[], false)
+                .unwrap()
+                .id,
             "c"
         );
-        assert!(choose(&provider, &accounts, 10, &["c".into()], false).is_none());
+        assert!(choose(&provider, &accounts, "m", 10, &["c".into()], false).is_none());
         // Every account rests: the one back soonest tries anyway.
         accounts[2].resting_until = Some(50);
-        assert!(choose(&provider, &accounts, 10, &[], false).is_none());
-        assert_eq!(choose(&provider, &accounts, 10, &[], true).unwrap().id, "c");
-        assert_eq!(back_soonest(&accounts, 10), Some(50));
+        assert!(choose(&provider, &accounts, "m", 10, &[], false).is_none());
+        assert_eq!(
+            choose(&provider, &accounts, "m", 10, &[], true).unwrap().id,
+            "c"
+        );
+        assert_eq!(back_soonest(&accounts, "m", 10), Some(50));
     }
 
     #[test]
@@ -774,10 +897,10 @@ mod tests {
             account("rr-b", Some("rr")),
             account("rr-c", Some("rr")),
         ];
-        let turns = ids((0..4).map(|_| choose(&provider, &accounts, 10, &[], false)));
+        let turns = ids((0..4).map(|_| choose(&provider, &accounts, "m", 10, &[], false)));
         assert_eq!(turns, ["rr", "rr-b", "rr-c", "rr"]);
         accounts[1].resting_until = Some(100);
-        let turns = ids((0..3).map(|_| choose(&provider, &accounts, 10, &[], false)));
+        let turns = ids((0..3).map(|_| choose(&provider, &accounts, "m", 10, &[], false)));
         assert_eq!(turns, ["rr-c", "rr", "rr-c"]);
 
         let mut sticky = account("st", None);
@@ -786,8 +909,105 @@ mod tests {
             sticky: 2,
         };
         let accounts = vec![sticky.clone(), account("st-b", Some("st"))];
-        let turns = ids((0..5).map(|_| choose(&sticky, &accounts, 10, &[], false)));
+        let turns = ids((0..5).map(|_| choose(&sticky, &accounts, "m", 10, &[], false)));
         assert_eq!(turns, ["st", "st", "st-b", "st-b", "st"]);
+    }
+
+    /// A used-up window leaves the account out for its models only, and the
+    /// soonest back counts the window's reset.
+    #[test]
+    fn a_spent_model_pool_leaves_the_others_answering() {
+        let provider = account("ag", None);
+        let mut accounts = vec![provider.clone(), account("ag-b", Some("ag"))];
+        accounts[0].quota = Quota {
+            windows: vec![Window {
+                name: "Gemini (5h)".into(),
+                used_percent: Some(100.0),
+                used: None,
+                limit: None,
+                resets_at: Some(500),
+                models: vec!["gemini".into()],
+            }],
+            checked_at: 1,
+        };
+        let pick = |accounts: &[Provider], model: &str, now: i64| {
+            choose(&provider, accounts, model, now, &[], false).map(|a| a.id)
+        };
+        assert_eq!(pick(&accounts, "gemini", 10).as_deref(), Some("ag-b"));
+        assert_eq!(pick(&accounts, "claude", 10).as_deref(), Some("ag"));
+        assert_eq!(pick(&accounts, "gemini", 500).as_deref(), Some("ag"));
+        accounts[1].resting_until = Some(300);
+        assert_eq!(pick(&accounts, "gemini", 10), None);
+        assert_eq!(back_soonest(&accounts, "gemini", 10), Some(300));
+        assert_eq!(
+            choose(&provider, &accounts, "gemini", 10, &[], true).map(|a| a.id),
+            Some("ag-b".into())
+        );
+    }
+
+    /// A usage limit marks the model's window nearest its reset; a rate
+    /// limit rests the account; a check of the limits ends a refusal's rest.
+    #[tokio::test]
+    async fn limits_go_on_the_model_window_and_checks_end_rests() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::connect_with(&dir.path().join("agent.db"), 2, &crate::app::MIGRATOR)
+            .await
+            .unwrap();
+        let quota = r#"{"windows":[
+            {"name":"Gemini (5h)","usedPercent":40.0,"resetsAt":20000,"models":["gemini"]},
+            {"name":"Gemini (Weekly)","usedPercent":10.0,"resetsAt":900000,"models":["gemini"]},
+            {"name":"Claude (5h)","usedPercent":0.0,"models":["claude"]}],"checkedAt":1}"#;
+        sqlx::query(
+            "INSERT INTO ai_providers (id, kind, name, quota, sign_in, created_at, updated_at)
+             VALUES ('a', 'antigravity', 'A', ?, 'sealed', 1, 1)",
+        )
+        .bind(quota)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let usage = |until| Limit {
+            until: Some(until),
+            reason: USAGE_LIMIT.into(),
+        };
+        assert_eq!(
+            reached(&pool, "a", "gemini", &usage(21_000), 1_000).await,
+            21_000
+        );
+        let row = super::super::provider(&pool, "a").await.unwrap().unwrap();
+        assert_eq!(row.resting_until, None);
+        let five = &row.quota.windows[0];
+        assert_eq!(
+            (five.used_percent, five.resets_at),
+            (Some(100.0), Some(21_000))
+        );
+        assert_eq!(row.quota.windows[1].used_percent, Some(10.0));
+        assert!(!ready_for(&row, "gemini", 2_000));
+        assert!(ready_for(&row, "claude", 2_000));
+
+        // A model no window covers, or a rate limit: the account rests.
+        reached(&pool, "a", "other", &usage(30_000), 1_000).await;
+        let row = super::super::provider(&pool, "a").await.unwrap().unwrap();
+        assert_eq!(row.resting_until, Some(30_000));
+        checked(&pool, "a").await;
+        let row = super::super::provider(&pool, "a").await.unwrap().unwrap();
+        assert_eq!(row.resting_until, None);
+        let rate = Limit {
+            until: Some(5_000),
+            reason: RATE_LIMITED.into(),
+        };
+        reached(&pool, "a", "gemini", &rate, 1_000).await;
+        let row = super::super::provider(&pool, "a").await.unwrap().unwrap();
+        assert_eq!(row.resting_reason, RATE_LIMITED);
+        // A limit RAST keeps stays after a check.
+        sqlx::query(
+            "UPDATE ai_providers SET resting_reason = 'Reached the 5-hour limit set in RAST'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        checked(&pool, "a").await;
+        let row = super::super::provider(&pool, "a").await.unwrap().unwrap();
+        assert_eq!(row.resting_until, Some(5_000));
     }
 
     #[test]

@@ -259,9 +259,11 @@ pub struct ReplyJob {
     pub message_id: i64,
     pub provider_id: String,
     /// The provider's account answering (the provider itself, or one of
-    /// its other accounts); another takes over when it reaches a limit.
+    /// its other accounts); another takes over when it reaches a limit, and
+    /// with round robin for each step.
     pub account_id: String,
-    /// Accounts taken in this reply so far.
+    /// Accounts that reached a limit in this reply (left out of its next
+    /// steps).
     pub tried: Vec<String>,
     pub model: String,
     /// Its messages: the conversation before this reply.
@@ -335,7 +337,13 @@ async fn reply(state: &Agent, runs: &Runs, run: &Arc<Active>, mut job: ReplyJob)
     let mut pictures_on = super::context::sees_images(&job.model);
     // Tries again since the last step that worked.
     let mut retries = 0u32;
+    // The account for the first step was just picked (and after a limit,
+    // the next one): round robin's turn goes on from the step after.
+    let mut account_picked = true;
     let end = loop {
+        if !std::mem::take(&mut account_picked) {
+            take_turn(state, &mut job).await;
+        }
         if !run_allowed_tools(state, run, &job, tokens).await || run.cancelled() {
             break End::Stopped;
         }
@@ -383,10 +391,26 @@ async fn reply(state: &Agent, runs: &Runs, run: &Arc<Active>, mut job: ReplyJob)
             }
             Step::Failed { error, wrote } if error.limit.is_some() => {
                 let limit = error.limit.clone().unwrap_or_else(|| unreachable!());
-                let until =
-                    super::accounts::rest(&state.db, &job.account_id, &limit, now_ms()).await;
-                if !wrote && next_account(state, &mut job).await {
-                    tracing::info!(provider = %job.provider_id, account = %job.account_id, reason = %limit.reason, "AI account reached a limit; the next account answers");
+                let limited_account = job.account_id.clone();
+                let until = super::accounts::reached(
+                    &state.db,
+                    &limited_account,
+                    &job.model,
+                    &limit,
+                    now_ms(),
+                )
+                .await;
+                job.tried.push(limited_account.clone());
+                // With every other account out too, ask the providers that
+                // say what is left: a refusal's reset can outlast the real one.
+                if !wrote
+                    && (next_account(state, &mut job).await
+                        || (crate::api::ai::recheck_accounts(state, &job.provider_id, &job.tried)
+                            .await
+                            && next_account(state, &mut job).await))
+                {
+                    tracing::info!(provider = %job.provider_id, from = %limited_account, account = %job.account_id, reason = %limit.reason, "AI account reached a limit; the next account answers");
+                    account_picked = true;
                     continue;
                 }
                 break End::Failed(limited(state, &job, error.message, until).await);
@@ -927,11 +951,18 @@ async fn next_account(state: &Agent, job: &mut ReplyJob) -> bool {
     let Ok(Some(provider)) = super::provider(&state.db, &job.provider_id).await else {
         return false;
     };
-    match super::accounts::pick(&state.db, &state.secrets, &provider, &mut job.tried, false).await {
+    let picked = super::accounts::pick(
+        &state.db,
+        &state.secrets,
+        &provider,
+        &job.model,
+        &job.tried,
+        false,
+    )
+    .await;
+    match picked {
         Ok(Some(picked)) => {
-            job.account_id = picked.account.id;
-            job.request.api_key = picked.api_key;
-            job.request.account = picked.account_ref;
+            switch_to(job, picked);
             true
         }
         Ok(None) => false,
@@ -942,23 +973,60 @@ async fn next_account(state: &Agent, job: &mut ReplyJob) -> bool {
     }
 }
 
+/// Round robin goes by request, as 9router's does: before each step the
+/// provider's account whose turn it is answers (Sticky steps in a row), so
+/// a long reply's steps spread over the accounts. Fill first keeps the
+/// account until it reaches a limit.
+async fn take_turn(state: &Agent, job: &mut ReplyJob) {
+    let Ok(Some(provider)) = super::provider(&state.db, &job.provider_id).await else {
+        return;
+    };
+    if provider.rotation.mode != super::accounts::Mode::Round {
+        return;
+    }
+    let picked = super::accounts::pick(
+        &state.db,
+        &state.secrets,
+        &provider,
+        &job.model,
+        &job.tried,
+        false,
+    )
+    .await;
+    if let Ok(Some(picked)) = picked {
+        if picked.account.id != job.account_id {
+            switch_to(job, picked);
+        }
+    }
+}
+
+fn switch_to(job: &mut ReplyJob, picked: super::accounts::Picked) {
+    job.account_id = picked.account.id;
+    job.request.api_key = picked.api_key;
+    job.request.account = picked.account_ref;
+}
+
 /// The refusal of a provider whose accounts all reached their limits.
 async fn limited(state: &Agent, job: &ReplyJob, message: String, until: i64) -> String {
     let Ok(Some(provider)) = super::provider(&state.db, &job.provider_id).await else {
         return message;
     };
-    let accounts = super::accounts::of(&state.db, &provider)
+    let accounts: Vec<_> = super::accounts::of(&state.db, &provider)
         .await
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| !a.paused)
+        .collect();
     if accounts.len() < 2 {
         return message;
     }
     let now = now_ms();
-    let back = super::accounts::back_soonest(&accounts, now).unwrap_or(until);
+    let back = super::accounts::back_soonest(&accounts, &job.model, now).unwrap_or(until);
     format!(
-        "{message} All {} accounts of {} reached their limits; the next one is back {}.",
+        "{message} All {} accounts of {} reached their limits for {}; the next one is back {}.",
         accounts.len(),
         provider.name,
+        job.model,
         super::accounts::in_words(back - now)
     )
 }

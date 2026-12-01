@@ -671,7 +671,8 @@ export interface AccountQuota {
 export interface Rotation {
   /** fill: the first that can answer; round: in turn. */
   mode: "fill" | "round";
-  /** Replies in a row per account (round robin). */
+  /** Requests in a row per account (round robin; each step of a reply is
+   * a request). */
   sticky: number;
 }
 

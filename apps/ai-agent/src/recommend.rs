@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use super::provider::limits::Quota;
+use super::accounts::full_for;
 use super::Provider;
 
 /// A kind of work an agent's model may name.
@@ -460,16 +460,6 @@ pub fn pick(models: &[String], tier: Tier, spent: impl Fn(&str) -> bool) -> Opti
         .map(|(m, _)| m.clone())
 }
 
-/// Whether a reported window covering `model` is used up until it resets.
-fn full_for(quota: &Quota, model: &str, now: i64) -> bool {
-    quota.windows.iter().any(|w| {
-        let covers = w.models.is_empty() || w.models.iter().any(|m| m == model);
-        let used_up = w.used_percent.is_some_and(|p| p >= 100.0)
-            || matches!((w.used, w.limit), (Some(used), Some(limit)) if limit > 0 && used >= limit);
-        covers && used_up && w.resets_at.is_none_or(|at| at > now)
-    })
-}
-
 /// Whether every account that could answer now has `model` used up (with
 /// none ready, nothing counts as spent: the provider's own rest decides).
 pub fn spent(accounts: &[Provider], model: &str, now: i64) -> bool {
@@ -558,7 +548,7 @@ pub async fn for_providers(pool: &SqlitePool, providers: &[Provider]) -> HashMap
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::limits::Window;
+    use crate::provider::limits::{Quota, Window};
 
     fn list(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()

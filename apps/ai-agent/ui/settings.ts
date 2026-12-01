@@ -1339,9 +1339,10 @@ export function mountSettings(options: {
 
   /**
    * Round robin's switch and Sticky count, as 9router shows them. On: each
-   * reply takes the next account (Sticky replies each), so the accounts
-   * reach their limits together. Off: the first account answers until it
-   * reaches a limit, then the next. Changes apply at once through `save`.
+   * request, a reply's steps too, takes the next account (Sticky requests
+   * each), so the accounts share the use. Off: the first account answers
+   * until it reaches a limit, then the next. Changes apply at once through
+   * `save`.
    */
   function rotationControl(rotation: Rotation, label: string, save: (next: Rotation) => Promise<boolean>): HTMLElement {
     let current: Rotation = { mode: rotation.mode, sticky: rotation.sticky || 1 };
@@ -1351,9 +1352,9 @@ export function mountSettings(options: {
       min: "1",
       max: "100",
       value: String(current.sticky),
-      ariaLabel: `${label}: replies in a row per account`,
+      ariaLabel: `${label}: requests in a row per account`,
     });
-    const stickyRow = h("label", { class: "ai-sticky-row small", title: "Replies in a row on one account before the next takes its turn" }, h("span", {}, "Sticky"), sticky);
+    const stickyRow = h("label", { class: "ai-sticky-row small", title: "Requests in a row on one account before the next takes its turn (each step of a reply is a request)" }, h("span", {}, "Sticky"), sticky);
     const paint = (): void => {
       stickyRow.hidden = current.mode !== "round";
     };
