@@ -7,6 +7,18 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+### Fixed
+- **Antigravity offers the models the Antigravity app does.** Its list is the
+  app's own model menu (`agentModelSorts` in Google's catalog: Gemini 4 Neon,
+  Carbon and Hydrogen, Claude Opus and Sonnet 5.5, each at its thinking
+  levels), no longer every catalog entry (the IDE's commit-message, web
+  search and tab models). Each account's list follows the menu whenever RAST
+  AI reads its limits, so a model Google retires leaves it: lists kept from
+  the sign-in still named `gemini-3.8-flash-*`, `gemini-4-argon-*` and
+  `gpt-oss-120b-medium`, and Explorer's fast model (`gemini-3.8-flash-low`)
+  answered 404 "Requested entity was not found". The quota rows name only the
+  menu's models; the built-in fallback list is the 2026-12-01 menu.
+
 ## [1.17.0] - 2026-12-01
 
 ### Changed

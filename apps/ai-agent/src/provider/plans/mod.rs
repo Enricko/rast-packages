@@ -126,24 +126,57 @@ pub fn reports_quota(kind: Kind) -> bool {
     )
 }
 
-/// What a signed-in account has left, asked now (blocking HTTP): the windows
-/// and the plan's name when it says. `None` for a plan that does not say.
+/// What [`quota`] learnt about a signed-in account.
+#[derive(Debug, Default)]
+pub struct PlanQuota {
+    pub windows: Vec<super::limits::Window>,
+    /// The plan's name, when it says.
+    pub plan: String,
+    /// The models the plan offers now, when its limits come with its
+    /// catalog (Antigravity's model menu): the account's list follows it.
+    pub models: Option<Vec<String>>,
+}
+
+impl PlanQuota {
+    fn windows(windows: Vec<super::limits::Window>) -> Self {
+        PlanQuota {
+            windows,
+            ..Default::default()
+        }
+    }
+}
+
+/// What a signed-in account has left, asked now (blocking HTTP): the windows,
+/// the plan's name when it says and, for Antigravity, its model menu. `None`
+/// for a plan that does not say.
 pub fn quota(
     kind: Kind,
     base_url: &str,
     token: &str,
     account: &str,
     now_ms: i64,
-) -> Option<Result<(Vec<super::limits::Window>, String), String>> {
+) -> Option<Result<PlanQuota, String>> {
     Some(match kind {
-        Kind::Codex => codex::codex_usage(base_url, token, account, now_ms),
+        Kind::Codex => {
+            codex::codex_usage(base_url, token, account, now_ms).map(|(windows, plan)| PlanQuota {
+                windows,
+                plan,
+                models: None,
+            })
+        }
         Kind::Antigravity => {
-            antigravity::quota(base_url, token, account, now_ms).map(|w| (w, String::new()))
+            antigravity::quota(base_url, token, account, now_ms).map(|(windows, models)| {
+                PlanQuota {
+                    windows,
+                    models,
+                    ..Default::default()
+                }
+            })
         }
         Kind::GeminiCli => {
-            gemini_cli::quota(base_url, token, account, now_ms).map(|w| (w, String::new()))
+            gemini_cli::quota(base_url, token, account, now_ms).map(PlanQuota::windows)
         }
-        Kind::Claude => claude::usage(base_url, token, now_ms).map(|w| (w, String::new())),
+        Kind::Claude => claude::usage(base_url, token, now_ms).map(PlanQuota::windows),
         _ => return None,
     })
 }

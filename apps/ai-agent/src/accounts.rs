@@ -370,6 +370,42 @@ pub async fn store_quota(pool: &SqlitePool, id: &str, quota: &Quota) {
     }
 }
 
+/// Keep the models a plan offers now as the account's list (Antigravity's
+/// model menu, read with its limits): a list kept from the sign-in would
+/// still name models the plan has since retired, which then answer "not
+/// found". Whether the list changed.
+pub async fn store_offered_models(pool: &SqlitePool, id: &str, models: &[String]) -> bool {
+    if models.is_empty() {
+        return false;
+    }
+    let kept: Option<String> = sqlx::query_scalar("SELECT models FROM ai_providers WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    let Some(kept) = kept else {
+        return false;
+    };
+    if serde_json::from_str::<Vec<String>>(&kept).is_ok_and(|kept| kept == models) {
+        return false;
+    }
+    let text = serde_json::to_string(models).unwrap_or_else(|_| "[]".into());
+    let stored = sqlx::query("UPDATE ai_providers SET models = ?, updated_at = ? WHERE id = ?")
+        .bind(text)
+        .bind(now_ms())
+        .bind(id)
+        .execute(pool)
+        .await;
+    match stored {
+        Ok(done) => done.rows_affected() > 0,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not store an AI account's models");
+            false
+        }
+    }
+}
+
 // ------------------------------------------------- limits RAST keeps
 
 /// The 5-hour window, in ms.
@@ -588,6 +624,36 @@ pub fn in_words(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plan's menu replaces a list kept from the sign-in (one naming a
+    /// retired model); the same menu or an empty one changes nothing.
+    #[tokio::test]
+    async fn an_account_list_follows_the_plan_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::connect_with(&dir.path().join("agent.db"), 2, &crate::app::MIGRATOR)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO ai_providers (id, kind, name, models, created_at, updated_at)
+             VALUES ('ag-1', 'antigravity', 'Google Antigravity', '[\"gemini-3.8-flash-low\",\"gemini-4-neon-high\"]', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let menu = vec![
+            "gemini-4-neon-high".to_string(),
+            "gemini-4-hydrogen-low".to_string(),
+        ];
+        assert!(store_offered_models(&pool, "ag-1", &menu).await);
+        let kept: String = sqlx::query_scalar("SELECT models FROM ai_providers WHERE id = 'ag-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Vec<String>>(&kept).unwrap(), menu);
+        assert!(!store_offered_models(&pool, "ag-1", &menu).await);
+        assert!(!store_offered_models(&pool, "ag-1", &[]).await);
+        assert!(!store_offered_models(&pool, "missing", &menu).await);
+    }
 
     #[test]
     fn a_reply_updates_its_windows_and_keeps_the_others_until_they_reset() {

@@ -90,7 +90,11 @@ usable by that account alone (administrators included), and its replies are
 priced `plan` ("In your plan") rather than from RAST's price list. Its
 models are the provider's live catalog read with the new tokens (a short
 fallback list when the catalog cannot be read) and are listed by
-`POST /api/ai/providers/models {providerId}`. Signing out clears the tokens
+`POST /api/ai/providers/models {providerId}`. Antigravity's are the models
+of the Antigravity app's own model menu (the catalog's `agentModelSorts`),
+not the IDE's background models, and each account's list follows that menu
+whenever RAST reads the account's limits, so models Google retires leave
+the list. Signing out clears the tokens
 and the owner but keeps the provider and its models, so it can be signed in
 again. Each provider sets its own line on using a plan outside its own app:
 the `risk` note the settings page shows says so. Antigravity, Gemini CLI and

@@ -5474,17 +5474,30 @@ async fn check_quota(state: &Agent, account: &ai::Provider) -> Result<(), String
             .map_err(|e| e.public_message())?
             .unwrap_or_default();
         tokio::task::spawn_blocking(move || {
-            provider::credits::key_quota(kind, &base, &key).map(|r| r.map(|w| (w, String::new())))
+            provider::credits::key_quota(kind, &base, &key).map(|r| {
+                r.map(|windows| provider::plans::PlanQuota {
+                    windows,
+                    ..Default::default()
+                })
+            })
         })
         .await
         .map_err(|e| e.to_string())?
     };
-    let (windows, _plan) = result.ok_or("this provider does not say what is left")??;
+    let answer = result.ok_or("this provider does not say what is left")??;
     let quota = provider::limits::Quota {
-        windows,
+        windows: answer.windows,
         checked_at: now_ms(),
     };
     ai::accounts::store_quota(&state.db, &account.id, &quota).await;
+    // Antigravity's model menu changes without notice: the account's list
+    // follows it, so a chat never asks for a model Google has retired.
+    if let Some(models) = answer.models {
+        if ai::accounts::store_offered_models(&state.db, &account.id, &models).await {
+            tracing::info!(account = %account.id, models = models.len(), "an AI account's models follow its plan's menu");
+            config_changed(state, "providers");
+        }
+    }
     Ok(())
 }
 

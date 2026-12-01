@@ -26,44 +26,27 @@ const DAILY_BASE: &str = "https://daily-cloudcode-pa.googleapis.com";
 /// The host the `kind` preset names (and what the onboarding uses).
 const PROD_BASE: &str = "https://cloudcode-pa.googleapis.com";
 
-/// Models kept when the live catalog cannot be read: the Antigravity wire ids
-/// of the account catalog in 2026-11 (`fetchAvailableModels`), image/test
-/// routes left out. The live list replaces these at sign-in.
+/// Models kept when the live catalog cannot be read: the Antigravity app's
+/// model menu (`agentModelSorts`) on 2026-12-01, in its order. The live
+/// menu replaces these at sign-in and at every quota check.
 const MODELS: &[&str] = &[
-    "claude-opus-5-5-high",
-    "claude-opus-5-5-low",
-    "claude-opus-5-5-medium",
-    "claude-sonnet-5-5-high",
-    "claude-sonnet-5-5-low",
-    "claude-sonnet-5-5-medium",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash-thinking",
-    "gemini-3-flash",
-    "gemini-3.1-flash-lite",
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash-high",
-    "gemini-3.8-flash-low",
-    "gemini-3.8-flash-medium",
-    "gemini-3.8-flash-tiered",
-    "gemini-4-argon-high",
-    "gemini-4-argon-low",
-    "gemini-4-argon-medium",
+    "gemini-4-neon-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
+    "gemini-4-carbon-medium",
     "gemini-4-carbon-high",
     "gemini-4-carbon-low",
-    "gemini-4-carbon-medium",
     "gemini-4-hydrogen-high",
-    "gemini-4-hydrogen-low",
-    "gemini-4-hydrogen-medium",
-    "gemini-4-hydrogen-sonar",
-    "gemini-4-hydrogen-tiered-high",
-    "gemini-4-hydrogen-tiered-xhigh",
     "gemini-4-hydrogen-xhigh",
-    "gemini-4-neon-high",
-    "gemini-4-neon-low",
-    "gemini-4-neon-medium",
-    "gemini-4-neon-xhigh",
-    "gpt-oss-120b-medium",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-low",
+    "claude-opus-5-5-low",
+    "claude-opus-5-5-medium",
+    "claude-opus-5-5-high",
+    "claude-sonnet-5-5-low",
+    "claude-sonnet-5-5-medium",
+    "claude-sonnet-5-5-high",
 ];
 
 /// Where chat and catalog traffic goes: the IDE's daily host unless the
@@ -153,26 +136,30 @@ pub(crate) fn catalog(base_url: &str, token: &str, account: &str) -> Result<Vec<
 /// What the account has left: the IDE's quota summary (each pool's 5-hour
 /// and weekly windows) with the catalog's image models and each pool's
 /// models; when the summary cannot be read, the catalog's `quotaInfo` per
-/// model, grouped by pool.
+/// model, grouped by pool. With it, the app's model menu as the catalog
+/// reads now (`None` when it has none), which the account's list follows:
+/// Google adds and retires Antigravity models without notice.
 pub(crate) fn quota(
     base_url: &str,
     token: &str,
     account: &str,
     now_ms: i64,
-) -> Result<Vec<super::super::limits::Window>, String> {
+) -> Result<(Vec<super::super::limits::Window>, Option<Vec<String>>), String> {
     let base = chat_base(base_url);
     let mut identity = extra_headers("", "", account);
     let catalog = cloud_code::available_models_body(&base, token, account, &identity);
+    let menu = catalog.as_deref().ok().and_then(cloud_code::menu_models_of);
     identity.push(("X-Client-Name", "antigravity".to_string()));
     identity.push(("X-Client-Version", client_version().to_string()));
-    match cloud_code::fetch_quota_summary(&base, token, account, &identity, now_ms) {
+    let windows = match cloud_code::fetch_quota_summary(&base, token, account, &identity, now_ms) {
         Ok(summary) if !summary.is_empty() => Ok(cloud_code::with_catalog(
             summary,
             catalog.as_deref().ok(),
             now_ms,
         )),
         _ => catalog.map(|body| cloud_code::parse_quota_windows(&body, now_ms)),
-    }
+    }?;
+    Ok((windows, menu))
 }
 
 /// The client version in the user agent (`antigravity/cli/<version> …`).
@@ -294,6 +281,8 @@ mod tests {
         assert!(!models.is_empty());
         assert!(models.contains(&"gemini-4-hydrogen-high"));
         assert!(models.contains(&"claude-sonnet-5-5-medium"));
+        // The app's default model opens its menu.
+        assert_eq!(models[0], "gemini-4-neon-high");
         let mut sorted = models.to_vec();
         sorted.sort_unstable();
         sorted.dedup();

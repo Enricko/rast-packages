@@ -936,16 +936,19 @@ pub(crate) fn parse_quota_summary(body: &str, now_ms: i64) -> Vec<super::limits:
 }
 
 /// The quota summary's windows with what the model list adds: each pool's
-/// models (so a chat shows the windows of its model), the image models'
-/// own limits between the 5-hour and weekly ones, and a 5-hour window
-/// marked used up when every model of its pool is (the summary can lag).
+/// models (those of the app's model menu, so a chat shows the windows of its
+/// model), the image models' own limits between the 5-hour and weekly ones,
+/// and a 5-hour window marked used up when every model of its pool is (the
+/// summary can lag).
 pub(crate) fn with_catalog(
     mut summary: Vec<super::limits::Window>,
     catalog: Option<&str>,
     now_ms: i64,
 ) -> Vec<super::limits::Window> {
+    let catalog = catalog.and_then(|body| serde_json::from_str::<Value>(body).ok());
+    let menu = catalog.as_ref().and_then(menu_models);
     let models = catalog
-        .and_then(|body| serde_json::from_str::<Value>(body).ok())
+        .as_ref()
         .and_then(|v| v.get("models").and_then(Value::as_object).cloned())
         .unwrap_or_default();
     let mut images = Vec::new();
@@ -956,6 +959,9 @@ pub(crate) fn with_catalog(
         let mut pool: Vec<(String, f64, Option<i64>)> = Vec::new();
         for (id, model) in &models {
             if !usable_model(id) || hidden(model) || quota_family(id).0 != catalog_family {
+                continue;
+            }
+            if menu.as_ref().is_some_and(|menu| !menu.contains(id)) {
                 continue;
             }
             // Argon has its own pool; Gemini's leaves it out.
@@ -1033,6 +1039,7 @@ pub(crate) fn parse_quota_windows(body: &str, now_ms: i64) -> Vec<super::limits:
     let Some(models) = value.get("models").and_then(Value::as_object) else {
         return Vec::new();
     };
+    let menu = menu_models(&value);
     // (family order, family label) → groups of (left, reset) → models.
     struct Group {
         left: f64,
@@ -1043,6 +1050,9 @@ pub(crate) fn parse_quota_windows(body: &str, now_ms: i64) -> Vec<super::limits:
     let mut families: Vec<(usize, &'static str, Vec<Group>)> = Vec::new();
     for (id, model) in models {
         if !usable_model(id) || hidden(model) {
+            continue;
+        }
+        if menu.as_ref().is_some_and(|menu| !menu.contains(id)) {
             continue;
         }
         let Some(info) = model.get("quotaInfo").filter(|q| q.is_object()) else {
@@ -1129,14 +1139,55 @@ fn quota_family(id: &str) -> (usize, &'static str) {
     }
 }
 
-/// The catalog's usable model ids: internal, disabled, image and test routes
-/// are left out, duplicates dropped, in the order the host lists them.
+/// The models the Antigravity app's own model menu offers: the catalog's
+/// `agentModelSorts` ("Recommended": Gemini 4 Neon, Carbon, Hydrogen, Claude
+/// Opus and Sonnet 5.5 at each thinking level), in the menu's order. The rest
+/// of the catalog serves the IDE's other work (tab completion, commit
+/// messages, web search) or is gone from the menu. Left out: an entry the
+/// account's plan does not get (`…-disabled`) and one the catalog hides or
+/// does not list. `None`: the catalog has no menu.
+fn menu_models(value: &Value) -> Option<Vec<String>> {
+    let sorts = value.get("agentModelSorts")?.as_array()?;
+    let listed = value.get("models").and_then(Value::as_object);
+    let mut out = Vec::new();
+    for sort in sorts {
+        for group in sort["groups"].as_array().into_iter().flatten() {
+            let ids = group["modelIds"].as_array().into_iter().flatten();
+            for id in ids.filter_map(Value::as_str) {
+                if !usable_model(id) {
+                    continue;
+                }
+                if let Some(listed) = listed {
+                    if !listed.get(id).is_some_and(|model| !hidden(model)) {
+                        continue;
+                    }
+                }
+                push_unique(&mut out, id);
+            }
+        }
+    }
+    out.truncate(MAX_MODELS);
+    (!out.is_empty()).then_some(out)
+}
+
+/// [`menu_models`] of a catalog answer.
+pub(crate) fn menu_models_of(body: &str) -> Option<Vec<String>> {
+    menu_models(&serde_json::from_str::<Value>(body).ok()?)
+}
+
+/// The catalog's usable model ids: the app's model menu when the catalog has
+/// one ([`menu_models`]); otherwise every entry but internal, disabled,
+/// image and test routes, duplicates dropped, in the order the host lists
+/// them.
 pub(crate) fn parse_available_models(body: &str) -> Result<Vec<String>, String> {
     let value: Value = serde_json::from_str(body)
         .map_err(|_| "Google's Cloud Code sent a model list RAST cannot read".to_string())?;
     let models = value
         .get("models")
         .ok_or("Google's Cloud Code sent no model list")?;
+    if let Some(menu) = menu_models(&value) {
+        return Ok(menu);
+    }
     let mut out: Vec<String> = Vec::new();
     match models {
         Value::Object(entries) => {
@@ -1790,6 +1841,81 @@ mod tests {
             parse_available_models(r#"{"models": {}}"#).unwrap(),
             Vec::<String>::new()
         );
+    }
+
+    /// A catalog with the app's model menu (`agentModelSorts`, as Antigravity
+    /// sent it on 2026-12-01) lists the menu's models in its order: the
+    /// IDE's background models, models gone from the menu and those the
+    /// account's plan does not get (`-disabled`) are left out, and the quota
+    /// windows name only the menu's models.
+    #[test]
+    fn the_app_model_menu_is_the_list() {
+        let soon = "2026-12-01T11:10:41Z";
+        let catalog = json!({
+            "models": {
+                "gemini-4-neon-high": {"displayName": "Gemini 4 Neon (High)", "quotaInfo": {"remainingFraction": 0.95, "resetTime": soon}},
+                "gemini-4-neon-low": {"displayName": "Gemini 4 Neon (Low)", "quotaInfo": {"remainingFraction": 0.95, "resetTime": soon}},
+                "gemini-4-hydrogen-low": {"displayName": "Gemini 4 Hydrogen (Low)", "quotaInfo": {"remainingFraction": 0.95, "resetTime": soon}},
+                "claude-opus-5-5-high": {"displayName": "Claude Opus 5.5 (High)", "quotaInfo": {"remainingFraction": 1}},
+                "gemini-3.5-flash-lite": {"displayName": "Gemini 3.5 Flash Lite", "quotaInfo": {"remainingFraction": 0.95, "resetTime": soon}},
+                "gemini-2.5-flash": {"displayName": "Gemini 3.5 Flash Lite", "quotaInfo": {"remainingFraction": 0.95, "resetTime": soon}},
+                "gemini-4-hydrogen-sonar": {"quotaInfo": {"remainingFraction": 0.95, "resetTime": soon}},
+                "tab_flash_lite_preview": {"quotaInfo": {"remainingFraction": 1}},
+                "gemini-3.1-flash-image": {"displayName": "Gemini 3.1 Flash Image", "quotaInfo": {"remainingFraction": 0.95, "resetTime": soon}}
+            },
+            "defaultAgentModelId": "gemini-4-neon-high",
+            "agentModelSorts": [{"displayName": "Recommended", "groups": [{"modelIds": [
+                "gemini-4-neon-high", "gemini-4-neon-low", "gemini-4-carbon-disabled",
+                "gemini-4-hydrogen-low", "claude-opus-5-5-high", "claude-sonnet-5-5-disabled",
+                "gemini-4-neon-high", "gemini-4-argon-high"
+            ]}]}],
+            "commandModelIds": ["gemini-3-flash"],
+            "mqueryModelIds": ["gemini-3.5-flash-lite"]
+        })
+        .to_string();
+        let menu = [
+            "gemini-4-neon-high",
+            "gemini-4-neon-low",
+            "gemini-4-hydrogen-low",
+            "claude-opus-5-5-high",
+        ];
+        assert_eq!(parse_available_models(&catalog).unwrap(), menu);
+        assert_eq!(menu_models_of(&catalog).unwrap(), menu);
+        assert_eq!(
+            menu_models_of(r#"{"models": {"gemini-3-flash": {}}}"#),
+            None
+        );
+        assert_eq!(menu_models_of("not json"), None);
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T06:30:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let summary = json!({"groups": [
+            {"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.95, "resetTime": soon}
+            ]},
+            {"displayName": "Claude and GPT models", "buckets": [
+                {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1}
+            ]}
+        ]})
+        .to_string();
+        let merged = with_catalog(parse_quota_summary(&summary, now), Some(&catalog), now);
+        assert_eq!(
+            merged[0].models,
+            [
+                "gemini-4-hydrogen-low",
+                "gemini-4-neon-high",
+                "gemini-4-neon-low"
+            ]
+        );
+        assert_eq!(merged[1].models, ["claude-opus-5-5-high"]);
+        assert_eq!(merged[2].models, ["gemini-3.1-flash-image"]);
+        let windows = parse_quota_windows(&catalog, now);
+        let named: Vec<&String> = windows.iter().flat_map(|w| &w.models).collect();
+        assert_eq!(named.len(), 4);
+        assert!(!named
+            .iter()
+            .any(|m| m.contains("lite") || m.contains("sonar")));
     }
 
     /// The client identities are the constants the references pin (the Gemini
