@@ -1,8 +1,8 @@
-// AI Agent attachments: files added to the message box (the attach button,
+// RAST AI attachments: files added to the message box (the attach button,
 // dropped on the chat or pasted) upload at once and show as chips above the
 // text; sent messages show theirs (images as pictures, other files as chips
 // that open beside the chat or download). Images, PDFs and text up to
-// 10 MiB go to AI Agent for the model to read (src/files.rs); every other
+// 10 MiB go to RAST AI for the model to read (src/files.rs); every other
 // file, and larger ones up to the administrators' limit, goes to the
 // person's RAST files (/AI Agent/Uploads) in File Station's chunks, and the
 // message names its path.
@@ -147,7 +147,7 @@ export function createAttachments(ctx: AppContext, onChange: () => void, limit: 
         break;
       }
       if (file.size > limit()) {
-        ctx.toast.warning(`${file.name} is larger than ${formatBytes(limit())}, the largest file AI Agent takes.`);
+        ctx.toast.warning(`${file.name} is larger than ${formatBytes(limit())}, the largest file RAST AI takes.`);
         continue;
       }
       const item: Pending = { key: nextKey++, name: file.name, status: "uploading", abort: new AbortController(), el: h("div") };
@@ -256,7 +256,7 @@ export function createAttachments(ctx: AppContext, onChange: () => void, limit: 
     render();
   }
 
-  /** An unsent file goes: AI Agent's copy is removed, a RAST file goes to
+  /** An unsent file goes: RAST AI's copy is removed, a RAST file goes to
    * the trash (it was uploaded for this message only). */
   function forget(file: Omit<FileBlock, "type">): void {
     if (file.source === "rast" && file.path) void ctx.api.post("/api/files/delete", { paths: [file.path] }).catch(() => undefined);

@@ -123,7 +123,7 @@ pub(crate) fn chat_url(_base_url: &str) -> Option<String> {
 
 pub(crate) fn refusal(status: u16, _body: &str) -> Option<String> {
     let what = match status {
-        401 | 403 => "Kimi refused the sign-in; sign in again under AI Agent settings → Providers",
+        401 | 403 => "Kimi refused the sign-in; sign in again under RAST AI settings → Providers",
         429 => "your Kimi plan's limit is used up for now",
         _ => return None,
     };

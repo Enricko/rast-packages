@@ -7,7 +7,7 @@ RAST's Code Editor, an App Center package (`code-editor`, desktop app id
 
 It has no server program: it reads and writes files with RAST's files API
 (`/api/files/text`, `/api/files/upload`, `/api/files/stat`, …) as the person
-who opened it, and follows `file.changed` events, so what AI Agent or anyone
+who opened it, and follows `file.changed` events, so what RAST AI or anyone
 else changes shows as it happens.
 
 Other apps open a file in it with `ctx.openApp("code", { path, line })`.

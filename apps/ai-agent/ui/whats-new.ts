@@ -1,4 +1,4 @@
-// What is new in each AI Agent version, newest first. The window shows the
+// What is new in each RAST AI version, newest first. The window shows the
 // versions an account has not seen yet, once (POST /api/ai/whats-new). A
 // release adds its entry here with the version in src/app.rs (a Rust test
 // checks the newest entry matches it).
@@ -10,6 +10,17 @@ export interface Release {
 }
 
 export const WHATS_NEW: Release[] = [
+  {
+    version: "1.17.0",
+    date: "2026-12-01",
+    items: [
+      "AI Agent is now RAST AI: the same app, your chats, memory and settings, under its new name.",
+      "Long jobs run in the background: RAST AI hands builds, installs, downloads and research in several steps to a subagent and keeps the chat free. When the work ends it comes back by itself with the results, even after a restart.",
+      "Two agents come built in: Explorer looks things up and changes nothing, Worker carries out a whole job with your tools. Settings → Agents lists them beside the ones made in Settings or in chats.",
+      "Skills in every chat: RAST AI knows which skills there are and reads one when it fits your request, or when you start it with its /command.",
+      "RAST AI makes agents and skills itself: ask it to remember a way of working or to make a specialist, and it saves one for every account. The card in the chat opens or deletes it, and Settings shows who made each.",
+    ],
+  },
   {
     version: "1.16.0",
     date: "2026-11-29",
@@ -23,7 +34,7 @@ export const WHATS_NEW: Release[] = [
     version: "1.15.0",
     date: "2026-11-29",
     items: [
-      "AI Agent remembers you between chats: who you are, how you like to work, your projects and setup. It saves short notes as you chat and reads them at the start of every chat; type /remember to save what matters from a chat.",
+      "RAST AI remembers you between chats: who you are, how you like to work, your projects and setup. It saves short notes as you chat and reads them at the start of every chat; type /remember to save what matters from a chat.",
       "Settings → Memory lists what it remembers, with the chat each note came from: add, change or forget a note, or everything. Two switches turn remembering and looking up your earlier chats on or off for your account.",
       "When you refer to an earlier chat (\"like last time\"), the agent finds and reads it.",
       "Tool steps take one line each: a click shows what ran and what came back, and three or more steps in a row fold into one line. Steps that need your OK keep their Allow / Deny card.",
@@ -43,7 +54,7 @@ export const WHATS_NEW: Release[] = [
     version: "1.13.0",
     date: "2026-11-29",
     items: [
-      "Parallel Multi-Agent (Subagents): AI Agent can spawn multiple subagents simultaneously (spawn_agent, wait_agents, list_agents, message_agent, stop_agent) — each subagent has its own persisted chat history, live stream, and artifacts.",
+      "Parallel Multi-Agent (Subagents): RAST AI can spawn multiple subagents simultaneously (spawn_agent, wait_agents, list_agents, message_agent, stop_agent) — each subagent has its own persisted chat history, live stream, and artifacts.",
       "Background Processes: run long commands in the background (start_background or run_command with background: true) and continue working without waiting 1-by-1; monitor output, elapsed time, and stop jobs live from the chat bar or side panel.",
       "Parallel tool execution: independent allowed tool calls in a step now run concurrently instead of sequentially.",
       "Enhanced Chat History & Global Artifacts Hub: search across chat titles and message history, filter Active/Pinned chats, expand nested subagent threads under parent chats, and browse/reopen every artifact across all chats and subagents from the sidebar Artifacts tab.",
@@ -53,7 +64,7 @@ export const WHATS_NEW: Release[] = [
     version: "1.12.1",
     date: "2026-11-29",
     items: [
-      "Written files no longer stack up while a reply is still being written: once finished, AI Agent highlights the single main file and tucks any additional changed files behind a collapsed +N more files toggle.",
+      "Written files no longer stack up while a reply is still being written: once finished, RAST AI highlights the single main file and tucks any additional changed files behind a collapsed +N more files toggle.",
     ],
   },
   {
@@ -78,7 +89,7 @@ export const WHATS_NEW: Release[] = [
     version: "1.10.0",
     date: "2026-11-28",
     items: [
-      "Work in apps keeps going after you close RAST: AI Agent runs the app in a hidden window on the server, opens your file, keeps your settings and fonts, and saves back to your files. Open on a card opens the file as last saved.",
+      "Work in apps keeps going after you close RAST: RAST AI runs the app in a hidden window on the server, opens your file, keeps your settings and fonts, and saves back to your files. Open on a card opens the file as last saved.",
       "Every app works on the server, with or without commands: WordCraft and the other Craft apps, Code Editor, File Station and apps installed later (Terminal stays on the command tool). Apps without RAST files still get your file in their Open picker and save downloads into your files.",
     ],
   },
@@ -133,14 +144,14 @@ export const WHATS_NEW: Release[] = [
     items: [
       "A viewer beside the chat: pictures, videos and PDFs in a chat open on the right, with Download, Open in a new tab and Show in File Station. Click a link or a file path in an answer, View on a file step, or a picture or PDF you sent.",
       "When a provider times out or is busy, the reply tries again every 30 seconds, up to 10 times, with a countdown and Retry now.",
-      "AI Agent now lives in its own package repository, so its updates come from App Center on their own.",
+      "RAST AI now lives in its own package repository, so its updates come from App Center on their own.",
     ],
   },
   {
     version: "1.3.0",
     date: "2026-11-27",
     items: [
-      "Update from here: when a newer AI Agent is ready, administrators get an Update button under the chat list, and the window opens the new version by itself.",
+      "Update from here: when a newer RAST AI is ready, administrators get an Update button under the chat list, and the window opens the new version by itself.",
       "This note, shown once per version, says what changed.",
       "Quota has bars for every account. Accounts whose provider reports nothing are measured against the limits you set in RAST, or against about where the provider last said stop.",
       "Limits per account (Quota → Limits): at its 5-hour or weekly limit an account rests and the next account answers.",
@@ -163,7 +174,7 @@ export const WHATS_NEW: Release[] = [
   {
     version: "1.0.0",
     date: "2026-11-26",
-    items: ["AI Agent installs and updates from App Center, without a RAST update."],
+    items: ["RAST AI installs and updates from App Center, without a RAST update."],
   },
 ];
 

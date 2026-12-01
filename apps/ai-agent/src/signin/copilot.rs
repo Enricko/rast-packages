@@ -324,7 +324,7 @@ fn reply_said(reply: &http::Reply) -> &str {
 fn copilot_refusal(status: u16, said: &str) -> String {
     let what = match status {
         401 | 403 => {
-            "GitHub Copilot's sign-in has ended; sign in again under AI Agent settings → Providers"
+            "GitHub Copilot's sign-in has ended; sign in again under RAST AI settings → Providers"
         }
         _ => "GitHub Copilot refused the sign-in",
     }

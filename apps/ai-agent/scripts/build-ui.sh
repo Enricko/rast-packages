@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build AI Agent's window (ui/app.js + ui/app.css) with RAST's frontend.
+# Build RAST AI's window (ui/app.js + ui/app.css) with RAST's frontend.
 #
 # The window is written against RAST's frontend tree (its window SDK in
 # src/core, its helpers and types): this lays ui/ into a copy of a RAST
@@ -56,7 +56,7 @@ mkdir "$work/frontend"
   (cd "$work/frontend" && tar -xf -)
 ln -s "$rast/frontend/node_modules" "$work/frontend/node_modules"
 
-# The window as src/apps/agent; only AI Agent's tests run here.
+# The window as src/apps/agent; only RAST AI's tests run here.
 rm -rf "$work/frontend/src/apps/agent"
 mkdir -p "$work/frontend/src/apps/agent"
 cp -R "$here/ui/." "$work/frontend/src/apps/agent/"

@@ -1,4 +1,4 @@
-// AI Agent settings, for administrators: tiles for providers, agents, skills,
+// RAST AI settings, for administrators: tiles for providers, agents, skills,
 // tools (web search), limits, everyone's chats, model prices, usage and their
 // memory; each opens its own page. Other accounts get only their memory.
 
@@ -49,6 +49,8 @@ import {
   type Overview,
   type SearchSettings,
   type Skill,
+  type Library,
+  madeLabel,
   type MemoryItem,
   type MemoryView,
   type Space,
@@ -60,12 +62,15 @@ import {
 
 export interface SettingsView {
   refresh(): void;
+  /** Open one of its pages (agents, skills, …). */
+  open(page: "agents" | "skills"): void;
   destroy(): void;
 }
 
 type Page = "home" | "providers" | "quota" | "agents" | "skills" | "tools" | "limits" | "chats" | "prices" | "usage" | "memory" | "github";
-/** The pages of one's own: everyone has them. */
-const PERSONAL: ReadonlyArray<Page> = ["memory", "github"];
+/** The pages everyone has: every account's agents and skills (theirs to
+ * change when RAST AI made them for them), and their own memory and GitHub. */
+const PERSONAL: ReadonlyArray<Page> = ["agents", "skills", "memory", "github"];
 
 const PAGES: Array<{ id: Exclude<Page, "home">; label: string; icon: string; hue: number }> = [
   { id: "providers", label: "Providers", icon: "database", hue: 212 },
@@ -128,6 +133,9 @@ export function mountSettings(options: {
   /** Usage: the account whose use is open (null: everyone's). */
   let usageUser: number | null = null;
   let overview: Overview | null = null;
+  /** Every account's agents and skills, who made each and which are this
+   * account's to change. */
+  let library: Library | null = null;
   let disposed = false;
   // The Memory page: a group's memory (its id), or the account's own.
   let memoryGroup: number | null = null;
@@ -156,6 +164,7 @@ export function mountSettings(options: {
   });
 
   async function load(): Promise<void> {
+    library = await ctx.api.get<Library>("/api/ai/library").catch(() => null);
     if (!isAdmin) {
       if (!disposed) render();
       return;
@@ -189,7 +198,11 @@ export function mountSettings(options: {
     }
     if (page === "memory") return void renderMemory();
     if (page === "github") return void renderGithub();
-    if (!isAdmin) return renderPersonalHome();
+    if (!isAdmin) {
+      if (page === "agents") return renderLibraryAgents();
+      if (page === "skills") return renderLibrarySkills();
+      return renderPersonalHome();
+    }
     if (!overview) {
       body.appendChild(h("div", { class: "ai-set-loading muted" }, "Loading…"));
       return;
@@ -263,7 +276,12 @@ export function mountSettings(options: {
 
   /** Everyone else's settings: their own pages. */
   function renderPersonalHome(): void {
-    const hints: Partial<Record<Page, string>> = { memory: "What it remembers about you", github: "Your GitHub account" };
+    const hints: Partial<Record<Page, string>> = {
+      agents: library ? `${library.agents.length}` : "What RAST AI starts",
+      skills: library ? `${library.skills.length}` : "What RAST AI knows how to do",
+      memory: "What it remembers about you",
+      github: "Your GitHub account",
+    };
     const grid = h("div", { class: "ai-tiles" });
     for (const item of PAGES.filter((p) => PERSONAL.includes(p.id))) {
       const icon = h("span", { class: "ai-tile-icon" }, iconSvg(item.icon, 20));
@@ -1681,23 +1699,170 @@ export function mountSettings(options: {
   }
 
   // ------------------------------------------------------------- agents
+  /** Built-in agents first, then by name. */
+  function agentOrder(a: { madeBy?: string; name: string }, b: { madeBy?: string; name: string }): number {
+    const built = Number(b.madeBy === "builtin") - Number(a.madeBy === "builtin");
+    return built || a.name.localeCompare(b.name);
+  }
+
+  function makerOf(id: string, kind: "agents" | "skills"): string {
+    const list: Array<{ id: string; maker: string }> = library?.[kind] ?? [];
+    return list.find((x) => x.id === id)?.maker ?? "";
+  }
+
   function renderAgents(data: Overview): void {
     addButton("Add agent", () => editAgent(null));
     rows(
-      data.agents.map((a) => {
+      [...data.agents].sort(agentOrder).map((a) => {
         const provider = data.providers.find((p) => p.id === a.providerId);
+        const builtin = a.madeBy === "builtin";
+        const made = madeLabel(a.madeBy, makerOf(a.id, "agents"));
         return row({
           title: a.name,
           lead: agentAvatar(a.name, 30),
-          ...(a.enabled ? {} : { badge: "Off" }),
+          ...(a.enabled ? (made ? { badge: made } : {}) : { badge: "Off" }),
           off: !a.enabled,
-          detail: provider ? `${provider.name} · ${a.model}` : "No model set",
-          onClick: () => editAgent(a),
-          onDelete: () => void remove("agent", a.name, `/api/ai/agents/${a.id}`),
+          detail: builtin || !provider ? a.description || "Uses the chat's model" : `${provider.name} · ${a.model}`,
+          onClick: () => (builtin ? builtinAgent(a) : editAgent(a)),
+          ...(builtin ? {} : { onDelete: () => void remove("agent", a.name, `/api/ai/agents/${a.id}`) }),
         });
       }),
-      "No agents yet. Without one, people pick a model and chat with a plain assistant.",
+      "No agents yet. RAST AI makes them too when you ask for one in a chat.",
     );
+  }
+
+  /** A built-in agent: what it does, on or off (administrators). */
+  function builtinAgent(agent: AdminAgent): void {
+    const enabled = switchControl({ label: "On", checked: agent.enabled });
+    const status = h("div", { class: "field-error", hidden: true });
+    modal({
+      within: ctx.root,
+      title: agent.name,
+      body: h(
+        "div",
+        { class: "ai-form" },
+        h("p", {}, agent.description),
+        h("p", { class: "small muted" }, agent.tools ? "Reads only: files, the server, the web and GitHub." : "Every tool of the account it works for."),
+        enabled.el,
+        status,
+      ),
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: () => undefined },
+        {
+          label: "Save",
+          variant: "primary",
+          keepOpen: true,
+          onClick: async (close) => {
+            try {
+              await ctx.api.put(`/api/ai/agents/${agent.id}`, agentPayload(agent, { enabled: enabled.isChecked() }));
+            } catch (error) {
+              formError(status, error);
+            }
+            close();
+            await load();
+          },
+        },
+      ],
+    });
+  }
+
+  /** An agent as PUT /api/ai/agents/{id} takes it, with `changes`. */
+  function agentPayload(agent: AdminAgent, changes: Partial<AdminAgent>): Record<string, unknown> {
+    const a = { ...agent, ...changes };
+    return {
+      name: a.name,
+      description: a.description,
+      systemPrompt: a.systemPrompt ?? "",
+      providerId: a.providerId,
+      model: a.model ?? "",
+      skills: a.skills ?? [],
+      tools: a.tools,
+      temperature: a.temperature,
+      maxOutputTokens: a.maxOutputTokens,
+      enabled: a.enabled,
+    };
+  }
+
+  /** Everyone's view of the agents: theirs (RAST AI made them for them)
+   * to change, the others to read. */
+  function renderLibraryAgents(): void {
+    if (!library) {
+      body.appendChild(h("div", { class: "ai-set-loading muted" }, "Loading…"));
+      return;
+    }
+    rows(
+      [...library.agents].sort(agentOrder).map((a) =>
+        row({
+          title: a.name,
+          lead: agentAvatar(a.name, 30),
+          ...(madeLabel(a.madeBy, a.maker) ? { badge: madeLabel(a.madeBy, a.maker) } : {}),
+          detail: a.description || "An agent",
+          onClick: () => (a.mine ? editOwnAgent(a) : viewItem(a.name, a.description, a.systemPrompt ?? "")),
+          ...(a.mine ? { onDelete: () => void remove("agent", a.name, `/api/ai/agents/${a.id}`) } : {}),
+        }),
+      ),
+      "No agents yet. Ask RAST AI for one in a chat, e.g. \"make an agent that reviews code\".",
+    );
+  }
+
+  /** An agent RAST AI made for this account: its name, when to use it and
+   * how it works. */
+  function editOwnAgent(agent: AdminAgent): void {
+    const name = h("input", { class: "input", value: agent.name, autocomplete: "off" });
+    const description = h("input", { class: "input", value: agent.description, autocomplete: "off", placeholder: "When to use it" });
+    const prompt = h("textarea", { class: "textarea ai-prompt", rows: 8 });
+    prompt.value = agent.systemPrompt ?? "";
+    const enabled = switchControl({ label: "On", checked: agent.enabled });
+    const status = h("div", { class: "field-error", hidden: true });
+    modal({
+      within: ctx.root,
+      title: agent.name,
+      wide: true,
+      body: h(
+        "div",
+        { class: "ai-form" },
+        h("label", { class: "field" }, h("span", { class: "field-label" }, "Name"), name),
+        h("label", { class: "field" }, h("span", { class: "field-label" }, "When to use it"), description),
+        h("label", { class: "field" }, h("span", { class: "field-label" }, "Instructions"), prompt),
+        enabled.el,
+        status,
+      ),
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: () => undefined },
+        {
+          label: "Save",
+          variant: "primary",
+          keepOpen: true,
+          onClick: async (close) => {
+            status.hidden = true;
+            const changes = { name: name.value.trim(), description: description.value.trim(), systemPrompt: prompt.value, enabled: enabled.isChecked() };
+            try {
+              await ctx.api.put(`/api/ai/agents/${agent.id}`, agentPayload(agent, changes));
+            } catch (error) {
+              formError(status, error);
+            }
+            close();
+            await load();
+          },
+        },
+      ],
+    });
+  }
+
+  /** Something another account made, to read. */
+  function viewItem(title: string, description: string, text: string): void {
+    modal({
+      within: ctx.root,
+      title,
+      wide: Boolean(text),
+      body: h(
+        "div",
+        { class: "ai-form" },
+        description ? h("p", {}, description) : null,
+        text ? h("pre", { class: "ai-skill-text" }, text) : null,
+      ),
+      actions: [{ label: "Close", variant: "ghost", onClick: () => undefined }],
+    });
   }
 
   function editAgent(existing: AdminAgent | null): void {
@@ -1705,9 +1870,9 @@ export function mountSettings(options: {
     if (!data) return;
     const name = h("input", { class: "input", value: existing?.name ?? "", autocomplete: "off", placeholder: "e.g. Writer" });
     const description = h("input", { class: "input", value: existing?.description ?? "", autocomplete: "off", placeholder: "Shown to people choosing an agent" });
-    const provider = h("select", { class: "select" }, h("option", { value: "" }, "Choose…"));
+    const provider = h("select", { class: "select" }, h("option", { value: "" }, existing ? "The chat's" : "Choose…"));
     for (const p of data.providers) provider.appendChild(h("option", { value: p.id }, p.name));
-    provider.value = existing?.providerId ?? data.providers[0]?.id ?? "";
+    provider.value = existing ? (existing.providerId ?? "") : (data.providers[0]?.id ?? "");
     const model = h("input", { class: "input", value: existing?.model ?? "", autocomplete: "off", spellcheck: false });
     const datalist = h("datalist", { id: `ai-models-${Math.random().toString(36).slice(2)}` });
     model.setAttribute("list", datalist.id);
@@ -2001,14 +2166,39 @@ export function mountSettings(options: {
     rows(
       data.skills.map((s) => {
         const used = data.agents.filter((a) => a.skills.includes(s.id)).length;
+        const made = madeLabel(s.madeBy, makerOf(s.id, "skills"));
+        const on = s.enabled !== false;
         return row({
           title: s.name,
+          ...(on ? (made ? { badge: made } : {}) : { badge: "Off" }),
+          off: !on,
           detail: s.description || `${used} agent${used === 1 ? "" : "s"}`,
           onClick: () => editSkill(s),
           onDelete: () => void remove("skill", s.name, `/api/ai/skills/${s.id}`),
         });
       }),
-      "No skills yet. A skill is a set of instructions agents can carry, e.g. how to write release notes.",
+      "No skills yet. A skill is how to do something, e.g. how to write release notes: RAST AI picks it when it fits, and makes new ones when you ask it to remember a way of working.",
+    );
+  }
+
+  /** Everyone's view of the skills: theirs (RAST AI made them for them)
+   * to change, the others to read. */
+  function renderLibrarySkills(): void {
+    if (!library) {
+      body.appendChild(h("div", { class: "ai-set-loading muted" }, "Loading…"));
+      return;
+    }
+    rows(
+      library.skills.map((s) =>
+        row({
+          title: s.name,
+          ...(madeLabel(s.madeBy, s.maker) ? { badge: madeLabel(s.madeBy, s.maker) } : {}),
+          detail: s.description || "A skill",
+          onClick: () => (s.mine ? editSkill(s) : viewItem(s.name, s.description, s.instructions)),
+          ...(s.mine ? { onDelete: () => void remove("skill", s.name, `/api/ai/skills/${s.id}`) } : {}),
+        }),
+      ),
+      "No skills yet. Ask RAST AI to remember how to do something, and it saves it as a skill.",
     );
   }
 
@@ -2017,6 +2207,9 @@ export function mountSettings(options: {
     const description = h("input", { class: "input", value: existing?.description ?? "", autocomplete: "off", placeholder: "When to use it" });
     const instructions = h("textarea", { class: "textarea ai-prompt", rows: 10, spellcheck: false });
     instructions.value = existing?.instructions ?? "";
+    const enabled = switchControl({ label: "On", checked: existing?.enabled ?? true });
+    const picks = switchControl({ label: "RAST AI picks it when it fits", checked: existing?.modelInvocable ?? true });
+    const command = switchControl({ label: "Starts with /command", checked: existing?.userInvocable ?? true });
     const status = h("div", { class: "field-error", hidden: true });
     modal({
       within: ctx.root,
@@ -2027,7 +2220,10 @@ export function mountSettings(options: {
         { class: "ai-form" },
         h("label", { class: "field" }, h("span", { class: "field-label" }, "Name"), name),
         h("label", { class: "field" }, h("span", { class: "field-label" }, "Description"), description),
-        h("label", { class: "field" }, h("span", { class: "field-label" }, "Instructions"), instructions, h("span", { class: "field-hint" }, "Markdown. Added to the agent's instructions.")),
+        h("label", { class: "field" }, h("span", { class: "field-label" }, "Instructions"), instructions, h("span", { class: "field-hint" }, "Markdown. RAST AI reads them when it uses the skill.")),
+        enabled.el,
+        picks.el,
+        command.el,
         status,
       ),
       actions: [
@@ -2038,7 +2234,14 @@ export function mountSettings(options: {
           keepOpen: true,
           onClick: async (close) => {
             status.hidden = true;
-            const payload = { name: name.value.trim(), description: description.value.trim(), instructions: instructions.value };
+            const payload = {
+              name: name.value.trim(),
+              description: description.value.trim(),
+              instructions: instructions.value,
+              enabled: enabled.isChecked(),
+              modelInvocable: picks.isChecked(),
+              userInvocable: command.isChecked(),
+            };
             try {
               if (existing) await ctx.api.put(`/api/ai/skills/${existing.id}`, payload);
               else await ctx.api.post("/api/ai/skills", payload);
@@ -2709,7 +2912,7 @@ export function mountSettings(options: {
               "div",
               { class: "ai-gh-who" },
               h("strong", {}, "GitHub sign-in is being set up"),
-              h("span", { class: "small muted" }, isAdmin ? "Enter your GitHub OAuth App's Client ID below, then connect your account." : "An administrator turns it on in AI Agent Settings → GitHub."),
+              h("span", { class: "small muted" }, isAdmin ? "Enter your GitHub OAuth App's Client ID below, then connect your account." : "An administrator turns it on in RAST AI Settings → GitHub."),
             ),
           ),
         ),
@@ -2823,7 +3026,7 @@ export function mountSettings(options: {
         "ol",
         { class: "small muted" },
         h("li", {}, "On GitHub open ", h("a", { href: "https://github.com/settings/applications/new", target: "_blank", rel: "noopener" }, "New OAuth App"), " (an organization's OAuth Apps work too)."),
-        h("li", {}, "Name it RAST AI Agent. For Homepage URL and Authorization callback URL use this server's address: ", h("code", {}, site), copySite),
+        h("li", {}, "Name it RAST AI. For Homepage URL and Authorization callback URL use this server's address: ", h("code", {}, site), copySite),
         h("li", {}, "Register the application, tick Enable Device Flow and click Update application."),
         h("li", {}, "Copy its Client ID here. The client secret stays unused."),
       ),
@@ -3108,6 +3311,7 @@ export function mountSettings(options: {
 
   return {
     refresh: () => void load(),
+    open: (next) => show(next),
     destroy: () => {
       disposed = true;
       stopQuotaTimer();

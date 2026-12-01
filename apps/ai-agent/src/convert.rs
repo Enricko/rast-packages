@@ -247,7 +247,7 @@ fn convert_script(
         "--collect",
         "--service-type=exec",
         "--expand-environment=no",
-        "--description=RAST AI Agent document pages",
+        "--description=RAST AI document pages",
         "--property=User=nobody",
         "--property=Group=nogroup",
         "--property=ProtectSystem=strict",

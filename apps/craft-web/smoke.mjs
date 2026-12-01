@@ -174,7 +174,7 @@ const chromeArgs = [
   "--no-first-run",
   "--no-default-browser-check",
   "--window-size=1440,900",
-  // As AI Agent's windows on the server: WebGL without a GPU.
+  // As RAST AI's windows on the server: WebGL without a GPU.
   "--enable-unsafe-swiftshader",
   "--use-angle=swiftshader",
   "--ignore-gpu-blocklist",

@@ -1,4 +1,4 @@
-# AI Agent API (app id `agent`)
+# RAST AI API (app id `agent`)
 
 RAST's own agent harness (this crate's [`src`](../src)). The app starts uninstalled:
 an administrator installs it in App Center (`POST /api/packages/apps/agent/install`);
@@ -188,7 +188,7 @@ ends the request (its calls become `skipped`). Each call that runs is audited
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/ai/options` | what the caller may chat with: `{isAdmin, configured, providers:[{id, kind, kindLabel, name, models}], agents:[{id, name, description, providerId, model}], allowance, fileLimit, commands:[{name, description, icon, kind:"action"\|"builtin"\|"skill"}]}` (`fileLimit`: the largest file a message takes; `commands`: what the chat box offers after `/`, AI Agent's own then the skills) (agents without their personality; a signed-in plan is listed only to the account that signed in) |
+| GET | `/api/ai/options` | what the caller may chat with: `{isAdmin, configured, providers:[{id, kind, kindLabel, name, models}], agents:[{id, name, description, providerId, model}], allowance, fileLimit, commands:[{name, description, icon, kind:"action"\|"builtin"\|"skill"}]}` (`fileLimit`: the largest file a message takes; `commands`: what the chat box offers after `/`, RAST AI's own then the skills) (agents without their personality; a signed-in plan is listed only to the account that signed in) |
 | GET | `/api/ai/usage` | `{limits:{providers, dailyTokens, weeklyTokens, monthlyTokens, dailyCost, weeklyCost, monthlyCost, source}, allowance:{usedToday, usedWeek, usedMonth, costToday, costWeek, costMonth` (USD)`, dailyTokens, weeklyTokens, monthlyTokens, dailyCost, weeklyCost, monthlyCost, dayEndsAt, weekEndsAt, monthEndsAt, source}}` |
 | GET | `/api/ai/quota` | the limits of the providers the caller may chat with, for the bar under the message box: `{now, providers:[{id, name, kind, kindLabel, signsIn, rotation, accounts:[{id, label, plan, first, ready, resting, quota:{windows:[{name, usedPercent?, used?, limit?, resetsAt?}], checkedAt}, counted:{hours5, week}, limits}]}]}`. `label` (who signed in, or the key's name) is `""` unless the caller is an administrator or the plan's owner; paused accounts are left out. Windows are what the provider last reported (Codex's and Claude's 5 hours and week, request and token limits); without them the bar measures `counted` against `limits` (Quota → Limits) |
 | GET | `/api/ai/conversations?q=&limit=&groupId=` | the caller's own chats, newest first: `{items:[{id, userId, agentId, providerId, model, title, allowedTools, effort, groupId, createdAt, updatedAt, running, waiting}]}` (`waiting`: the last reply waits for a tool answer); with `groupId`, the chats of that group's space instead (see *Group spaces*; `404` when the caller has no such space) |
@@ -235,9 +235,10 @@ ends the request (its calls become `skipped`). Each call that runs is audited
 | GET | `/api/ai/prices` | admin: `{providers:[{id, name, kind, kindLabel, enabled, local, checkedAt, models:[{model, price, source, match, fallback?}]}], builtIn:{models:[{name, input, output, cached, cacheWrite}], patterns:[{pattern, …}]}}`; `source` is `set`, `list`, `built-in` (`match`: the entry), `local`, `plan` (a signed-in plan: free here) or `none`; `fallback` (with `source: set`) is the price without it |
 | POST | `/api/ai/prices/refresh` | admin: ask every enabled, non-local provider's model list for its prices now → the listing plus `results:[{id, name, priced \| error}]` |
 | POST | `/api/ai/agents` | admin: `{name, description?, systemPrompt?, providerId?, model?, skills:[ids], tools?:[names] \| null, temperature?` (0–2)`, maxOutputTokens?, enabled?}` |
-| PUT / DELETE | `/api/ai/agents/{id}` | admin |
-| POST | `/api/ai/skills` | admin: `{name, description?, instructions}` → `{id}` |
-| PUT / DELETE | `/api/ai/skills/{id}` | admin (agents stop carrying a deleted skill) |
+| PUT / DELETE | `/api/ai/agents/{id}` | admin, or the account RAST AI made it for (`madeBy: "ai"`, `createdBy`); a built-in agent (`madeBy: "builtin"`: Explorer, Worker) takes only `enabled` and stays |
+| POST | `/api/ai/skills` | admin: `{name, description?, instructions, enabled?, modelInvocable?, userInvocable?}` → `{id, skill}` |
+| PUT / DELETE | `/api/ai/skills/{id}` | admin, or the account RAST AI made it for (agents stop carrying a deleted skill); `enabled` (off: in no chat), `modelInvocable` (RAST AI picks it from the catalog), `userInvocable` (a `/command`) |
+| GET | `/api/ai/library` | everyone: `{agents, skills, tools}`: every account's agents and skills (enabled ones; admins: all) with `madeBy`, `maker` (who made it) and `mine` (the caller may change it); agents an administrator made come without their personality |
 | PUT / DELETE | `/api/ai/limits/{subject}` | admin: `subject` is `default`, `group:<id>` or `user:<id>`; body `{providers: [ids] \| null, dailyTokens, weeklyTokens, monthlyTokens: n \| null, dailyCost, weeklyCost, monthlyCost: USD \| null}` (`null` or absent = all / no limit) |
 
 Replies are written on the server, one per chat at a time, and stream to the

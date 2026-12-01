@@ -66,6 +66,13 @@ pub const LIST_AGENTS: &str = "list_agents";
 pub const WAIT_AGENTS: &str = "wait_agents";
 pub const MESSAGE_AGENT: &str = "message_agent";
 pub const STOP_AGENT: &str = "stop_agent";
+/// Skills and agents ([`super::library`]): `skill` reads a skill's
+/// instructions (every agent keeps it); `manage_skill` and `manage_agent`
+/// add, change and delete skills and agents for every account (saved at
+/// once, shown as a card in the chat).
+pub const SKILL: &str = "skill";
+pub const MANAGE_SKILL: &str = "manage_skill";
+pub const MANAGE_AGENT: &str = "manage_agent";
 /// Questions for the person ([`super::ask`]): every account has it, and it
 /// always waits for their answers.
 pub const ASK: &str = "ask";
@@ -82,10 +89,10 @@ pub const GITHUB_CLONE: &str = "github_clone";
 pub const GITHUB_COMMIT: &str = "github_commit";
 /// Tools every agent keeps, whatever its tool list (the person's own
 /// questions, notes and chats).
-const ALWAYS_KEPT: [&str; 4] = [ASK, MEMORY, SEARCH_CHATS, READ_CHAT];
+const ALWAYS_KEPT: [&str; 5] = [ASK, MEMORY, SEARCH_CHATS, READ_CHAT, SKILL];
 
 /// Every tool, in the order agents' settings list them.
-pub const ALL: [&str; 27] = [
+pub const ALL: [&str; 29] = [
     LIST_FILES,
     READ_FILE,
     SEARCH_FILES,
@@ -103,6 +110,8 @@ pub const ALL: [&str; 27] = [
     WAIT_AGENTS,
     MESSAGE_AGENT,
     STOP_AGENT,
+    MANAGE_AGENT,
+    MANAGE_SKILL,
     WEB_SEARCH,
     FETCH_URL,
     BROWSER,
@@ -167,6 +176,9 @@ pub fn label(name: &str) -> &'static str {
         WAIT_AGENTS => "Wait for subagents",
         MESSAGE_AGENT => "Message a subagent",
         STOP_AGENT => "Stop a subagent",
+        SKILL => "Use a skill",
+        MANAGE_SKILL => "Save a skill",
+        MANAGE_AGENT => "Save an agent",
         ASK => "Ask you",
         MEMORY => "Remember",
         SEARCH_CHATS => "Search earlier chats",
@@ -190,7 +202,8 @@ pub fn is_tool(name: &str) -> bool {
 pub fn asks_first(name: &str, input: &Value) -> bool {
     match name {
         ARTIFACT | OPEN_APP | JOB_LIST | JOB_OUTPUT | SPAWN_AGENT | LIST_AGENTS | WAIT_AGENTS
-        | MESSAGE_AGENT | STOP_AGENT | MEMORY | SEARCH_CHATS | READ_CHAT => false,
+        | MESSAGE_AGENT | STOP_AGENT | MEMORY | SEARCH_CHATS | READ_CHAT | SKILL | MANAGE_SKILL
+        | MANAGE_AGENT => false,
         USE_APP => !super::use_app::reads(input),
         _ => true,
     }
@@ -222,6 +235,7 @@ pub fn is_parallel_safe(name: &str) -> bool {
             | SEARCH_CHATS
             | READ_CHAT
             | GITHUB
+            | SKILL
     )
 }
 
@@ -288,7 +302,7 @@ pub struct Available {
     pub desktop_apps: bool,
 }
 
-/// Apps `use_app` leaves alone even on the server: AI Agent itself, and
+/// Apps `use_app` leaves alone even on the server: RAST AI itself, and
 /// Terminal (commands go through run_command and its rules).
 const NOT_IN_WINDOWS: [&str; 2] = ["agent", "terminal"];
 
@@ -430,6 +444,9 @@ pub async fn available(state: &Agent, user: &AuthUser) -> Available {
         WAIT_AGENTS,
         MESSAGE_AGENT,
         STOP_AGENT,
+        SKILL,
+        MANAGE_SKILL,
+        MANAGE_AGENT,
     ]);
     out.names.push(ASK);
     let memory = super::memory::prefs(&state.db, user.id).await;
@@ -669,20 +686,63 @@ pub fn spec(name: &str, shell: Option<Shell>, guarded: bool) -> Option<ToolSpec>
             ),
         ),
         SPAWN_AGENT => (
-            "Spawn a parallel subagent in its own persistent chat (with live streaming, history, and artifacts). Choose either mode: 'main' (run one of the existing Main Agents configured in RAST by passing its id or name in agent_id) or mode: 'temporary' (default — create an ad-hoc specialist with a custom name and optional system_prompt that the user can later save as a permanent Main Agent). By default background is true so you can launch multiple subagents concurrently in one turn and collect results with wait_agents.".to_string(),
+            "Start a subagent: its own chat that works in parallel (live, with its history and artifacts) and reports back. Pick an agent from the Agents list in your instructions with `agent` (its name), or make a temporary one for this job with `name` and an optional `system_prompt`. It runs in the background by default: you get its id at once and go on working or answering, and its result comes to you by itself when it ends (wait_agents waits for it now). Use it for long jobs (builds, installs, downloads, deploys, many files, multi-step research), for independent parts of a task in parallel, and to keep big searches out of this chat.".to_string(),
             schema(
                 json!({
-                    "mode": {"type": "string", "enum": ["temporary", "main"], "description": "'temporary' (default) for an ad-hoc worker for this chat, or 'main' to run an existing configured Main Agent"},
-                    "agent_id": {"type": "string", "description": "When mode is 'main' (or reusing an existing Main Agent), the Main Agent's id or name"},
-                    "name": {"type": "string", "description": "Short role or task name shown in the UI (required for temporary subagents; optional override when using a Main Agent)"},
-                    "system_prompt": {"type": "string", "description": "Optional custom role/instructions for a temporary subagent (carried over if the user saves it as a permanent Main Agent)"},
-                    "task": {"type": "string", "description": "Clear, self-contained instructions for the subagent"},
-                    "context": {"type": "string", "description": "Optional background context, file paths, or constraints from this chat"},
-                    "model": {"type": "string", "description": "Optional model name override"},
-                    "background": {"type": "boolean", "description": "If true (default), return immediately while the subagent runs concurrently; if false, wait for its result"},
-                    "timeout_seconds": {"type": "integer", "description": "When background is false, maximum seconds to wait (default 180, max 300)"},
+                    "agent": {"type": "string", "description": "Name of an agent from the Agents list (Explorer, Worker or a saved one). Leave it out for a temporary subagent"},
+                    "name": {"type": "string", "description": "Short role or job name shown to the person (needed for a temporary subagent)"},
+                    "system_prompt": {"type": "string", "description": "A temporary subagent's role and way of working (kept if it is saved as an agent later)"},
+                    "task": {"type": "string", "description": "Clear, self-contained instructions: the subagent sees nothing of this chat but this and `context`"},
+                    "context": {"type": "string", "description": "Background from this chat: paths, decisions, constraints"},
+                    "model": {"type": "string", "description": "A model name instead of the agent's or this chat's"},
+                    "background": {"type": "boolean", "description": "true (default): return at once while it works; false: wait for its result"},
+                    "timeout_seconds": {"type": "integer", "description": "With background false, the longest wait in seconds (default 180, max 300)"},
+                    "mode": {"type": "string", "enum": ["temporary", "agent", "main"], "description": "'agent' when `agent` names one (the default then), 'temporary' otherwise; 'main' is an older name for 'agent'"},
+                    "agent_id": {"type": "string", "description": "Older name for `agent`"},
                 }),
                 &["task"],
+            ),
+        ),
+        SKILL => (
+            "Load a skill from the Skills list in your instructions and follow it. Use it before you start whenever a skill's description fits the request (also when the person names it).".to_string(),
+            schema(
+                json!({
+                    "name": {"type": "string", "description": "The skill's name as listed"},
+                    "arguments": {"type": "string", "description": "What to apply it to, if it helps"},
+                }),
+                &["name"],
+            ),
+        ),
+        MANAGE_SKILL => (
+            "Save a way of doing something as a skill for every account's chats: RAST AI picks it by its description, and people start it with /name. Make one when the person asks to keep or remember how to do something, or after you worked out a procedure worth repeating (offer it in one sentence first unless they asked). The description says when to use it; the instructions are steps another chat can follow without this one. Saved at once. Update or delete skills you made (administrators: any).".to_string(),
+            schema(
+                json!({
+                    "action": {"type": "string", "enum": ["create", "update", "delete"]},
+                    "name": {"type": "string", "description": "The skill's name (create), or which skill to update or delete"},
+                    "new_name": {"type": "string", "description": "update: a new name"},
+                    "description": {"type": "string", "description": "When to use it, in one or two sentences (max 500 characters)"},
+                    "instructions": {"type": "string", "description": "The steps, in Markdown"},
+                    "id": {"type": "string", "description": "update/delete: the skill's id instead of its name"},
+                }),
+                &["action", "name"],
+            ),
+        ),
+        MANAGE_AGENT => (
+            "Save an agent every account's chats can start with spawn_agent: its name, when to use it (description: that is how it gets picked), its instructions (system_prompt), and optionally the tools it may use, the skills it carries and its model. Make one when the person asks for a specialist, or when a temporary subagent did a job worth repeating (action save_subagent with its subagent_id keeps it as it worked). Saved at once. Update or delete agents you made (administrators: any). An agent named like a built-in one (Explorer, Worker) takes its place.".to_string(),
+            schema(
+                json!({
+                    "action": {"type": "string", "enum": ["create", "update", "delete", "save_subagent"]},
+                    "name": {"type": "string", "description": "The agent's name (create), or which agent to update or delete"},
+                    "new_name": {"type": "string", "description": "update: a new name"},
+                    "description": {"type": "string", "description": "When to use it (max 500 characters)"},
+                    "system_prompt": {"type": "string", "description": "Its role and way of working"},
+                    "tools": {"type": "array", "items": {"type": "string"}, "description": "Tool names it may use (leave out: every tool of the account running it)"},
+                    "skills": {"type": "array", "items": {"type": "string"}, "description": "Names of skills it always carries"},
+                    "model": {"type": "string", "description": "A model name (leave out: the chat's)"},
+                    "subagent_id": {"type": "string", "description": "save_subagent: the temporary subagent to keep"},
+                    "id": {"type": "string", "description": "update/delete: the agent's id instead of its name"},
+                }),
+                &["action"],
             ),
         ),
         LIST_AGENTS => (
@@ -929,7 +989,7 @@ pub fn summary(name: &str, input: &Value) -> String {
         ARTIFACT => "title",
         RUN_COMMAND | START_BACKGROUND => "command",
         JOB_OUTPUT | JOB_KILL => "job_id",
-        SPAWN_AGENT => "name",
+        SPAWN_AGENT | SKILL | MANAGE_SKILL | MANAGE_AGENT => "name",
         MESSAGE_AGENT | STOP_AGENT => "id",
         WEB_SEARCH | SEARCH_FILES | SEARCH_CHATS => "query",
         MEMORY => "content",
@@ -1309,9 +1369,11 @@ async fn run_tool(
                 .get("mode")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let agent_id = input
-                .get("agent_id")
-                .and_then(Value::as_str)
+            let agent_id = ["agent", "agent_id"]
+                .iter()
+                .filter_map(|key| input.get(*key).and_then(Value::as_str))
+                .map(str::trim)
+                .find(|value| !value.is_empty())
                 .map(str::to_string);
             let system_prompt = input
                 .get("system_prompt")
@@ -1351,6 +1413,9 @@ async fn run_tool(
             }
             Ok(serde_json::to_string_pretty(&out).unwrap_or(summary.id))
         }
+        SKILL => super::library::use_skill(state, input).await,
+        MANAGE_SKILL => super::library::manage_skill(state, user, input).await,
+        MANAGE_AGENT => super::library::manage_agent(state, user, conversation, input).await,
         LIST_AGENTS => {
             let list = super::subagents::list_for_parent(state, conversation).await?;
             if list.is_empty() {
@@ -1844,7 +1909,7 @@ fn http_config(timeout: Duration, redirects: u32) -> ureq::config::Config {
         .timeout_global(Some(timeout))
         .timeout_connect(Some(Duration::from_secs(10)))
         .user_agent(format!(
-            "Mozilla/5.0 (compatible; RAST/{} AI Agent)",
+            "Mozilla/5.0 (compatible; RAST/{} RAST AI)",
             crate::VERSION
         ))
         .max_redirects(redirects)
@@ -1901,7 +1966,7 @@ pub(crate) fn public_media_agent() -> ureq::Agent {
         .timeout_recv_response(Some(crate::view::ANSWER_TIMEOUT))
         .timeout_recv_body(Some(crate::view::BODY_TIMEOUT))
         .user_agent(format!(
-            "Mozilla/5.0 (compatible; RAST/{} AI Agent)",
+            "Mozilla/5.0 (compatible; RAST/{} RAST AI)",
             crate::VERSION
         ))
         .max_redirects(0)

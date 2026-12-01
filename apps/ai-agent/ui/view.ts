@@ -2,9 +2,9 @@
 // where: pictures, videos, PDFs, documents, text and code, and web pages.
 //
 // * A path in the person's files opens with their own access through RAST
-//   (its previews and downloads; a document's bytes go to AI Agent's
+//   (its previews and downloads; a document's bytes go to RAST AI's
 //   converter, an HTML file shows through /api/ai/view/html).
-// * An address on the web comes through AI Agent's server
+// * An address on the web comes through RAST AI's server
 //   (`/api/ai/view?url=&as=`), public addresses only; a web page opens in a
 //   frame where the site allows it, else as a card.
 // * Files sent in the chat come from /api/ai/files/{id}.

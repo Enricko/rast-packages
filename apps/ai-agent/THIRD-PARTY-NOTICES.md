@@ -1,6 +1,6 @@
-# Third-party notices — AI Agent
+# Third-party notices — RAST AI
 
-AI Agent is built on RAST's library (MIT License, Copyright (c) 2026 Enricko
+RAST AI is built on RAST's library (MIT License, Copyright (c) 2026 Enricko
 Putra Hartono and RAST contributors). The Rust crates and frontend packages it
 is built with are the ones RAST lists in its
 [THIRD-PARTY-LICENSES.md](https://github.com/Enricko/rast/blob/main/docs/THIRD-PARTY-LICENSES.md)

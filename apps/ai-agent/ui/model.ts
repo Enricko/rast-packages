@@ -1,4 +1,4 @@
-// AI Agent data shapes (`/api/ai/*`, see src/api/ai.rs) and the pure parts of
+// RAST AI data shapes (`/api/ai/*`, see src/api/ai.rs) and the pure parts of
 // the chat: applying streamed deltas, the text of a message, allowance text.
 
 export interface WordsBlock {
@@ -55,7 +55,7 @@ export interface CommandInfo {
 /** A file sent with a message (see src/ai/files.rs). */
 export interface FileBlock {
   type: "file";
-  /** AI Agent's own copy (images, PDFs and text the model reads); empty for
+  /** RAST AI's own copy (images, PDFs and text the model reads); empty for
    * a file in the person's RAST files. */
   id: string;
   name: string;
@@ -76,7 +76,8 @@ export const MAX_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_FILES = 10;
 /** The largest file when the server says nothing (500 MiB). */
 export const DEFAULT_FILE_LIMIT = 500 * 1024 * 1024;
-/** Where files the model works with through its tools go. */
+/** Where files the model works with through its tools go (the folder keeps
+ *  its first name, so earlier chats still find their files). */
 export const UPLOAD_FOLDER = "/AI Agent/Uploads";
 
 export function messageFiles(message: Pick<Message, "content">): FileBlock[] {
@@ -431,7 +432,7 @@ export interface PriceListing {
 
 export interface Options {
   isAdmin: boolean;
-  /** AI Agent's version (absent from older servers). */
+  /** RAST AI's version (absent from older servers). */
   version?: string;
   /** The version whose news this account last saw. */
   whatsNewSeen?: string | null;
@@ -731,17 +732,45 @@ export interface AdminAgent {
   temperature: number | null;
   maxOutputTokens: number | null;
   enabled: boolean;
+  /** admin (Settings), ai (RAST AI in a chat) or builtin (Explorer, Worker). */
+  madeBy?: MadeBy;
+  /** The account RAST AI made it for. */
+  createdBy?: number | null;
   createdAt: number;
   updatedAt: number;
 }
+
+export type MadeBy = "admin" | "ai" | "builtin";
 
 export interface Skill {
   id: string;
   name: string;
   description: string;
   instructions: string;
+  madeBy?: MadeBy;
+  createdBy?: number | null;
+  enabled?: boolean;
+  /** RAST AI picks it by itself (its description is in every chat). */
+  modelInvocable?: boolean;
+  /** People start it with /name. */
+  userInvocable?: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+/** Every account's agents and skills (GET /api/ai/library): who made each,
+ * and whether this account may change it. */
+export interface Library {
+  agents: Array<AdminAgent & { maker: string; mine: boolean }>;
+  skills: Array<Skill & { maker: string; mine: boolean }>;
+  tools: Array<{ name: string; label: string }>;
+}
+
+/** "Built in", "RAST AI · Ana", "" (an administrator's). */
+export function madeLabel(madeBy: MadeBy | undefined, maker: string): string {
+  if (madeBy === "builtin") return "Built in";
+  if (madeBy === "ai") return maker ? `RAST AI · ${maker}` : "RAST AI";
+  return "";
 }
 
 export interface LimitRule {
@@ -994,11 +1023,14 @@ export const TOOL_INFO: Record<string, { label: string; doing: string; arg: stri
   github_change: { label: "Change on GitHub", doing: "Changing GitHub", arg: "path", icon: "github" },
   github_clone: { label: "Copy a repository", doing: "Copying a repository", arg: "repo", icon: "github" },
   github_commit: { label: "Commit to GitHub", doing: "Committing", arg: "message", icon: "github" },
+  skill: { label: "Use a skill", doing: "Reading a skill", arg: "name", icon: "layers" },
+  manage_skill: { label: "Save a skill", doing: "Saving a skill", arg: "name", icon: "layers" },
+  manage_agent: { label: "Save an agent", doing: "Saving an agent", arg: "name", icon: "sparkle" },
 };
 
 /** Tools that never ask first and are never allowed one by one: the
  * person's questions, and their own memory and chats. */
-const OWN_TOOLS = new Set(["ask", "memory", "search_chats", "read_chat"]);
+const OWN_TOOLS = new Set(["ask", "memory", "search_chats", "read_chat", "skill"]);
 
 /** One memory (GET /api/ai/memory). */
 export interface MemoryItem {
@@ -1285,6 +1317,32 @@ export function permissionMode(allowed: readonly string[]): PermissionMode | nul
 /** Whether "Allow for this chat" is offered: for every tool. */
 export function maySkipAsking(name: string): boolean {
   return name in TOOL_INFO && !OWN_TOOLS.has(name);
+}
+
+/** The lines of background news RAST AI went on with by itself (a message
+ * RAST wrote for it, not the person), or null for any other message. */
+export function noticeLines(message: Pick<Message, "role" | "content">): string[] | null {
+  if (message.role !== "user") return null;
+  const first = message.content[0] as { type?: string; text?: unknown; notice?: unknown } | undefined;
+  if (!first || first.notice !== true || typeof first.text !== "string") return null;
+  return first.text
+    .replace(/<\/?background-update>/g, "")
+    .split("\n")
+    .map((line) => line.replace(/^- /, "").trim())
+    .filter(Boolean);
+}
+
+/** What a saved skill or agent card offers: its kind and id, from the
+ * call's output (null once it was deleted, or if it failed). */
+export function savedItem(block: Pick<ToolBlock, "name" | "status" | "output">): { kind: "skill" | "agent"; id: string; name: string } | null {
+  if ((block.name !== "manage_skill" && block.name !== "manage_agent") || block.status !== "done" || !block.output) return null;
+  try {
+    const parsed = JSON.parse(block.output) as { saved?: string; kind?: string; id?: string; name?: string };
+    if (!parsed.saved || !parsed.id || (parsed.kind !== "skill" && parsed.kind !== "agent")) return null;
+    return { kind: parsed.kind, id: parsed.id, name: parsed.name ?? "" };
+  } catch {
+    return null;
+  }
 }
 
 /** The suggestions under a reply. */

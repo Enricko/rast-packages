@@ -1,6 +1,6 @@
 //! The window's viewer: what a chat links to on the public web, opened in a
 //! tab beside the chat. RAST's page may only load its own addresses, so it
-//! comes through AI Agent's server (`GET /api/ai/view?url=&as=`): only
+//! comes through RAST AI's server (`GET /api/ai/view?url=&as=`): only
 //! public addresses (also after redirects, also at connect time), only the
 //! types asked for, and served sandboxed (no scripts, even when opened as a
 //! page):

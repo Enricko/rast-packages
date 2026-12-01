@@ -610,7 +610,7 @@ mod tests {
         let apps = [
             app("files", "File Station", false),
             app("code", "Code Editor", false),
-            app("agent", "AI Agent", false),
+            app("agent", "RAST AI", false),
             app("terminal", "Terminal", false),
             app("wordcraft", "WordCraft", true),
         ];

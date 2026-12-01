@@ -191,10 +191,8 @@ fn claude_refusal(status: u16, body: &str) -> String {
     let said = generic_refusal(status, body);
     let said = said.split_once("): ").map(|(_, s)| s).unwrap_or("");
     let what = match status {
-        401 | 403 => {
-            "Claude refused the sign-in; sign in again under AI Agent settings → Providers"
-                .to_string()
-        }
+        401 | 403 => "Claude refused the sign-in; sign in again under RAST AI settings → Providers"
+            .to_string(),
         429 => "your Claude plan's limit is used up for now; try again later".to_string(),
         _ => return generic_refusal(status, body),
     };
@@ -387,7 +385,7 @@ mod tests {
         let refused = refusal(401, r#"{"error":{"message":"invalid token"}}"#).unwrap();
         assert!(
             refused.contains(
-                "Claude refused the sign-in; sign in again under AI Agent settings → Providers"
+                "Claude refused the sign-in; sign in again under RAST AI settings → Providers"
             ),
             "{refused}"
         );

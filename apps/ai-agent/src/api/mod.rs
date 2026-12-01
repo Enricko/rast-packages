@@ -1,4 +1,4 @@
-//! AI Agent's HTTP routes (`/api/ai/*`), and RAST's shared API helpers.
+//! RAST AI's HTTP routes (`/api/ai/*`), and RAST's shared API helpers.
 
 pub mod ai;
 

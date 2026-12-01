@@ -1,4 +1,4 @@
-// AI Agent's window of a RAST web page app on the server (see
+// RAST AI's window of a RAST web page app on the server (see
 // `app_window.rs`): the page a headless Chrome shows at RAST's own address.
 // It plays the RAST window's part for the app's page, as RAST's
 // `frontend/src/core/web-window.ts`, `web-bridge.ts` and `web-storage.ts` do
@@ -13,7 +13,7 @@
 // - an app that takes no documents from RAST gets the file the window has
 //   ready at its file picker, and what it saves as a download is stored
 //   (`app_frame.js` in the app's frame, messages marked `rastAgentFrame`).
-// AI Agent is reached through the `rastAgent` binding (a JSON message; an
+// RAST AI is reached through the `rastAgent` binding (a JSON message; an
 // asking one carries `call` and is answered by `window.__rast.answer`).
 (() => {
   "use strict";
@@ -24,7 +24,7 @@
   /** How long a save may take once the app handed it over. */
   const SAVE_LIMIT_MS = 120000;
 
-  // ------------------------------------------------------------ AI Agent
+  // ------------------------------------------------------------ RAST AI
 
   const calls = new Map();
   let nextCall = 1;
@@ -293,7 +293,7 @@
 
   // ------------------------------------------------- the account's storage
 
-  /** RAST's `/api/webstorage/…`, through AI Agent (the account's own). */
+  /** RAST's `/api/webstorage/…`, through RAST AI (the account's own). */
   async function relay(path, init = {}) {
     const body = init.body === undefined || init.body === null ? null : typeof init.body === "string" ? new TextEncoder().encode(init.body) : copyBytes(init.body);
     const answer = await ask({
@@ -687,7 +687,7 @@
       return result === undefined ? null : result;
     },
 
-    /** AI Agent's answer to an asking message. */
+    /** RAST AI's answer to an asking message. */
     answer(call, ok, value) {
       const waiting = calls.get(call);
       if (!waiting) return;

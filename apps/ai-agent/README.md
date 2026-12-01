@@ -1,10 +1,10 @@
-# AI Agent
+# RAST AI
 
 RAST's agent harness as an App Center app package (`ai-agent`, app id
 `agent`): chat with the models an administrator connects, with tools, files,
 a web browser, artifacts, a tabbed panel beside the chat for the files and
 web pages a chat names (documents as pages), plan sign-ins with several accounts per provider and a quota tracker. RAST installs it from App Center, runs its server program
-next to itself and opens its window with its window SDK, so AI Agent updates
+next to itself and opens its window with its window SDK, so RAST AI updates
 without a RAST release.
 
 ## Layout
@@ -34,7 +34,7 @@ scripts/build-ui.sh <RAST checkout> --check  # type-check and test only
 ```
 
 The RAST checkout for the window needs `npm ci` in its `frontend/` and should
-be at the pinned commit. To work on AI Agent and RAST together, point the
+be at the pinned commit. To work on RAST AI and RAST together, point the
 crate at a local RAST in a git-ignored `.cargo/config.toml`:
 
 ```toml
@@ -55,6 +55,6 @@ pushed RAST commit before committing.)
    publishes the release.
 4. The catalog workflow lists it (`packages.ai-agent.releaseRepos` in
    `catalog.config.json`); servers then offer the update in App Center and in
-   AI Agent's own window.
+   RAST AI's own window.
 
 Third-party notices: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

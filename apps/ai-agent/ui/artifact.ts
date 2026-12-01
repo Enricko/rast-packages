@@ -1,4 +1,4 @@
-// AI Agent artifacts: what the model showed with the `artifact` tool, as a
+// RAST AI artifacts: what the model showed with the `artifact` tool, as a
 // card in the chat and a tab of the panel beside it (panel.ts). Web pages and SVG pictures show in
 // a sandboxed frame the server serves (scripts run, but in an opaque origin
 // without RAST's session or network: see src/api/ai.rs `get_artifact`);

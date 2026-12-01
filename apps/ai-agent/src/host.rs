@@ -1,4 +1,4 @@
-//! What AI Agent asks of RAST: accounts and groups, File Station, commands,
+//! What RAST AI asks of RAST: accounts and groups, File Station, commands,
 //! live events and the audit log. Beside RAST in one program (its tests),
 //! it calls RAST directly ([`Host::BuiltIn`]); run as a Package Center app, it asks RAST's host API
 //! over `host.sock` ([`Host::Remote`], see `crate::apphost::host_api`).
@@ -31,7 +31,7 @@ use crate::{
     terminal::{RunOutput, TerminalError},
 };
 
-/// AI Agent's own state: its database, key and running replies, and the
+/// RAST AI's own state: its database, key and running replies, and the
 /// RAST it runs in.
 #[derive(Clone)]
 pub struct Agent {
@@ -48,7 +48,7 @@ pub struct Agent {
 }
 
 impl Agent {
-    /// AI Agent beside a RAST in the same program (its tests): its own
+    /// RAST AI beside a RAST in the same program (its tests): its own
     /// database and replies, RAST's key and data folder, and RAST answering
     /// for accounts, files, commands, events and the audit log directly.
     pub fn built_in(state: &AppState, db: SqlitePool) -> Self {
@@ -64,7 +64,7 @@ impl Agent {
         }
     }
 
-    /// AI Agent as its own program: its own database, key and folder.
+    /// RAST AI as its own program: its own database, key and folder.
     pub fn remote(db: SqlitePool, secrets: Arc<Secrets>, data_dir: PathBuf, host: Remote) -> Self {
         Self {
             db,
@@ -78,13 +78,13 @@ impl Agent {
         }
     }
 
-    /// Where AI Agent keeps its files (chat files, the browser's sockets).
+    /// Where RAST AI keeps its files (chat files, the browser's sockets).
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
 }
 
-/// An account, as AI Agent sees it.
+/// An account, as RAST AI sees it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
@@ -153,7 +153,7 @@ const BUILT_IN_APPS: [(&str, &str); 8] = [
     ("terminal", "Terminal"),
 ];
 
-/// RAST, as AI Agent reaches it.
+/// RAST, as RAST AI reaches it.
 #[derive(Clone)]
 pub enum Host {
     BuiltIn(Box<AppState>),
@@ -493,7 +493,7 @@ impl Host {
             .await
     }
 
-    /// The apps the account may open now, AI Agent itself left out.
+    /// The apps the account may open now, RAST AI itself left out.
     pub async fn apps(&self, user: &AuthUser) -> Vec<HostApp> {
         let listed = match self {
             Host::Remote(remote) => remote
@@ -953,7 +953,7 @@ impl Remote {
         call_raw(&self.socket, &self.token, method, path, body, content_type).await
     }
 
-    /// RAST's AI Agent data (`GET /v1/migrate/ai`).
+    /// the RAST AI data RAST kept (`GET /v1/migrate/ai`).
     pub async fn dump(&self) -> Result<Value, String> {
         match self.call(Method::GET, "/v1/migrate/ai", None).await? {
             (status, answer) if status.is_success() => Ok(answer),
@@ -1060,7 +1060,7 @@ impl Remote {
 }
 
 /// Said after a command that ran without its environment variables.
-const ENV_DROPPED: &str = "[AI Agent: this ran without the person's GitHub sign-in (GH_TOKEN, git credentials): RAST's terminal helper is older than RAST. An administrator restarts it with: sudo systemctl restart rast-terminal (open Terminal shells end then). Until then, use the github tools for GitHub.]";
+const ENV_DROPPED: &str = "[RAST AI: this ran without the person's GitHub sign-in (GH_TOKEN, git credentials): RAST's terminal helper is older than RAST. An administrator restarts it with: sudo systemctl restart rast-terminal (open Terminal shells end then). Until then, use the github tools for GitHub.]";
 
 /// RAST's refusal of a command (`/v1/terminal/…`, `/v1/sandbox/…`).
 fn run_error(status: StatusCode, answer: &Value) -> TerminalError {
@@ -1195,7 +1195,7 @@ async fn call_raw(
     Ok((status, media, bytes.to_vec()))
 }
 
-/// Write a file of the account in RAST's own storage (RAST and AI Agent in
+/// Write a file of the account in RAST's own storage (RAST and RAST AI in
 /// one program: tests), as RAST's host API does.
 async fn built_in_write(
     state: &AppState,

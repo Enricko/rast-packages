@@ -1,5 +1,5 @@
 // A file or web page in a tab of the panel beside the chat (panel.ts): a
-// picture, video or PDF; a document (Word, spreadsheet, slides: AI Agent's
+// picture, video or PDF; a document (Word, spreadsheet, slides: RAST AI's
 // server turns it into PDF pages, src/convert.rs); text and code (Markdown
 // rendered, CSV as a table, HTML as a page, each also as source); a web
 // page (in a frame where the site allows one, else a card); other files
@@ -272,7 +272,7 @@ export function createFileView(ctx: AppContext, start: ViewTarget): TabView {
     frame.title = target.title;
     // The browser's own PDF viewer. Each PDF comes with a `sandbox` CSP, a
     // PDF type and nosniff from the server (RAST's previews, chat files,
-    // AI Agent's viewer and converter), so nothing in it runs as this page.
+    // RAST AI's viewer and converter), so nothing in it runs as this page.
     // A `sandbox` attribute here would stop Chrome from showing it at all.
     frame.setAttribute("referrerpolicy", "no-referrer");
     frame.src = src;

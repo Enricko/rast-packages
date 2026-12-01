@@ -192,7 +192,7 @@ pub fn codex_refusal(status: u16, body: &str) -> String {
     let said = generic_refusal(status, body);
     let said = said.split_once("): ").map(|(_, s)| s).unwrap_or("");
     let what = match status {
-        401 | 403 => "ChatGPT refused the sign-in; sign in again under AI Agent settings → Providers".to_string(),
+        401 | 403 => "ChatGPT refused the sign-in; sign in again under RAST AI settings → Providers".to_string(),
         429 => "your ChatGPT plan's Codex limit is used up for now (see chatgpt.com/codex/settings/usage)".to_string(),
         404 => "ChatGPT's Codex does not offer this model to your plan".to_string(),
         _ => return generic_refusal(status, body),

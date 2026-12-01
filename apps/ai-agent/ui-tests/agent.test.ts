@@ -19,6 +19,9 @@ import {
   viewOfUrl,
 } from "../src/apps/agent/view";
 import {
+  madeLabel,
+  noticeLines,
+  savedItem,
   chatStats,
   contextWindow,
   pickWrittenFiles,
@@ -846,4 +849,36 @@ test("written files hide while streaming and highlight one main file once done",
   // Source file beats its test file.
   const fix = ["/app/src/parser.ts", "/app/tests/parser.test.ts"];
   assert.equal(pickWrittenFiles(reply("done", fix.map(write)), fix)?.main, "/app/src/parser.ts");
+});
+
+test("background news shows as its lines, other messages as they are", () => {
+  const notice = {
+    role: "user" as const,
+    content: [{ type: "text", text: "<background-update>\n- Subagent \"Worker\" (s1) finished (done): built\n- Background job bg-1 (make) finished with status done.\n</background-update>", notice: true }],
+  } as unknown as Parameters<typeof noticeLines>[0];
+  assert.deepEqual(noticeLines(notice), [
+    'Subagent "Worker" (s1) finished (done): built',
+    "Background job bg-1 (make) finished with status done.",
+  ]);
+  const plain = { role: "user" as const, content: [{ type: "text", text: "<background-update>\n- x\n</background-update>" }] } as unknown as Parameters<typeof noticeLines>[0];
+  assert.equal(noticeLines(plain), null);
+  assert.equal(noticeLines({ ...notice, role: "assistant" }), null);
+});
+
+test("a saved skill or agent card opens it; a deleted or failed one offers nothing", () => {
+  const card = (name: string, output: string, status = "done") => ({ name, status, output }) as Parameters<typeof savedItem>[0];
+  assert.deepEqual(savedItem(card("manage_skill", JSON.stringify({ saved: "create", kind: "skill", id: "s1", name: "Deploy" }))), { kind: "skill", id: "s1", name: "Deploy" });
+  assert.deepEqual(savedItem(card("manage_agent", JSON.stringify({ saved: "save_subagent", kind: "agent", id: "a1", name: "Reviewer" }))), { kind: "agent", id: "a1", name: "Reviewer" });
+  assert.equal(savedItem(card("manage_skill", JSON.stringify({ deleted: true, kind: "skill", id: "s1" }))), null);
+  assert.equal(savedItem(card("manage_agent", "not json")), null);
+  assert.equal(savedItem(card("manage_agent", JSON.stringify({ saved: "create", kind: "agent", id: "a1" }), "error")), null);
+  assert.equal(savedItem(card("skill", "<skill>…</skill>")), null);
+});
+
+test("who made an agent or skill reads as a short badge", () => {
+  assert.equal(madeLabel("builtin", ""), "Built in");
+  assert.equal(madeLabel("ai", "Ana"), "RAST AI · Ana");
+  assert.equal(madeLabel("ai", ""), "RAST AI");
+  assert.equal(madeLabel("admin", "an administrator"), "");
+  assert.equal(madeLabel(undefined, ""), "");
 });

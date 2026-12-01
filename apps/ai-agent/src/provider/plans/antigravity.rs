@@ -184,16 +184,16 @@ pub(crate) fn chat_url(base_url: &str) -> Option<String> {
 pub(crate) fn refusal(status: u16, body: &str) -> Option<String> {
     let lower = body.to_ascii_lowercase();
     let what = match status {
-        401 => "Google refused the Antigravity sign-in; sign in again under AI Agent settings → Providers".to_string(),
+        401 => "Google refused the Antigravity sign-in; sign in again under RAST AI settings → Providers".to_string(),
         403 if lower.contains("serviceusage")
             || lower.contains("permission")
             || lower.contains("aicode-consumers") =>
         {
-            "Google refused the request for this account's Antigravity project: finish the Antigravity onboarding (open the Antigravity app once, signed in with the same account), then Sign out and Sign in again under AI Agent settings → Providers".to_string()
+            "Google refused the request for this account's Antigravity project: finish the Antigravity onboarding (open the Antigravity app once, signed in with the same account), then Sign out and Sign in again under RAST AI settings → Providers".to_string()
         }
-        403 => "Google refused the request; if this keeps happening, Sign out and Sign in again under AI Agent settings → Providers".to_string(),
+        403 => "Google refused the request; if this keeps happening, Sign out and Sign in again under RAST AI settings → Providers".to_string(),
         429 => "Google's Antigravity limit is used up for now; try again later".to_string(),
-        400 => "Google refused the request; the Cloud Code project may not be onboarded, so sign in again under AI Agent settings → Providers".to_string(),
+        400 => "Google refused the request; the Cloud Code project may not be onboarded, so sign in again under RAST AI settings → Providers".to_string(),
         // Anything else is not about the sign-in: the generic refusal says it.
         _ => return None,
     };

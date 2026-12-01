@@ -980,7 +980,7 @@ export function createActivityPanelView(cb: ActivityCallbacks): ActivityPanelVie
           "p",
           { class: "small muted ai-act-empty" },
           filter === "subagents"
-            ? "No subagents spawned in this chat yet. Click Spawn above or ask AI Agent to launch parallel subagents."
+            ? "No subagents spawned in this chat yet. Click Spawn above or ask RAST AI to launch parallel subagents."
             : filter === "jobs"
               ? "No background jobs in this chat yet."
               : "No live activity yet.",

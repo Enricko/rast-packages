@@ -1,4 +1,4 @@
-// A popover over AI Agent's own window (never the whole desktop): above
+// A popover over RAST AI's own window (never the whole desktop): above
 // its button when there is room (the message box sits at the bottom), else
 // below; kept inside the window. Escape or a click elsewhere closes it.
 

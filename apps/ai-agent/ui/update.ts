@@ -1,5 +1,5 @@
-// AI Agent updates from its own window. When App Center has a newer AI Agent
-// package, administrators get "AI Agent x is ready · Update" under the chat
+// RAST AI updates from its own window. When App Center has a newer RAST AI
+// package, administrators get "RAST AI x is ready · Update" under the chat
 // list; Update installs it (the job's progress shows as a bar) and RAST then
 // opens this window again on the new version. Each account then sees what
 // is new, once per version (whats-new.ts).
@@ -12,7 +12,7 @@ import { debounceTask, type RealtimeStore } from "../../core/realtime";
 import { errorMessage, modal } from "../../core/ui";
 import { whatsNewSince } from "./whats-new";
 
-/** AI Agent's package in App Center. */
+/** RAST AI's package in App Center. */
 const PACKAGE_ID = "ai-agent";
 
 interface PackageUpdate {
@@ -64,7 +64,7 @@ export function updateBanner(ctx: AppContext, realtime: RealtimeStore, isAdmin: 
       h(
         "span",
         { class: "ai-update-text" },
-        h("span", { class: "ai-update-title" }, `AI Agent ${next.to} is ready`),
+        h("span", { class: "ai-update-title" }, `RAST AI ${next.to} is ready`),
         h("span", { class: `ai-update-sub small${error ? " is-error" : " muted"}`, title: error }, error || `You have ${next.from}`),
       ),
       button,
@@ -94,7 +94,7 @@ export function updateBanner(ctx: AppContext, realtime: RealtimeStore, isAdmin: 
     const version = update?.to ?? "";
     show(
       h("span", { class: "ai-update-icon is-done" }, iconSvg("check", 15)),
-      h("span", { class: "ai-update-text" }, h("span", { class: "ai-update-title" }, `AI Agent ${version} is installed`), h("span", { class: "ai-update-sub small muted" }, "Opening it…")),
+      h("span", { class: "ai-update-text" }, h("span", { class: "ai-update-title" }, `RAST AI ${version} is installed`), h("span", { class: "ai-update-sub small muted" }, "Opening it…")),
       h(
         "button",
         {
@@ -118,7 +118,7 @@ export function updateBanner(ctx: AppContext, realtime: RealtimeStore, isAdmin: 
       state = await ctx.api.get<PackageState>(`/api/packages/${PACKAGE_ID}`);
     } catch (error) {
       // Without App Center (or the package), there is nothing to update.
-      if (!(error instanceof ApiError)) console.warn("AI Agent update check", error);
+      if (!(error instanceof ApiError)) console.warn("RAST AI update check", error);
       if (!disposed) show();
       return;
     }
@@ -219,7 +219,7 @@ export function showWhatsNew(ctx: AppContext, current: string | undefined, seen:
   };
   modal({
     within: ctx.root,
-    title: `What's new in AI Agent ${current}`,
+    title: `What's new in RAST AI ${current}`,
     body: h(
       "div",
       { class: "ai-whats-new" },

@@ -1,4 +1,4 @@
-//! AI Agent API (`/api/ai/*`, app `agent`; see [`crate::ai`]).
+//! RAST AI API (`/api/ai/*`, app `agent`; see [`crate::ai`]).
 //!
 //! People who may open the app chat in their own conversations
 //! (`/api/ai/options`, `/api/ai/conversations…`, `/api/ai/usage`).
@@ -162,6 +162,7 @@ pub fn routes() -> Router<Agent> {
             "/api/ai/agents/{id}",
             put(update_agent).delete(delete_agent),
         )
+        .route("/api/ai/library", get(library))
         .route("/api/ai/skills", post(create_skill))
         .route(
             "/api/ai/skills/{id}",
@@ -394,7 +395,7 @@ async fn options(State(state): State<Agent>, user: AuthUser) -> AppResult<Json<V
     let agents: Vec<Value> = ai::agents(&state.db)
         .await?
         .into_iter()
-        .filter(|a| a.enabled)
+        .filter(|a| a.enabled && !a.builtin())
         .filter(|a| {
             a.provider_id
                 .as_deref()
@@ -1695,14 +1696,14 @@ async fn prepare(
     .await?
     .ok_or_else(|| {
         AppError::bad_request(format!(
-            "{} has no account that can answer; an administrator checks it in the AI Agent settings",
+            "{} has no account that can answer; an administrator checks it in RAST AI settings",
             resolved.provider.name
         ))
     })?;
     let (api_key, account, account_id) = (picked.api_key, picked.account_ref, picked.account.id);
     if api_key.is_none() && resolved.provider.kind.needs_key() {
         return Err(AppError::bad_request(format!(
-            "{} has no API key yet; an administrator adds it in the AI Agent settings",
+            "{} has no API key yet; an administrator adds it in RAST AI settings",
             resolved.provider.name
         )));
     }
@@ -1739,18 +1740,23 @@ async fn reply_job(
         .into_iter()
         .filter(|m| m.id < message_id)
         .collect();
+    // The skills the chat's agent carries, in full; the others as a catalog
+    // RAST AI loads from (the skill tool).
     let all_skills = ai::skills(&state.db).await?;
-    let skills: Vec<ai::Skill> = resolved
+    let carried_ids: Vec<String> = resolved
         .agent
         .as_ref()
-        .map(|agent| {
-            agent
-                .skills
-                .iter()
-                .filter_map(|id| all_skills.iter().find(|s| &s.id == id).cloned())
-                .collect()
-        })
+        .map(|agent| agent.skills.clone())
         .unwrap_or_default();
+    let skills: Vec<ai::Skill> = carried_ids
+        .iter()
+        .filter_map(|id| {
+            all_skills
+                .iter()
+                .find(|s| &s.id == id && s.enabled)
+                .cloned()
+        })
+        .collect();
     let workspace = match conversation.workspace_id.as_deref() {
         Some(id) => ai::workspace::get(&state.db, id)
             .await?
@@ -1778,33 +1784,26 @@ async fn reply_job(
     }
     available.pictures = ai::context::sees_images(&resolved.model);
     let today = chrono::Local::now().format("%A, %-d %B %Y").to_string();
-    let mut system = ai::system_prompt(resolved.agent.as_ref(), &skills, user, &today, &available);
-    if available.has(tools::SPAWN_AGENT) {
-        if let Ok(all_agents) = ai::agents(&state.db).await {
-            let main_agents: Vec<&ai::Agent> = all_agents.iter().filter(|a| a.enabled).collect();
-            if !main_agents.is_empty() {
-                system.push_str(
-                    "\n\n## Available Main Agents (reusable via spawn_agent mode=\"main\")\n",
-                );
-                for a in main_agents {
-                    let desc = a.description.trim();
-                    let model_note = if a.model.trim().is_empty() {
-                        String::new()
-                    } else {
-                        format!(" [model: {}]", a.model.trim())
-                    };
-                    if desc.is_empty() {
-                        system.push_str(&format!("- `{}` — **{}**{}\n", a.id, a.name, model_note));
-                    } else {
-                        system.push_str(&format!(
-                            "- `{}` — **{}**{}: {}\n",
-                            a.id, a.name, model_note, desc
-                        ));
-                    }
-                }
-            }
-        }
-    }
+    let catalog = ai::Catalog {
+        skills: if available.has(tools::SKILL) {
+            ai::library::skill_catalog(state, &all_skills, &carried_ids).await
+        } else {
+            String::new()
+        },
+        agents: if available.has(tools::SPAWN_AGENT) {
+            ai::library::agent_catalog(state).await
+        } else {
+            String::new()
+        },
+    };
+    let mut system = ai::system_prompt(
+        resolved.agent.as_ref(),
+        &skills,
+        &catalog,
+        user,
+        &today,
+        &available,
+    );
     if let Some(scope) = &available.workspace {
         system.push_str(&ai::workspace::context(state, user, scope, &available).await);
     }
@@ -1951,7 +1950,7 @@ pub(crate) async fn build_subagent_job(
         ));
     }
     job.request.system.push_str(&format!(
-        "\n\n# Subagent Role: {role_name}\nYou are a parallel worker subagent spawned by a parent AI Agent to complete a focused task independently. Be concise, thorough, and produce clear findings, file edits, or artifacts (using the `artifact` tool when appropriate) so the parent agent and user can use your work immediately."
+        "\n\n# Subagent Role: {role_name}\nYou are a parallel worker subagent spawned by a parent RAST AI to complete a focused task independently. Be concise, thorough, and produce clear findings, file edits, or artifacts (using the `artifact` tool when appropriate) so the parent agent and user can use your work immediately."
     ));
     Ok(job)
 }
@@ -2118,7 +2117,9 @@ struct PromoteSubagentBody {
     model: Option<String>,
 }
 
-/// POST /api/ai/conversations/{id}/subagents/{sub_id}/promote — save a temporary subagent as a permanent Main Agent.
+/// POST /api/ai/conversations/{id}/subagents/{sub_id}/promote — keep a
+/// temporary subagent as an agent every account's chats can start (an
+/// administrator's is theirs to change; anyone else's, its maker's too).
 async fn promote_subagent(
     State(state): State<Agent>,
     user: AuthUser,
@@ -2126,11 +2127,6 @@ async fn promote_subagent(
     Path((id, sub_id)): Path<(String, String)>,
     Json(body): Json<PromoteSubagentBody>,
 ) -> AppResult<Json<Value>> {
-    if !user.is_admin() {
-        return Err(AppError::Forbidden(
-            "only administrators can add Main Agents",
-        ));
-    }
     let conversation = owned(&state, &user, &id, true).await?;
     let (agent, summary) = ai::subagents::promote_to_main(
         &state,
@@ -2142,6 +2138,7 @@ async fn promote_subagent(
         body.system_prompt,
         body.provider_id,
         body.model,
+        if user.is_admin() { "admin" } else { "ai" },
     )
     .await
     .map_err(AppError::bad_request)?;
@@ -2345,6 +2342,125 @@ async fn send_message(
         "message": sent,
         "reply": reply,
     })))
+}
+
+/// The chat goes on by itself with its background news (see
+/// [`ai::notices`]): when no reply runs, its last reply was done (not
+/// stopped, failed or waiting for the person) and it went on fewer than
+/// [`ai::notices::MAX_PER_HOUR`] times in the last hour. It runs as the
+/// account whose work the news is about. Whether a reply started.
+pub(crate) async fn go_on_with_news(state: &Agent, conversation_id: &str) -> Result<bool, String> {
+    let _deciding = state.ai.decide.lock().await;
+    if state.ai.running(conversation_id) {
+        return Ok(false);
+    }
+    let Some(mut conversation) = ai::conversation(&state.db, conversation_id)
+        .await
+        .map_err(|e| e.public_message())?
+    else {
+        return Ok(false);
+    };
+    let last = last_message(state, conversation_id)
+        .await
+        .map_err(|e| e.public_message())?;
+    if !last.is_some_and(|m| m.role == "assistant" && m.status == "done") {
+        return Ok(false);
+    }
+    if ai::notices::recent(state, conversation_id).await >= ai::notices::MAX_PER_HOUR {
+        return Err(
+            "it went on by itself often in the last hour; the news waits for the next message"
+                .into(),
+        );
+    }
+    let Some(user_id) = ai::notices::waiting_for(state, conversation_id).await else {
+        return Ok(false);
+    };
+    let account = match state.host.account(user_id).await {
+        Ok(Some(account)) if account.active => account,
+        _ => return Err("the account whose work it was is gone or turned off".into()),
+    };
+    let user = AuthUser {
+        id: account.id,
+        username: account.username,
+        display_name: account.display_name,
+        role: crate::auth::Role::parse(&account.role).unwrap_or(crate::auth::Role::User),
+        session_id: String::new(),
+        quota_bytes: 0,
+        must_change_password: false,
+    };
+    let prepared = prepare(state, &user, &conversation)
+        .await
+        .map_err(|e| e.public_message())?;
+    let Some(reservation) = state.ai.reserve(conversation_id) else {
+        return Ok(false);
+    };
+    let news = ai::notices::take(state, conversation_id).await;
+    if news.is_empty() {
+        return Ok(false);
+    }
+    let (provider_id, model) = (
+        prepared.resolved.provider.id.clone(),
+        prepared.resolved.model.clone(),
+    );
+    let now = now_ms();
+    let sent_id: i64 = sqlx::query_scalar(
+        "INSERT INTO ai_messages (conversation_id, role, content, status, created_at, finished_at, user_id)
+         VALUES (?, 'user', ?, 'done', ?, ?, ?) RETURNING id",
+    )
+    .bind(conversation_id)
+    .bind(ai::notices::message(&news).to_string())
+    .bind(now)
+    .bind(now)
+    .bind(user.id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+    let reply_id: i64 = sqlx::query_scalar(
+        "INSERT INTO ai_messages (conversation_id, role, content, provider_id, model, status, created_at)
+         VALUES (?, 'assistant', '[]', ?, ?, 'streaming', ?) RETURNING id",
+    )
+    .bind(conversation_id)
+    .bind(&provider_id)
+    .bind(&model)
+    .bind(now)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+    sqlx::query("UPDATE ai_conversations SET updated_at = ? WHERE id = ?")
+        .bind(now)
+        .bind(conversation_id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| e.to_string())?;
+    conversation.updated_at = now;
+    conversation.waiting = false;
+    let job = reply_job(
+        state,
+        &user,
+        &conversation,
+        prepared,
+        reply_id,
+        Vec::new(),
+        Tally::default(),
+    )
+    .await
+    .map_err(|e| e.public_message())?;
+    reservation.start(state.clone(), job);
+    for id in [sent_id, reply_id] {
+        if let Ok(Some(message)) = ai::message(&state.db, id).await {
+            state.host.publish_user_and_admin(
+                "ai.message",
+                conversation.user_id,
+                json!({"conversationId": conversation.id, "message": message.json(), "running": true}),
+            );
+        }
+    }
+    state.host.publish_user_and_admin(
+        "ai.conversation",
+        conversation.user_id,
+        json!({ "conversation": conversation.json(None, true) }),
+    );
+    Ok(true)
 }
 
 /// POST /api/ai/conversations/{id}/stop — also ends a reply waiting for
@@ -2562,7 +2678,7 @@ async fn decide_tool(
     ))
 }
 
-/// Go on with reply `message_id` after AI Agent started again (RAST
+/// Go on with reply `message_id` after RAST AI started again (RAST
 /// restarted while it was written, see [`crate::run::recover`]): as an
 /// answered tool request does, from its stored `blocks`.
 pub(crate) async fn resume(
@@ -3028,7 +3144,7 @@ async fn put_github_client_id(
 async fn connect_github(State(state): State<Agent>, user: AuthUser) -> AppResult<Json<Value>> {
     let client_id = ai::github::client_id(&state.db).await.ok_or_else(|| {
         AppError::bad_request(
-            "GitHub sign-in is not set up yet: an administrator enters the OAuth App's Client ID in AI Agent Settings → GitHub",
+            "GitHub sign-in is not set up yet: an administrator enters the OAuth App's Client ID in RAST AI Settings → GitHub",
         )
     })?;
     ai::github::load_bases(&state.db).await;
@@ -4403,16 +4519,42 @@ async fn create_agent(
     Ok(Json(json!({ "agent": ai::agent(&state.db, &id).await? })))
 }
 
-/// PUT /api/ai/agents/{id}
+/// PUT /api/ai/agents/{id} — administrators: any (a built-in one: on or
+/// off only); others: those RAST AI made for them.
 async fn update_agent(
     State(state): State<Agent>,
-    admin: AdminUser,
+    user: AuthUser,
     ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<AgentBody>,
 ) -> AppResult<Json<Value>> {
-    if ai::agent(&state.db, &id).await?.is_none() {
-        return Err(AppError::NotFound("agent not found"));
+    let existing = ai::agent(&state.db, &id)
+        .await?
+        .ok_or(AppError::NotFound("agent not found"))?;
+    if existing.builtin() && user.is_admin() {
+        sqlx::query("UPDATE ai_agents SET enabled = ?, updated_at = ? WHERE id = ?")
+            .bind(body.enabled as i64)
+            .bind(now_ms())
+            .bind(&id)
+            .execute(&state.db)
+            .await?;
+        audit_admin(
+            &state,
+            &user,
+            &ip,
+            "ai.agent.update",
+            "ai_agent",
+            &id,
+            &existing.name,
+        )
+        .await;
+        config_changed(&state, "agents");
+        return Ok(Json(json!({ "agent": ai::agent(&state.db, &id).await? })));
+    }
+    if !ai::library::may_change(&user, &existing.made_by, existing.created_by) {
+        return Err(AppError::Forbidden(
+            "the account that made it, or an administrator, changes it",
+        ));
     }
     let agent = check_agent(&state, &body).await?;
     sqlx::query(
@@ -4436,7 +4578,7 @@ async fn update_agent(
     .await?;
     audit_admin(
         &state,
-        &admin.0,
+        &user,
         &ip,
         "ai.agent.update",
         "ai_agent",
@@ -4451,20 +4593,30 @@ async fn update_agent(
 /// DELETE /api/ai/agents/{id}
 async fn delete_agent(
     State(state): State<Agent>,
-    admin: AdminUser,
+    user: AuthUser,
     ip: ClientIp,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let existing = ai::agent(&state.db, &id)
         .await?
         .ok_or(AppError::NotFound("agent not found"))?;
+    if existing.builtin() {
+        return Err(AppError::bad_request(
+            "a built-in agent stays: turn it off instead",
+        ));
+    }
+    if !ai::library::may_change(&user, &existing.made_by, existing.created_by) {
+        return Err(AppError::Forbidden(
+            "the account that made it, or an administrator, deletes it",
+        ));
+    }
     sqlx::query("DELETE FROM ai_agents WHERE id = ?")
         .bind(&id)
         .execute(&state.db)
         .await?;
     audit_admin(
         &state,
-        &admin.0,
+        &user,
         &ip,
         "ai.agent.delete",
         "ai_agent",
@@ -4484,48 +4636,28 @@ struct SkillBody {
     description: String,
     #[serde(default)]
     instructions: String,
+    /// Absent: as it is (a new skill: on).
+    enabled: Option<bool>,
+    model_invocable: Option<bool>,
+    user_invocable: Option<bool>,
 }
 
-fn check_skill(body: &SkillBody) -> AppResult<(String, String, String)> {
-    let name = required(&body.name, "the name", ai::MAX_NAME)?;
-    let description = bounded(
-        body.description.trim(),
-        "the description",
-        ai::MAX_DESCRIPTION,
-    )?;
-    if body.instructions.trim().is_empty() {
-        return Err(AppError::bad_request("write the skill's instructions"));
-    }
-    if body.instructions.len() > ai::MAX_INSTRUCTIONS {
-        return Err(AppError::bad_request(format!(
-            "a skill's instructions are limited to {} KiB",
-            ai::MAX_INSTRUCTIONS / 1024
-        )));
-    }
-    Ok((name, description, body.instructions.clone()))
-}
-
-/// POST /api/ai/skills
+/// POST /api/ai/skills (administrators; RAST AI adds them in chats).
 async fn create_skill(
     State(state): State<Agent>,
     admin: AdminUser,
     ip: ClientIp,
     Json(body): Json<SkillBody>,
 ) -> AppResult<Json<Value>> {
-    let (name, description, instructions) = check_skill(&body)?;
-    let id = ai::new_id();
-    let now = now_ms();
-    sqlx::query(
-        "INSERT INTO ai_skills (id, name, description, instructions, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)",
+    let fields = ai::library::check_skill(&body.name, &body.description, &body.instructions)?;
+    let skill = ai::library::create_skill(&state.db, &fields, None).await?;
+    ai::library::set_skill_switches(
+        &state.db,
+        &skill.id,
+        body.enabled.unwrap_or(true),
+        body.model_invocable.unwrap_or(true),
+        body.user_invocable.unwrap_or(true),
     )
-    .bind(&id)
-    .bind(&name)
-    .bind(&description)
-    .bind(&instructions)
-    .bind(now)
-    .bind(now)
-    .execute(&state.db)
     .await?;
     audit_admin(
         &state,
@@ -4533,96 +4665,132 @@ async fn create_skill(
         &ip,
         "ai.skill.create",
         "ai_skill",
-        &id,
-        &name,
+        &skill.id,
+        &skill.name,
     )
     .await;
     config_changed(&state, "skills");
-    Ok(Json(json!({ "id": id })))
+    Ok(Json(
+        json!({ "id": skill.id, "skill": ai::skill(&state.db, &skill.id).await? }),
+    ))
+}
+
+/// The skill `id`, if `user` may change it (administrators: any; others:
+/// those RAST AI made for them).
+async fn changeable_skill(state: &Agent, user: &AuthUser, id: &str) -> AppResult<ai::Skill> {
+    let skill = ai::skill(&state.db, id)
+        .await?
+        .ok_or(AppError::NotFound("skill not found"))?;
+    if !ai::library::may_change(user, &skill.made_by, skill.created_by) {
+        return Err(AppError::Forbidden(
+            "the account that made it, or an administrator, changes it",
+        ));
+    }
+    Ok(skill)
 }
 
 /// PUT /api/ai/skills/{id}
 async fn update_skill(
     State(state): State<Agent>,
-    admin: AdminUser,
+    user: AuthUser,
     ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<SkillBody>,
 ) -> AppResult<Json<Value>> {
-    let (name, description, instructions) = check_skill(&body)?;
-    let changed = sqlx::query(
-        "UPDATE ai_skills SET name = ?, description = ?, instructions = ?, updated_at = ? WHERE id = ?",
+    let skill = changeable_skill(&state, &user, &id).await?;
+    let fields = ai::library::check_skill(&body.name, &body.description, &body.instructions)?;
+    ai::library::update_skill(&state.db, &id, &fields).await?;
+    ai::library::set_skill_switches(
+        &state.db,
+        &id,
+        body.enabled.unwrap_or(skill.enabled),
+        body.model_invocable.unwrap_or(skill.model_invocable),
+        body.user_invocable.unwrap_or(skill.user_invocable),
     )
-    .bind(&name)
-    .bind(&description)
-    .bind(&instructions)
-    .bind(now_ms())
-    .bind(&id)
-    .execute(&state.db)
-    .await?
-    .rows_affected();
-    if changed == 0 {
-        return Err(AppError::NotFound("skill not found"));
-    }
+    .await?;
     audit_admin(
         &state,
-        &admin.0,
+        &user,
         &ip,
         "ai.skill.update",
         "ai_skill",
         &id,
-        &name,
+        &fields.name,
     )
     .await;
     config_changed(&state, "skills");
-    Ok(Json(json!({ "id": id })))
+    Ok(Json(json!({ "skill": ai::skill(&state.db, &id).await? })))
 }
 
 /// DELETE /api/ai/skills/{id} (agents stop carrying it).
 async fn delete_skill(
     State(state): State<Agent>,
-    admin: AdminUser,
+    user: AuthUser,
     ip: ClientIp,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
-    let name: Option<String> = sqlx::query_scalar("SELECT name FROM ai_skills WHERE id = ?")
-        .bind(&id)
-        .fetch_optional(&state.db)
-        .await?;
-    let name = name.ok_or(AppError::NotFound("skill not found"))?;
-    let mut tx = state.db.begin().await?;
-    sqlx::query("DELETE FROM ai_skills WHERE id = ?")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    for row in sqlx::query("SELECT id, skills FROM ai_agents")
-        .fetch_all(&mut *tx)
-        .await?
-    {
-        let skills: Vec<String> =
-            serde_json::from_str(&row.get::<String, _>("skills")).unwrap_or_default();
-        if skills.contains(&id) {
-            let kept: Vec<&String> = skills.iter().filter(|s| **s != id).collect();
-            sqlx::query("UPDATE ai_agents SET skills = ? WHERE id = ?")
-                .bind(serde_json::to_string(&kept).unwrap_or_else(|_| "[]".into()))
-                .bind(row.get::<String, _>("id"))
-                .execute(&mut *tx)
-                .await?;
-        }
-    }
-    tx.commit().await?;
+    let skill = changeable_skill(&state, &user, &id).await?;
+    ai::library::delete_skill(&state.db, &id).await?;
     audit_admin(
         &state,
-        &admin.0,
+        &user,
         &ip,
         "ai.skill.delete",
         "ai_skill",
         &id,
-        &name,
+        &skill.name,
     )
     .await;
     config_changed(&state, "skills");
     Ok(Json(json!({ "deleted": true })))
+}
+
+/// GET /api/ai/library — every account's agents and skills, who made each
+/// and which the account may change (Settings for everyone; administrators
+/// also read them in the overview).
+async fn library(State(state): State<Agent>, user: AuthUser) -> AppResult<Json<Value>> {
+    let agents = ai::agents(&state.db).await?;
+    let skills = ai::skills(&state.db).await?;
+    let makers = ai::library::makers(
+        &state,
+        agents
+            .iter()
+            .map(|a| a.created_by)
+            .chain(skills.iter().map(|s| s.created_by)),
+    )
+    .await;
+    let agents: Vec<Value> = agents
+        .iter()
+        .filter(|a| a.enabled || user.is_admin())
+        .map(|a| {
+            let mine = ai::library::may_change(&user, &a.made_by, a.created_by);
+            let mut item = if mine || a.made_by != "admin" || user.is_admin() {
+                serde_json::to_value(a).unwrap_or_default()
+            } else {
+                a.public_json()
+            };
+            item["madeBy"] = json!(a.made_by);
+            item["enabled"] = json!(a.enabled);
+            item["maker"] = json!(makers.name(&a.made_by, a.created_by));
+            item["mine"] = json!(mine);
+            item
+        })
+        .collect();
+    let skills: Vec<Value> = skills
+        .iter()
+        .filter(|s| s.enabled || user.is_admin())
+        .map(|s| {
+            let mut item = serde_json::to_value(s).unwrap_or_default();
+            item["maker"] = json!(makers.name(&s.made_by, s.created_by));
+            item["mine"] = json!(ai::library::may_change(&user, &s.made_by, s.created_by));
+            item
+        })
+        .collect();
+    Ok(Json(json!({
+        "agents": agents,
+        "skills": skills,
+        "tools": tools::ALL.iter().map(|name| json!({"name": name, "label": tools::label(name)})).collect::<Vec<_>>(),
+    })))
 }
 
 #[derive(Debug, Deserialize)]

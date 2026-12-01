@@ -10,7 +10,7 @@
 //!   can be reused across all other conversations.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -40,12 +40,12 @@ const SUBAGENT_AUTO_TOOLS: &[&str] = &[
     tools::JOB_OUTPUT,
     tools::LIST_AGENTS,
     tools::WAIT_AGENTS,
+    tools::SKILL,
 ];
 
 #[derive(Debug, Default)]
 struct Inner {
     notifiers: HashMap<String, Arc<Notify>>,
-    notices: HashMap<String, VecDeque<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -67,6 +67,8 @@ impl Subagents {
             .clone()
     }
 
+    /// A subagent of `parent_id` ended: wake whoever waits for it, and
+    /// say so for the parent's news (see [`super::notices`]).
     pub fn notify_finished(
         &self,
         parent_id: &str,
@@ -74,37 +76,19 @@ impl Subagents {
         subagent_name: &str,
         status: &str,
         snippet: &str,
-    ) {
+    ) -> String {
         let notify = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let notice = if snippet.is_empty() {
-                format!(
-                    "Subagent \"{subagent_name}\" ({subagent_id}) finished with status: {status}."
-                )
-            } else {
-                format!(
-                    "Subagent \"{subagent_name}\" ({subagent_id}) finished ({status}): {snippet}"
-                )
-            };
-            let q = inner.notices.entry(parent_id.to_string()).or_default();
-            q.push_back(notice);
-            while q.len() > 20 {
-                q.pop_front();
-            }
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.notifiers.get(parent_id).cloned()
         };
         if let Some(n) = notify {
             n.notify_waiters();
         }
-    }
-
-    pub fn drain_notices(&self, parent_id: &str) -> Vec<String> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
-            .notices
-            .remove(parent_id)
-            .map(|q| q.into_iter().collect())
-            .unwrap_or_default()
+        if snippet.is_empty() {
+            format!("Subagent \"{subagent_name}\" ({subagent_id}) finished with status: {status}.")
+        } else {
+            format!("Subagent \"{subagent_name}\" ({subagent_id}) finished ({status}): {snippet}")
+        }
     }
 }
 
@@ -395,11 +379,13 @@ async fn find_main_agent(
     if q.is_empty() {
         return Ok(None);
     }
-    let all = super::agents(pool).await.map_err(|e| e.to_string())?;
-    let found = all
+    let all: Vec<super::Agent> = super::agents(pool)
+        .await
+        .map_err(|e| e.to_string())?
         .into_iter()
-        .find(|a| (a.enabled || owner.is_admin()) && (a.id == q || a.name.eq_ignore_ascii_case(q)));
-    Ok(found)
+        .filter(|a| a.enabled || owner.is_admin())
+        .collect();
+    Ok(super::library::find_agent(&all, q).cloned())
 }
 
 async fn effective_parent_model(
@@ -485,7 +471,7 @@ pub async fn spawn(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let want_main = explicit_mode.as_deref() == Some("main")
+    let want_main = matches!(explicit_mode.as_deref(), Some("main" | "agent"))
         || (explicit_mode.is_none() && agent_ref.is_some());
 
     let resolved_main: Option<super::Agent> = if want_main {
@@ -493,20 +479,17 @@ pub async fn spawn(
         match find_main_agent(&state.db, owner, lookup).await? {
             Some(a) => Some(a),
             None => {
-                let avail: Vec<String> = super::agents(&state.db)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|a| a.enabled || owner.is_admin())
-                    .map(|a| format!("{} ({})", a.name, a.id))
-                    .collect();
+                let avail: Vec<String> =
+                    super::library::spawnable(super::agents(&state.db).await.unwrap_or_default())
+                        .into_iter()
+                        .map(|a| a.name)
+                        .collect();
                 let hint = if avail.is_empty() {
-                    "No Main Agents are configured yet; use mode: \"temporary\" instead."
-                        .to_string()
+                    "Use mode: \"temporary\" instead, or make one with manage_agent.".to_string()
                 } else {
-                    format!("Available Main Agents: {}.", avail.join(", "))
+                    format!("The agents are: {}.", avail.join(", "))
                 };
-                return Err(format!("Main Agent {lookup:?} was not found. {hint}"));
+                return Err(format!("There is no agent {lookup:?}. {hint}"));
             }
         }
     } else {
@@ -655,6 +638,9 @@ pub async fn promote_to_main(
     system_prompt_override: Option<String>,
     provider_id_override: Option<String>,
     model_override: Option<String>,
+    // `admin` (an administrator's Save in the window) or `ai` (RAST AI's
+    // manage_agent, or anyone else's Save).
+    made_by: &str,
 ) -> Result<(super::Agent, SubagentSummary), String> {
     let child = super::conversation(&state.db, subagent_id)
         .await
@@ -744,8 +730,9 @@ pub async fn promote_to_main(
     let mut tx = state.db.begin().await.map_err(|e| e.to_string())?;
     sqlx::query(
         "INSERT INTO ai_agents (id, name, description, system_prompt, provider_id, model, skills, tools,
-                                temperature, max_output_tokens, enabled, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, '[]', NULL, NULL, NULL, 1, ?, ?)",
+                                temperature, max_output_tokens, enabled, made_by, created_by,
+                                created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, '[]', NULL, NULL, NULL, 1, ?, ?, ?, ?)",
     )
     .bind(&new_agent_id)
     .bind(&name)
@@ -753,6 +740,8 @@ pub async fn promote_to_main(
     .bind(&system_prompt)
     .bind(&provider_id)
     .bind(&model)
+    .bind(if made_by == "admin" { "admin" } else { "ai" })
+    .bind((made_by != "admin").then_some(owner.id))
     .bind(now)
     .bind(now)
     .execute(&mut *tx)
@@ -1227,12 +1216,17 @@ mod tests {
     }
 
     #[test]
-    fn subagent_notices_drain_once() {
+    fn a_finished_subagent_says_so() {
         let mgr = Subagents::new();
-        mgr.notify_finished("p1", "s1", "Researcher", "done", "Found 3 APIs");
-        let drained = mgr.drain_notices("p1");
-        assert_eq!(drained.len(), 1);
-        assert!(drained[0].contains("Researcher"));
-        assert!(mgr.drain_notices("p1").is_empty());
+        let news = mgr.notify_finished("p1", "s1", "Researcher", "done", "Found 3 APIs");
+        assert_eq!(
+            news,
+            "Subagent \"Researcher\" (s1) finished (done): Found 3 APIs"
+        );
+        let news = mgr.notify_finished("p1", "s2", "Worker", "error", "");
+        assert_eq!(
+            news,
+            "Subagent \"Worker\" (s2) finished with status: error."
+        );
     }
 }

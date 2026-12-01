@@ -1,5 +1,5 @@
 //! Group spaces: a RAST group whose shared workspace is on (Control Panel →
-//! Groups, RAST host API 7) has a space in AI Agent beside each member's own
+//! Groups, RAST host API 7) has a space in RAST AI beside each member's own
 //! chats.
 //!
 //! - Its chats belong to the group (`ai_conversations.group_id`): every

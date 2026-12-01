@@ -263,7 +263,7 @@ pub(crate) fn chat_url(_base_url: &str) -> Option<String> {
 pub(crate) fn refusal(status: u16, body: &str) -> Option<String> {
     let what = match status {
         401 | 403 => {
-            "GitHub Copilot refused the sign-in; sign in again under AI Agent settings → Providers"
+            "GitHub Copilot refused the sign-in; sign in again under RAST AI settings → Providers"
         }
         404 => "GitHub Copilot does not offer this model to your plan",
         429 => "your GitHub Copilot rate limit is used up for now",

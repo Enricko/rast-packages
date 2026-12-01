@@ -1,11 +1,57 @@
-# Changelog — AI Agent
+# Changelog — RAST AI
 
-AI Agent is RAST's agent harness, an App Center app package (`ai-agent`,
+RAST AI (called AI Agent until 1.16.0) is RAST's agent harness, an App Center app package (`ai-agent`,
 app id `agent`). Versions follow `VERSION` in `src/app.rs`; each release is
 the tag `ai-agent-v<version>` in this repository. What each version brings
 to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
+
+### Changed
+- **AI Agent is now called RAST AI** in its window, App Center, messages and
+  docs. The package id `ai-agent`, app id `agent`, `/api/ai/*`, the binary
+  `rast-ai-agent`, the tags `ai-agent-v*` and `agent.db` stay, so installs,
+  data and updates carry on; uploads keep going to `/AI Agent/Uploads`, where
+  earlier chats find their files. Its default instructions say who it is.
+
+### Added
+- **Agents and skills, Claude Code's way** (`src/library.rs`,
+  `migrations/0011_agents_skills_news.sql`). Every chat's instructions list
+  the skills (name, who made it, what it is for) and the agents it can start
+  (name, when to use it), with rules on when to use them unasked: long jobs
+  to a background subagent, independent parts in parallel, looking around to
+  Explorer, a fitting skill read before starting. The `skill` tool reads a
+  skill's instructions (every agent keeps it); skills an agent carries stay
+  in its instructions in full. Skills have switches: on, picked by RAST AI,
+  started with /command.
+- **Built-in agents Explorer and Worker** (rows `builtin-explorer`,
+  `builtin-worker`; their text comes from the code, an administrator turns
+  them on or off). Explorer only reads (files, server, web, GitHub); Worker
+  has every tool of the account. An agent named like one takes its place.
+- **RAST AI makes agents and skills itself**: `manage_skill` (create,
+  update, delete) and `manage_agent` (create, update, delete, save_subagent
+  to keep a temporary subagent). Saved at once for every account (who made
+  each is kept: `made_by` `ai`, `created_by`); the maker or an administrator
+  changes or deletes it. The chat's card opens it in Settings or deletes it.
+  `spawn_agent` takes `agent` (a name) beside the older `mode`/`agent_id`.
+- **Background news that survives a restart, and chats that go on by
+  themselves** (`src/notices.rs`, table `ai_notices`). A subagent or
+  background process that ends leaves news for its chat; the reply writing
+  reads it at its next step, and an idle chat whose last reply was done goes
+  on with it (a `<background-update>` message, one quiet line in the
+  window), as the account whose work it was, at most 20 times an hour per
+  chat. A subagent waiting for the person's answer says so the same way.
+  Chats with news waiting go on after a start.
+- `GET /api/ai/library`: every account's agents and skills with who made
+  each and which the account may change; Settings → Agents and Skills for
+  everyone.
+
+### Changed (API)
+- `PUT`/`DELETE /api/ai/skills/{id}` and `/api/ai/agents/{id}` take the
+  account that RAST AI made it for as well as administrators; a built-in
+  agent takes only on/off and stays. Saving a temporary subagent as an agent
+  works for every account. Skills take `enabled`, `modelInvocable` and
+  `userInvocable`. The chat's agent list leaves the built-in agents out.
 
 ## [1.16.0] - 2026-11-29
 

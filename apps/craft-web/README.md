@@ -15,7 +15,7 @@ From RAST 0.9.20 the page comes with RAST's bridge script, which runs an app
 that follows ArtCraft's Craft web host contract in its same-document host
 mode: the window opens the person's RAST file in it, Save writes the file
 back, Save As and exports ask for a folder, and the app's page command API
-answers other apps (AI Agent's `use_app`). `crafts.json` says what each
+answers other apps (RAST AI's `use_app`). `crafts.json` says what each
 packaged build carries: `files` (the host mode: documents from RAST, with
 `opens` for File Station's "Open with") and `commands` (the page command
 API). The others open files from the person's device and save downloads.

@@ -1237,7 +1237,7 @@ async fn proxy_for(cell: &OnceCell<(SocketAddr, u16)>, reach: Reach) -> Result<u
         .await
         .copied()?;
     if at != reach.at {
-        return Err("RAST moved to another address: AI Agent starts again to follow it".into());
+        return Err("RAST moved to another address: RAST AI starts again to follow it".into());
     }
     Ok(port)
 }

@@ -1,7 +1,7 @@
 //! Commands a message may start with: `/plan Build a profile site`.
 //!
 //! Typing `/` in the chat box lists them (`GET /api/ai/options`,
-//! `commands`): AI Agent's own, then the skills administrators wrote (each
+//! `commands`): RAST AI's own, then the skills administrators wrote (each
 //! under its name in lowercase with dashes). A message that starts with one
 //! carries it as a `command` block with its instructions, and the model
 //! reads them with that message ([`crate::files::user_turn`]). `/new` is the
@@ -23,7 +23,7 @@ pub struct Command {
     pub instructions: String,
 }
 
-/// AI Agent's own commands: name, what it does, icon, instructions.
+/// RAST AI's own commands: name, what it does, icon, instructions.
 const BUILT_IN: [(&str, &str, &str, &str); 7] = [
     ("new", "Start a new chat", "compose", ""),
     (
@@ -88,13 +88,14 @@ pub fn slug(name: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
-/// Every command, AI Agent's own first; a skill named like one of them
+/// Every command, RAST AI's own first; a skill named like one of them
 /// takes its place.
 pub async fn list(pool: &SqlitePool) -> Vec<Command> {
     let skills: Vec<Command> = crate::skills(pool)
         .await
         .unwrap_or_default()
         .into_iter()
+        .filter(|skill| skill.enabled && skill.user_invocable)
         .filter_map(|skill| {
             let name = slug(&skill.name);
             (!name.is_empty() && name != "new").then(|| Command {

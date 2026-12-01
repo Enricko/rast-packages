@@ -1,5 +1,5 @@
 //! The apps' windows on the server: `use_app` works in a window of the app
-//! that AI Agent keeps on the server, so the work goes on when the person
+//! that RAST AI keeps on the server, so the work goes on when the person
 //! closes RAST (a reply of hours keeps working in WordCraft without their
 //! browser).
 //!
@@ -1208,7 +1208,7 @@ async fn prepare(cdp: &Cdp, rast: SocketAddr) -> Result<(String, String), String
     Ok((target, page))
 }
 
-/// The window's events: its page asked for, what the page tells AI Agent,
+/// The window's events: its page asked for, what the page tells RAST AI,
 /// and the page stopping.
 async fn listen(
     window: Weak<Window>,

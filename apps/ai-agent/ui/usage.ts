@@ -1,4 +1,4 @@
-// AI Agent usage: cards for today, this week and this month, a bar per day
+// RAST AI usage: cards for today, this week and this month, a bar per day
 // and a table per model, each with what the tokens are worth at API prices.
 // Shared by the administrators' page for an account and everyone's own
 // Usage view.

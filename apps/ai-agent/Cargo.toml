@@ -3,7 +3,7 @@ name = "rast-ai-agent"
 version = "1.16.0"
 edition = "2021"
 rust-version = "1.94"
-description = "AI Agent: RAST's agent harness, an App Center app package"
+description = "RAST AI: RAST's agent harness, an App Center app package"
 license = "MIT"
 repository = "https://github.com/Enricko/rast-packages"
 publish = false
@@ -18,7 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 # RAST's library: accounts, the audit log, the sandbox, the app host. Pinned
-# to the RAST commit this AI Agent builds against (RAST_REV in the workflow
+# to the RAST commit this RAST AI builds against (RAST_REV in the workflow
 # reads it from here).
 rast = { git = "https://github.com/Enricko/rast", rev = "6d716714e7ef502d33048d294338b6aade853561" }
 axum = { version = "0.8.9", features = ["macros", "ws"] }

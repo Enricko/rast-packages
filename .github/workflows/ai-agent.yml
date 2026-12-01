@@ -1,6 +1,6 @@
-name: AI Agent
+name: RAST AI
 
-# AI Agent's App Center package (`ai-agent`), from apps/ai-agent: tests on
+# RAST AI's App Center package (`ai-agent`), from apps/ai-agent: tests on
 # every change to it; on a tag `ai-agent-v<version>` (or by hand) its window
 # bundle and server program, natively on x86_64 and aarch64, published as
 # the release of that tag here. The catalog workflow finds these releases
@@ -29,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "AI Agent version to release, without the prefix (e.g. 1.4.0)"
+        description: "RAST AI version to release, without the prefix (e.g. 1.4.0)"
         required: true
         type: string
 
@@ -256,6 +256,6 @@ jobs:
           set -euo pipefail
           version="${{ needs.prepare.outputs.version }}"
           tag="${{ needs.prepare.outputs.tag }}"
-          notes="AI Agent ${version} for RAST's App Center (package ai-agent). Installed and updated from App Center; RAST 0.9.17 or later. Built against RAST ${{ needs.prepare.outputs.rast_rev }}."
+          notes="RAST AI ${version} for RAST's App Center (package ai-agent). Installed and updated from App Center; RAST 0.9.17 or later. Built against RAST ${{ needs.prepare.outputs.rast_rev }}."
           gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "AI Agent ${version}" --notes "$notes" --latest=false
+            --target "$GITHUB_SHA" --title "RAST AI ${version}" --notes "$notes" --latest=false

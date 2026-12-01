@@ -63,9 +63,9 @@ const MAX_COMMIT_FILES: usize = 1000;
 const MAX_COMMIT_FILE_BYTES: usize = 50 * 1024 * 1024;
 
 pub const NOT_CONNECTED: &str =
-    "GitHub is not connected for this account: the person connects it in AI Agent Settings → GitHub";
+    "GitHub is not connected for this account: the person connects it in RAST AI Settings → GitHub";
 const SIGN_IN_AGAIN: &str =
-    "GitHub refused the token (it was revoked or has expired): the person connects GitHub again in AI Agent Settings → GitHub";
+    "GitHub refused the token (it was revoked or has expired): the person connects GitHub again in RAST AI Settings → GitHub";
 
 // ------------------------------------------------------------- addresses
 
@@ -199,7 +199,7 @@ pub async fn token(state: &Agent, user_id: i64) -> Result<String, String> {
         .ok_or(NOT_CONNECTED)?;
     let sealed: String = row.get("token");
     state.secrets.decrypt_string(&sealed).map_err(|_| {
-        "GitHub's sign-in could not be opened: the person connects GitHub again in AI Agent Settings → GitHub".to_string()
+        "GitHub's sign-in could not be opened: the person connects GitHub again in RAST AI Settings → GitHub".to_string()
     })
 }
 
@@ -351,7 +351,7 @@ fn refusal(error: &str, said: &str) -> String {
     match error {
         "device_flow_disabled" => "Device Flow is off for this GitHub OAuth App: an administrator ticks Enable Device Flow in the app's settings on GitHub".into(),
         "unauthorized_client" | "incorrect_client_credentials" | "Not Found" => {
-            "GitHub does not know this Client ID: an administrator checks it in AI Agent Settings → GitHub".into()
+            "GitHub does not know this Client ID: an administrator checks it in RAST AI Settings → GitHub".into()
         }
         "expired_token" => "The code expired before it was approved: start again".into(),
         "access_denied" => "The sign-in was cancelled on GitHub: start again".into(),
@@ -1465,7 +1465,7 @@ pub async fn command_env(state: &Agent, user_id: i64) -> Option<Vec<(String, Str
 pub async fn context(pool: &SqlitePool, user_id: i64, has_tools: bool, shell_git: bool) -> String {
     let Some(connection) = connection(pool, user_id).await else {
         return if client_id(pool).await.is_some() {
-            "\n\n# GitHub\nThe person has not connected GitHub. For work on GitHub, tell them to connect it in AI Agent Settings → GitHub (they type a short code on github.com).".into()
+            "\n\n# GitHub\nThe person has not connected GitHub. For work on GitHub, tell them to connect it in RAST AI Settings → GitHub (they type a short code on github.com).".into()
         } else {
             String::new()
         };

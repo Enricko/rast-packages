@@ -1,4 +1,4 @@
-//! Files people add to their AI Agent messages.
+//! Files people add to their RAST AI messages.
 //!
 //! Images (PNG, JPEG, GIF, WebP) and PDFs up to [`MAX_FILE_BYTES`] go to
 //! the model as they are; text files (any UTF-8 text: notes, code, CSV,
@@ -49,7 +49,7 @@ const MAX_SENT_BYTES: usize = 20 * 1024 * 1024;
 const UNSENT_FOR_MS: i64 = 24 * 3600 * 1000;
 
 pub const UNSUPPORTED: &str =
-    "AI Agent reads images (PNG, JPEG, GIF, WebP), PDFs and text files; this file is none of these";
+    "RAST AI reads images (PNG, JPEG, GIF, WebP), PDFs and text files; this file is none of these";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
@@ -272,7 +272,7 @@ pub async fn store(
         Ok(_) => {
             let _ = tokio::fs::remove_file(&path).await;
             Err(AppError::PayloadTooLarge(
-                "AI Agent keeps up to 500 MiB of files per account; deleting chats with files makes room",
+                "RAST AI keeps up to 500 MiB of files per account; deleting chats with files makes room",
             ))
         }
         Err(e) => {
@@ -467,7 +467,7 @@ pub async fn from_rast(
         })?;
     if entry.size as u64 > max {
         return Err(AppError::PayloadTooLarge(
-            "that file is larger than AI Agent takes (see its settings)",
+            "that file is larger than RAST AI takes (see its settings)",
         ));
     }
     Ok(json!({

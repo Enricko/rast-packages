@@ -1,4 +1,4 @@
-// Small pictures for the AI Agent: a mark per provider (its logo, or its
+// Small pictures for RAST AI: a mark per provider (its logo, or its
 // initials, on a colour that recalls it) and an avatar per agent (a gradient
 // picked from its name, so each agent keeps its own look everywhere).
 

@@ -391,11 +391,11 @@ def update(config: dict, scripts: Path, report: Path) -> None:
 def what_it_does(app: dict) -> str:
     """How the app works in RAST, as its description says it."""
     if app.get("files") and app.get("commands"):
-        return "it opens and saves files in your RAST files, and AI Agent can work in it"
+        return "it opens and saves files in your RAST files, and RAST AI can work in it"
     if app.get("files"):
         return "it opens and saves files in your RAST files"
     if app.get("commands"):
-        return "open files from your device and save them as downloads; AI Agent can work in it"
+        return "open files from your device and save them as downloads; RAST AI can work in it"
     return "open files from your device and save them as downloads"
 
 

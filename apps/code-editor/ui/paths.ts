@@ -15,7 +15,7 @@ export function parentOf(path: string): string {
 }
 
 /**
- * What "Ask AI" puts in AI Agent's message box: the selected lines in a code
+ * What "Ask AI" puts in RAST AI's message box: the selected lines in a code
  * block (a longer fence when they hold backticks; at most `max` characters),
  * else the file's path.
  */

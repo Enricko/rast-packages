@@ -1,11 +1,11 @@
-//! AI Agent as its own program: the server of the Package Center app
+//! RAST AI as its own program: the server of the Package Center app
 //! `agent` (binary `rast-ai-agent`). RAST starts it with the app's sockets,
 //! token and data folder in its environment (see `crate::apphost`), signs
 //! people in, checks CSRF and app access, and forwards `/api/ai/*` here with
 //! the account in `X-Rast-User`.
 //!
 //! Its data lives in `<RAST_APP_DATA>/agent.db` with its own key
-//! (`secret.key`). On its first start it takes AI Agent's data from RAST
+//! (`secret.key`). On its first start it takes RAST AI's data from RAST
 //! (dump and restore through the host API; RAST keeps its copy), and it
 //! forgets the chats of accounts RAST removed.
 
@@ -39,11 +39,11 @@ use crate::{
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
-/// AI Agent's own version: its App Center package (`ai-agent`), released by
+/// RAST AI's own version: its App Center package (`ai-agent`), released by
 /// tagging `ai-agent-v<VERSION>` (.github/workflows/ai-agent.yml checks it).
 pub const VERSION: &str = "1.16.0";
 
-/// Set once RAST's AI Agent data was taken (Unix ms, or `none`).
+/// Set once the RAST AI data RAST kept was taken (Unix ms, or `none`).
 const TAKEN_OVER: &str = "agent.takenOverAt";
 /// How often removed accounts are looked for.
 const TIDY_EVERY: Duration = Duration::from_secs(600);
@@ -101,7 +101,7 @@ async fn run() -> Result<(), String> {
     let remote = Remote::connect(host_socket, token.clone()).await?;
     tracing::info!(
         rast = %remote.info.rast_version,
-        "AI Agent {VERSION} starting"
+        "RAST AI {VERSION} starting"
     );
     let pool = db::connect_with(&data_dir.join("agent.db"), 8, &MIGRATOR)
         .await
@@ -113,10 +113,14 @@ async fn run() -> Result<(), String> {
     if let Err(error) = take_over(&agent).await {
         // Started again, it tries again; RAST keeps its copy meanwhile.
         return Err(format!(
-            "AI Agent's data could not be taken from RAST: {error}"
+            "RAST AI's data could not be taken from RAST: {error}"
         ));
     }
+    if let Err(error) = super::library::ensure_builtin(&agent.db).await {
+        tracing::warn!(%error, "could not add the built-in agents");
+    }
     super::run::recover(&agent).await;
+    super::notices::recover(&agent).await;
     super::files::sweep(&agent.db, agent.data_dir()).await;
     super::convert::sweep(agent.data_dir());
     super::spawn_price_refresh(agent.db.clone(), agent.secrets.clone());
@@ -211,7 +215,7 @@ async fn identify(State(token): State<Arc<String>>, mut request: Request, next: 
 /// Columns RAST encrypted with its key: the app encrypts them with its own.
 const SEALED: [(&str, &str); 2] = [("ai_providers", "api_key"), ("ai_providers", "sign_in")];
 
-/// Take AI Agent's data from RAST, once.
+/// Take RAST AI's data from RAST, once.
 async fn take_over(agent: &Agent) -> Result<(), String> {
     if db::get_setting(&agent.db, TAKEN_OVER).await.is_some() {
         return Ok(());
@@ -221,7 +225,7 @@ async fn take_over(agent: &Agent) -> Result<(), String> {
     };
     let dump = remote.dump().await?;
     if dump["available"] != true {
-        tracing::info!("RAST has no AI Agent data to hand over");
+        tracing::info!("RAST has no RAST AI data to hand over");
         db::set_setting(&agent.db, TAKEN_OVER, "none")
             .await
             .map_err(|e| e.to_string())?;
@@ -320,6 +324,12 @@ async fn take_over(agent: &Agent) -> Result<(), String> {
             let Some(object) = row.as_object() else {
                 continue;
             };
+            // agent.db has the built-in agents of its own (migration 0011).
+            if table == "ai_agents"
+                && object.get("made_by").and_then(Value::as_str) == Some("builtin")
+            {
+                continue;
+            }
             let names: Vec<&String> = object.keys().filter(|k| columns.contains(*k)).collect();
             if names.is_empty() {
                 continue;
@@ -377,7 +387,7 @@ async fn take_over(agent: &Agent) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
     remote.handed_over().await?;
-    tracing::info!("took AI Agent's data from RAST: {}", counts.join(", "));
+    tracing::info!("took RAST AI's data from RAST: {}", counts.join(", "));
     Ok(())
 }
 
@@ -422,7 +432,7 @@ pub async fn forget_removed_accounts(agent: &Agent) {
     let known: Vec<i64> = accounts.iter().map(|a| a.id).collect();
     match forget_all_but(&agent.db, agent.data_dir(), &known).await {
         Ok(gone) if !gone.is_empty() => {
-            tracing::info!(accounts = ?gone, "forgot the AI Agent data of removed accounts")
+            tracing::info!(accounts = ?gone, "forgot RAST AI data of removed accounts")
         }
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "could not forget removed accounts"),
@@ -487,7 +497,7 @@ mod tests {
         let notes = include_str!("../ui/whats-new.ts");
         assert!(
             notes.contains(&format!("version: \"{VERSION}\"")),
-            "add AI Agent {VERSION} to frontend/src/apps/agent/whats-new.ts"
+            "add RAST AI {VERSION} to frontend/src/apps/agent/whats-new.ts"
         );
     }
 

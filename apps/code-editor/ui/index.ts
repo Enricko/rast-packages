@@ -1,6 +1,6 @@
 // Code Editor: a folder of the person's RAST files on the left, its files in
 // tabs, CodeMirror to write in. Files are read and written with RAST's files
-// API, so what AI Agent or anyone else changes shows here as it happens
+// API, so what RAST AI or anyone else changes shows here as it happens
 // (`file.changed`), and unsaved changes stay in the browser until saved.
 
 import { EditorState, type Extension } from "@codemirror/state";
@@ -54,7 +54,7 @@ interface Place {
   root?: string;
   tabs?: string[];
   active?: string | null;
-  /** Open this file (from File Station, AI Agent, …), at this line. */
+  /** Open this file (from File Station, RAST AI, …), at this line. */
   path?: string;
   line?: number;
 }
@@ -453,7 +453,7 @@ export function mountCodeEditor(ctx: AppContext): AppInstance {
         const overwrite = await confirmDialog({
           within: ctx.root,
           title: `${baseName(tab.path)} changed`,
-          message: "Someone (or AI Agent) changed this file after you opened it. Save yours over it, or keep theirs and look again first?",
+          message: "Someone (or RAST AI) changed this file after you opened it. Save yours over it, or keep theirs and look again first?",
           confirmLabel: "Save mine",
           cancelLabel: "Keep theirs",
           danger: true,
@@ -825,12 +825,12 @@ export function mountCodeEditor(ctx: AppContext): AppInstance {
   }
   quickOpenButton.addEventListener("click", quickOpen);
 
-  /** Whether this account may open AI Agent. */
+  /** Whether this account may open RAST AI. */
   function canAskAi(): boolean {
     return ctx.desktop.apps().some((app) => app.id === "agent");
   }
 
-  /** AI Agent on a new chat about the selection (else the file), not sent. */
+  /** RAST AI on a new chat about the selection (else the file), not sent. */
   function askAi(tab: Tab): void {
     let selection: { text: string; from: number; to: number } | undefined;
     if (tab === active) {

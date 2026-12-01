@@ -1,4 +1,4 @@
-// AI Agent's window of a RAST web page app on the server (see
+// RAST AI's window of a RAST web page app on the server (see
 // `app_window.rs`), inside the app's own frame, before the app's scripts:
 // an app that opens files with the browser's file picker and saves them as
 // downloads (one that takes no documents from RAST) works with the person's

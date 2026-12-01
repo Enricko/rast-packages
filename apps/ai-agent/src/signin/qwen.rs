@@ -117,7 +117,7 @@ pub(crate) fn refresh(old: &Credentials, now_ms: i64) -> Result<Credentials, Str
     let reply = http::post_form(TOKEN_URL, SITE, &[], &pairs)?;
     if matches!(reply.status, 400 | 401) {
         return Err(
-            "Qwen's sign-in has ended; sign in again under AI Agent settings → Providers".into(),
+            "Qwen's sign-in has ended; sign in again under RAST AI settings → Providers".into(),
         );
     }
     if !(200..300).contains(&reply.status) {

@@ -110,11 +110,11 @@ pub(crate) fn chat_url(base_url: &str) -> Option<String> {
 pub(crate) fn refusal(status: u16, body: &str) -> Option<String> {
     let what = match status {
         401 | 403 => {
-            "Google refused the Gemini CLI sign-in; sign in again under AI Agent settings → Providers"
+            "Google refused the Gemini CLI sign-in; sign in again under RAST AI settings → Providers"
                 .to_string()
         }
         429 => "your Gemini CLI plan's limit is used up for now; try again later".to_string(),
-        400 => "Google refused the request; the Cloud Code project may not be onboarded, so sign in again under AI Agent settings → Providers".to_string(),
+        400 => "Google refused the request; the Cloud Code project may not be onboarded, so sign in again under RAST AI settings → Providers".to_string(),
         // Anything else is not about the sign-in: the generic refusal says it.
         _ => return None,
     };

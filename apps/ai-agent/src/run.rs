@@ -365,8 +365,7 @@ async fn reply(state: &Agent, runs: &Runs, run: &Arc<Active>, mut job: ReplyJob)
         } else {
             0
         };
-        let mut notices = state.jobs.drain_notices(&job.conversation_id);
-        notices.extend(state.subagents.drain_notices(&job.conversation_id));
+        let notices = super::notices::take(state, &job.conversation_id).await;
         if !notices.is_empty() {
             request
                 .system
@@ -516,7 +515,7 @@ async fn reply(state: &Agent, runs: &Runs, run: &Arc<Active>, mut job: ReplyJob)
         );
         if let Some(parent_id) = conversation.parent_id.as_deref() {
             let summary = super::subagents::summarize_child(state, &conversation).await;
-            state.subagents.notify_finished(
+            let news = state.subagents.notify_finished(
                 parent_id,
                 &summary.id,
                 &summary.name,
@@ -524,7 +523,29 @@ async fn reply(state: &Agent, runs: &Runs, run: &Arc<Active>, mut job: ReplyJob)
                 &summary.output_preview,
             );
             super::subagents::publish_subagent(state, job.owner.id, &summary);
+            // One that waits for the person's answer: the chat above says so.
+            let news = if status == "waiting" {
+                format!(
+                    "Subagent \"{}\" ({}) waits for the person to answer a request in its chat (they open it from the Agents button).",
+                    summary.name, summary.id
+                )
+            } else {
+                news
+            };
+            super::notices::add(
+                state,
+                parent_id,
+                super::notices::SUBAGENT,
+                &news,
+                job.owner.id,
+            )
+            .await;
+            super::notices::kick(state, parent_id);
         }
+    }
+    // News that came while this reply wrote its last step.
+    if status == "done" {
+        super::notices::kick(state, &job.conversation_id);
     }
 }
 
@@ -1069,7 +1090,7 @@ async fn store(
     Ok(())
 }
 
-/// A reply goes on by itself after AI Agent started again at most this
+/// A reply goes on by itself after RAST AI started again at most this
 /// many times …
 const MAX_RESUMES: i64 = 5;
 /// … and only when it started within this time.
@@ -1130,7 +1151,7 @@ pub fn interrupted(blocks: &mut [Value], goes_on: bool, keeps_runs: bool) -> Int
     Interrupted::GoesOn { commands, waits }
 }
 
-/// Replies that were being written when AI Agent stopped (RAST restarting,
+/// Replies that were being written when RAST AI stopped (RAST restarting,
 /// an update, the server starting again) go on by themselves from where
 /// they were stored: a command that ran meanwhile gives its answer by its
 /// run id (RAST's terminal helper ran it to its end), other calls cut short

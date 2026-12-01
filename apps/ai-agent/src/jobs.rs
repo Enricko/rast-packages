@@ -3,11 +3,12 @@
 //! Long-running shell commands can run in the background while the agent
 //! continues working, spawning other agents, or answering the user. Each job
 //! belongs to a conversation, keeps a bounded UTF-8 output buffer, publishes
-//! live `ai.job` events to the UI, and delivers completion notices on the
-//! conversation's next step.
+//! live `ai.job` events to the UI, and leaves news for the conversation when
+//! it ends (see [`super::notices`]: its next step reads it, or an idle chat
+//! goes on with it).
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -147,13 +148,11 @@ impl JobEntry {
 struct Inner {
     /// conversation_id -> ordered list of jobs (newest last)
     by_chat: HashMap<String, Vec<JobEntry>>,
-    /// Completion notices waiting to be shown to the parent conversation on its next step.
-    notices: HashMap<String, VecDeque<String>>,
     /// Sequence counter for short readable job ids (bg-1, bg-2, ...).
     seq: u64,
 }
 
-/// Process-local background process registry shared across the AI Agent server.
+/// Process-local background process registry shared across RAST AI server.
 #[derive(Debug, Default)]
 pub struct Jobs {
     inner: Mutex<Inner>,
@@ -293,27 +292,29 @@ impl Jobs {
                         }
                     }
                 }
-                if let Some(ref snap) = snap_out {
-                    let summary = format!(
-                        "Background job {} ({}) finished with status {}{}.",
-                        snap.id,
-                        snap.label,
-                        snap.status.as_str(),
-                        snap.exit_code
-                            .map(|c| format!(" (exit {c})"))
-                            .unwrap_or_default()
-                    );
-                    let q = inner.notices.entry(conv_task.clone()).or_default();
-                    q.push_back(summary);
-                    while q.len() > 20 {
-                        q.pop_front();
-                    }
-                }
                 snap_out
             };
 
             if let Some(snap) = finished_snap {
                 publish_job(&state_task, &snap);
+                let news = format!(
+                    "Background job {} ({}) finished with status {}{}.",
+                    snap.id,
+                    snap.label,
+                    snap.status.as_str(),
+                    snap.exit_code
+                        .map(|c| format!(" (exit {c})"))
+                        .unwrap_or_default()
+                );
+                super::notices::add(
+                    &state_task,
+                    &conv_task,
+                    super::notices::JOB,
+                    &news,
+                    owner.id,
+                )
+                .await;
+                super::notices::kick(&state_task, &conv_task);
             }
         });
 
@@ -437,21 +438,9 @@ impl Jobs {
         Ok(snap)
     }
 
-    /// Drain completion notices for a conversation so the model learns about
-    /// recently settled background jobs without polling.
-    pub fn drain_notices(&self, conversation_id: &str) -> Vec<String> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
-            .notices
-            .remove(conversation_id)
-            .map(|q| q.into_iter().collect())
-            .unwrap_or_default()
-    }
-
     /// Remove all jobs for a deleted conversation (stopping any running ones).
     pub fn remove_conversation(&self, conversation_id: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.notices.remove(conversation_id);
         if let Some(list) = inner.by_chat.remove(conversation_id) {
             for mut entry in list {
                 if let Some(abort) = entry.abort.take() {

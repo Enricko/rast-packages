@@ -159,7 +159,7 @@ pub(crate) fn chat_url(_base_url: &str) -> Option<String> {
 /// The plan's own refusal wording (none: the generic one).
 pub(crate) fn refusal(status: u16, body: &str) -> Option<String> {
     let what = match status {
-        401 => "xAI refused the sign-in; sign in again under AI Agent settings → Providers",
+        401 => "xAI refused the sign-in; sign in again under RAST AI settings → Providers",
         403 => {
             "your X plan does not include the API OAuth entitlement; an X Premium or xAI subscription with API access is required"
         }

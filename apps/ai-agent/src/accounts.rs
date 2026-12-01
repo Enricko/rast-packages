@@ -1,4 +1,4 @@
-//! One provider, several accounts (AI Agent settings → Providers).
+//! One provider, several accounts (RAST AI settings → Providers).
 //!
 //! An account is a provider row whose `pool_id` names its provider; the
 //! provider row is its own first account. Each reply takes one account by
@@ -257,18 +257,18 @@ pub async fn pick(
 fn none_usable(provider: &Provider, accounts: &[Provider]) -> AppError {
     if accounts.iter().all(|a| a.paused) {
         return AppError::bad_request(format!(
-            "every account of {} is set aside; an administrator turns one on in the AI Agent settings",
+            "every account of {} is set aside; an administrator turns one on in RAST AI settings",
             provider.name
         ));
     }
     if provider.kind.signs_in() {
         AppError::bad_request(format!(
-            "{} is not signed in; sign in again under AI Agent settings → Providers",
+            "{} is not signed in; sign in again under RAST AI settings → Providers",
             provider.name
         ))
     } else {
         AppError::bad_request(format!(
-            "{} has no API key yet; an administrator adds it in the AI Agent settings",
+            "{} has no API key yet; an administrator adds it in RAST AI settings",
             provider.name
         ))
     }

@@ -1,4 +1,4 @@
-// AI Agent: chat with the agents and models an administrator sets up
+// RAST AI: chat with the agents and models an administrator sets up
 // (src/ai). Each account has its own conversations; replies are written on
 // the server and stream to every open page (`ai.delta`), so a reload or
 // another device picks a reply up where it is. Administrators also get the
@@ -83,6 +83,8 @@ import {
   type ToolBlock,
   DEFAULT_FILE_LIMIT,
   nextPrompts,
+  noticeLines,
+  savedItem,
   type CommandBlock,
   type Space,
 } from "./model";
@@ -90,7 +92,7 @@ import { mountSettings, type SettingsView } from "./settings";
 
 export const agentApp: AppDefinition = {
   id: "agent",
-  name: "AI Agent",
+  name: "RAST AI",
   icon: "activity",
   description: "Chat with AI agents on the models your administrator sets up",
   singleton: true,
@@ -376,7 +378,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       "div",
       { class: "ai-brand" },
       h("span", { class: "ai-brand-icon" }, appIconSvg("agent", "activity", 22)),
-      h("span", { class: "ai-brand-name" }, "AI Agent"),
+      h("span", { class: "ai-brand-name" }, "RAST AI"),
       sideClose,
     ),
     wsSwitch,
@@ -441,7 +443,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     ariaLabel: "Message",
     spellcheck: true,
   }) as HTMLTextAreaElement;
-  // `/` at the start: AI Agent's commands and the skills.
+  // `/` at the start: RAST AI's commands and the skills.
   const slash = createSlashMenu({
     input,
     commands: () => options?.commands ?? [],
@@ -1332,7 +1334,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     input.scrollTop = input.scrollHeight;
   }
 
-  function openSettings(): void {
+  function openSettings(page?: "agents" | "skills"): void {
     ctx.saveState({ settings: true });
     main.classList.add("hidden");
     settingsHost.classList.remove("hidden");
@@ -1353,7 +1355,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     } else {
       settings.refresh();
     }
-    ctx.setTitle("AI Agent — Settings");
+    if (page) settings.open(page);
+    ctx.setTitle("RAST AI — Settings");
   }
 
   function closeSettings(): void {
@@ -1694,7 +1697,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     ownerEl.classList.toggle("is-group", !current?.readOnly && Boolean(space));
     ownerEl.textContent = current?.readOnly ? `${conversation?.owner ?? "?"}'s chat · read only` : space ? `${space.name} group` : "";
     menuButton.classList.toggle("hidden", !current || current.readOnly);
-    if (settingsHost.classList.contains("hidden")) ctx.setTitle(conversation?.title ? `AI Agent — ${conversation.title}` : "AI Agent");
+    if (settingsHost.classList.contains("hidden")) ctx.setTitle(conversation?.title ? `RAST AI — ${conversation.title}` : "RAST AI");
   }
 
   function renderList(): void {
@@ -2203,7 +2206,25 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     return "A member";
   }
 
+  /** Background news RAST AI went on with by itself: one line that opens
+   * to the details. */
+  function noticeEl(message: Message, lines: string[]): HTMLElement {
+    const head = lines.length === 1 ? lines[0]! : `${lines.length} background jobs ended`;
+    return h(
+      "div",
+      { class: "ai-msg ai-msg-notice", dataset: { id: String(message.id) } },
+      h(
+        "details",
+        { class: "ai-notice" },
+        h("summary", { class: "small muted" }, iconSvg("activity", 13), h("span", {}, head.length > 140 ? `${head.slice(0, 139)}…` : head)),
+        h("ul", { class: "small muted" }, ...lines.map((line) => h("li", {}, line))),
+      ),
+    );
+  }
+
   function messageEl(message: Message): HTMLElement {
+    const notice = noticeLines(message);
+    if (notice) return noticeEl(message, notice);
     if (message.role === "user") {
       const text = messageText(message);
       const sender = senderOf(message);
@@ -2284,6 +2305,9 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     github_change: ["Made", "a change on GitHub", "changes on GitHub"],
     github_clone: ["Copied", "a repository", "repositories"],
     github_commit: ["Made", "a commit", "commits"],
+    skill: ["Used", "a skill", "skills"],
+    manage_skill: ["Saved", "a skill", "skills"],
+    manage_agent: ["Saved", "an agent", "agents"],
   };
 
   /** "Ran 3 commands, read a file and 2 more steps". */
@@ -2546,10 +2570,55 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     );
   }
 
+  /** Delete a skill or agent RAST AI saved in the chat (asked first). */
+  async function deleteSaved(saved: { kind: "skill" | "agent"; id: string; name: string }): Promise<void> {
+    const ok = await confirmDialog({
+      within: ctx.root,
+      title: `Delete ${saved.kind}`,
+      message: `Delete "${saved.name}" for every account?`,
+      confirmLabel: "Delete",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await ctx.api.del(`/api/ai/${saved.kind === "skill" ? "skills" : "agents"}/${saved.id}`);
+      ctx.toast.success(`Deleted "${saved.name}".`);
+    } catch (error) {
+      ctx.toast.error(errorMessage(error));
+    }
+  }
+
   /** What a call offers next to its name: open the app, the subagent's
    * chat, the processes, the file. */
   function toolActions(block: ToolBlock): Array<HTMLElement | null> {
+    const saved = savedItem(block);
     return [
+        saved
+          ? h(
+              "button",
+              {
+                class: "btn btn-ghost btn-sm ai-tool-view",
+                type: "button",
+                title: `Open in Settings → ${saved.kind === "skill" ? "Skills" : "Agents"}`,
+                onClick: () => openSettings(saved.kind === "skill" ? "skills" : "agents"),
+              },
+              iconSvg("external", 13),
+              h("span", {}, "Open"),
+            )
+          : null,
+        saved
+          ? h(
+              "button",
+              {
+                class: "btn btn-ghost btn-sm ai-tool-view",
+                type: "button",
+                title: `Delete this ${saved.kind}`,
+                onClick: () => void deleteSaved(saved),
+              },
+              iconSvg("trash", 13),
+              h("span", {}, "Delete"),
+            )
+          : null,
         block.name === "open_app" && block.status === "done"
           ? h(
               "button",

@@ -1,4 +1,4 @@
-//! AI Agent end to end: its HTTP API beside a real RAST (accounts, files,
+//! RAST AI end to end: its HTTP API beside a real RAST (accounts, files,
 //! commands, events and the audit log answered by RAST in the same program),
 //! with a temporary database and storage tree and a local fake model
 //! provider; and as its own program, run by RAST's app host.
@@ -27,7 +27,7 @@ use rast::{
 struct TestServer {
     _dir: tempfile::TempDir,
     state: AppState,
-    /// AI Agent beside RAST: its own database and replies.
+    /// RAST AI beside RAST: its own database and replies.
     agent: Agent,
     app: axum::Router,
 }
@@ -37,7 +37,7 @@ impl TestServer {
         Self::start_with(false, None).await
     }
 
-    /// AI Agent on RAST's own database, as RAST ran it when it was built in
+    /// RAST AI on RAST's own database, as RAST ran it when it was built in
     /// (the package then takes its data over).
     async fn start_old_built_in() -> Self {
         Self::start_with(true, None).await
@@ -67,8 +67,8 @@ impl TestServer {
         .expect("config");
         let state = AppState::new(cfg).await.expect("state");
         let agent_db = if on_rast_db {
-            // AI Agent as it was built into RAST, on RAST's tables, with the
-            // columns agent.db added since (migrations/0003, 0004, 0010).
+            // RAST AI as it was built into RAST, on RAST's tables, with the
+            // columns agent.db added since (migrations/0003, 0004, 0010, 0011).
             sqlx::raw_sql(include_str!("../migrations/0003_message_stats.sql"))
                 .execute(&state.db)
                 .await
@@ -81,6 +81,10 @@ impl TestServer {
                 .execute(&state.db)
                 .await
                 .expect("agent.db's group spaces");
+            sqlx::raw_sql(include_str!("../migrations/0011_agents_skills_news.sql"))
+                .execute(&state.db)
+                .await
+                .expect("agent.db's agents and skills by RAST AI");
             state.db.clone()
         } else {
             db::connect_with(
@@ -95,7 +99,7 @@ impl TestServer {
         if let Some(wait) = retry_wait {
             agent.retry_wait = wait;
         }
-        // As RAST mounted it when AI Agent was built in: its package, once
+        // As RAST mounted it when RAST AI was built in: its package, once
         // installed, takes /api/ai/* over (`hand_to_app`).
         let app = api::router_with(
             state.clone(),
@@ -251,7 +255,7 @@ impl Session {
 
 const ADMIN_PASSWORD: &str = "Admin-Password-123!";
 const USER_PASSWORD: &str = "User-Password-123!";
-// ---------------------------------------------------------------- AI Agent
+// ---------------------------------------------------------------- RAST AI
 
 type FakeLog = std::sync::Arc<std::sync::Mutex<Vec<(String, String, Value)>>>;
 
@@ -2397,6 +2401,9 @@ async fn ai_agent_tools_ask_before_acting() {
             "wait_agents",
             "message_agent",
             "stop_agent",
+            "skill",
+            "manage_skill",
+            "manage_agent",
             "ask",
             "memory",
             "search_chats",
@@ -3021,10 +3028,7 @@ async fn ai_chat_commands_questions_and_files_of_any_kind() {
             json!(["/AI Agent/Uploads/big.bin"]),
             StatusCode::PAYLOAD_TOO_LARGE,
         ),
-        (
-            json!(["AI Agent/Uploads/site.zip"]),
-            StatusCode::BAD_REQUEST,
-        ),
+        (json!(["RAST AI/Uploads/site.zip"]), StatusCode::BAD_REQUEST),
     ] {
         let (path, body) = say("look", paths);
         let (status, _, body) = server
@@ -3519,7 +3523,7 @@ fn assert_loopback_redirect(redirect: &str) {
     );
 }
 
-/// Install the AI Agent app (it ships with RAST but starts uninstalled, and
+/// Install RAST AI app (it ships with RAST but starts uninstalled, and
 /// every `/api/ai/*` call needs it) and optionally grant an account access.
 /// The last message of the conversation once `ready` says yes.
 async fn ai_until(
@@ -3886,7 +3890,7 @@ async fn ai_panel_shows_html_files_walled_off_and_checks_documents_and_pages() {
     assert!(policy.starts_with("sandbox allow-scripts"), "{policy}");
     assert!(!policy.contains("allow-same-origin"), "{policy}");
     assert!(policy.contains("frame-ancestors 'self'"), "{policy}");
-    // Only .html, for those with AI Agent.
+    // Only .html, for those with RAST AI.
     let (status, _, _) = server
         .request(
             "GET",
@@ -3904,7 +3908,7 @@ async fn ai_panel_shows_html_files_walled_off_and_checks_documents_and_pages() {
             bob.headers(),
         )
         .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "Bob has no AI Agent");
+    assert_eq!(status, StatusCode::FORBIDDEN, "Bob has no RAST AI");
     let (status, _, _) = server
         .request(
             "GET",
@@ -4021,7 +4025,7 @@ async fn install_ai_agent_app(server: &TestServer, admin: &Session, user_id: Opt
                 admin.headers_with_csrf(),
             )
             .await;
-        assert_eq!(status, StatusCode::OK, "grant the AI Agent app: {body}");
+        assert_eq!(status, StatusCode::OK, "grant RAST AI app: {body}");
     }
     let (status, _, body) = server
         .request(
@@ -4031,7 +4035,7 @@ async fn install_ai_agent_app(server: &TestServer, admin: &Session, user_id: Opt
             admin.headers_with_csrf(),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "install the AI Agent app: {body}");
+    assert_eq!(status, StatusCode::OK, "install RAST AI app: {body}");
 }
 
 /// The admin overview tells the settings page how each plan signs in and
@@ -4893,8 +4897,8 @@ async fn package_center_apps_run_behind_rast() {
     );
 }
 
-/// AI Agent from its Package Center app package: the real `rast-ai-agent`
-/// program behind RAST. It takes RAST's AI Agent data once (chats, the
+/// RAST AI from its Package Center app package: the real `rast-ai-agent`
+/// program behind RAST. It takes the RAST AI data RAST kept once (chats, the
 /// provider with its key sealed again with the app's own key, chat files),
 /// then answers `/api/ai/*` with its own database, asking RAST's host API
 /// for accounts and File Station.
@@ -4973,7 +4977,7 @@ async fn ai_agent_runs_from_its_package() {
     let before = ai_finished(&server, &alice, &chat).await;
     assert_eq!(before["messages"][1]["status"], "done", "{before}");
 
-    // The package: AI Agent's server program, installed and the default.
+    // The package: RAST AI's server program, installed and the default.
     let root = server
         .state
         .config
@@ -4994,7 +4998,7 @@ async fn ai_agent_runs_from_its_package() {
     std::fs::write(root.join("ui/app.js"), "export default { mount() {} };\n").unwrap();
     let manifest: rast::packages::manifest::Manifest = serde_json::from_value(json!({
         "schemaVersion": 1, "kind": "rast-package", "id": "ai-agent", "type": "app",
-        "name": "AI Agent", "description": "Chat with AI models",
+        "name": "RAST AI", "description": "Chat with AI models",
         "publisher": {"id": "rast", "name": "RAST"},
         "version": "1.0.0", "revision": 1,
         "app": {
@@ -5032,7 +5036,7 @@ async fn ai_agent_runs_from_its_package() {
         .unwrap();
     server.state.apps.sync(&server.state).await;
 
-    // App Center shows the package on the AI Agent app's tile.
+    // App Center shows the package on RAST AI app's tile.
     let (status, _, body) = server
         .request("GET", "/api/packages", None, admin.headers())
         .await;
@@ -5864,7 +5868,7 @@ async fn ai_github_is_each_accounts_own() {
 
 // ------------------------------------------------------------ group spaces
 
-/// A group whose shared workspace is on has a space in AI Agent: its chats
+/// A group whose shared workspace is on has a space in RAST AI: its chats
 /// are every member's (listed, opened, written in, heard live), a reply
 /// runs as the member who asked and only they answer its requests, its
 /// tools work in the group's folder, and the group keeps its own memory.
