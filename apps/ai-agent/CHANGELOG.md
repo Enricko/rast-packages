@@ -24,6 +24,18 @@ to people is also in `ui/whats-new.ts`, shown once per version.
   skill's instructions (every agent keeps it); skills an agent carries stay
   in its instructions in full. Skills have switches: on, picked by RAST AI,
   started with /command.
+- **Models by the kind of work, like Claude Code's haiku/opus/inherit**
+  (`src/recommend.rs`). An agent's model, and `spawn_agent`'s `model`, may be
+  `fast`, `strong` or `inherit`: RAST AI picks among the chat's provider's
+  models by their names (haiku/flash/mini… for fast, opus/pro/reasoner… for
+  strong, newer first; image, embedding and speech models never) and passes
+  over models whose limits are used up on every account; nothing fits, the
+  chat's model runs. Explorer runs on `fast` unless an administrator picks
+  another (built-in agents now keep their model); Worker on the chat's.
+  `options.providers[].recommended` and the admin overview give each
+  provider's `{fast, strong}`; the model menu lists them first and tags
+  them; Settings → Agents edits a model as Same as the chat / Fast / Strong
+  / One model.
 - **Built-in agents Explorer and Worker** (rows `builtin-explorer`,
   `builtin-worker`; their text comes from the code, an administrator turns
   them on or off). Explorer only reads (files, server, web, GitHub); Worker

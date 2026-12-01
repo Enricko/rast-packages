@@ -51,6 +51,7 @@ pub mod next;
 pub mod notices;
 pub mod prices;
 pub mod provider;
+pub mod recommend;
 pub mod run;
 pub mod signin;
 pub mod spaces;
@@ -2157,6 +2158,12 @@ fn team_rules(tools: &tools::Available, catalog: &Catalog) -> String {
         rules.push(
             "- Looking around before answering (finding files, reading code or logs, web research): \
              hand it to Explorer, several at once for separate questions.",
+        );
+        rules.push(
+            "- Pick the subagent's model by the work, as Claude Code does: Explorer already runs on \
+             a fast model; give spawn_agent model \"fast\" for lookups, reading and small steps, \
+             \"strong\" for hard reasoning, tricky bugs or big changes, and leave it out to use \
+             this chat's model.",
         );
         rules.push("- Short, simple work (one command, one file, a quick answer): do it yourself.");
     }

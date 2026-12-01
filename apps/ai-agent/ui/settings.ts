@@ -50,6 +50,11 @@ import {
   type Skill,
   type Library,
   madeLabel,
+  agentModelLabel,
+  MODEL_TIERS,
+  tierExamples,
+  tierOf,
+  type ModelTier,
   liveQuota,
   quotaTone,
   shortWindowName,
@@ -2024,12 +2029,13 @@ export function mountSettings(options: {
         const provider = data.providers.find((p) => p.id === a.providerId);
         const builtin = a.madeBy === "builtin";
         const made = madeLabel(a.madeBy, makerOf(a.id, "agents"));
+        const modelText = agentModelLabel(a.model, provider?.name ?? null);
         return row({
           title: a.name,
           lead: agentAvatar(a.name, 30),
           ...(a.enabled ? (made ? { badge: made } : {}) : { badge: "Off" }),
           off: !a.enabled,
-          detail: builtin || !provider ? a.description || "Uses the chat's model" : `${provider.name} · ${a.model}`,
+          detail: a.description ? `${modelText} · ${a.description}` : modelText,
           onClick: () => (builtin ? builtinAgent(a) : editAgent(a)),
           ...(builtin ? {} : { onDelete: () => void remove("agent", a.name, `/api/ai/agents/${a.id}`) }),
         });
@@ -2038,9 +2044,12 @@ export function mountSettings(options: {
     );
   }
 
-  /** A built-in agent: what it does, on or off (administrators). */
+  /** A built-in agent: what it does, its model, on or off (administrators). */
   function builtinAgent(agent: AdminAgent): void {
+    const data = overview;
+    if (!data) return;
     const enabled = switchControl({ label: "On", checked: agent.enabled });
+    const modelField = agentModelField(data.providers, agent.providerId, agent.model);
     const status = h("div", { class: "field-error", hidden: true });
     modal({
       within: ctx.root,
@@ -2050,6 +2059,7 @@ export function mountSettings(options: {
         { class: "ai-form" },
         h("p", {}, agent.description),
         h("p", { class: "small muted" }, agent.tools ? "Reads only: files, the server, the web and GitHub." : "Every tool of the account it works for."),
+        modelField.el,
         enabled.el,
         status,
       ),
@@ -2061,7 +2071,7 @@ export function mountSettings(options: {
           keepOpen: true,
           onClick: async (close) => {
             try {
-              await ctx.api.put(`/api/ai/agents/${agent.id}`, agentPayload(agent, { enabled: enabled.isChecked() }));
+              await ctx.api.put(`/api/ai/agents/${agent.id}`, agentPayload(agent, { enabled: enabled.isChecked(), ...modelField.value() }));
             } catch (error) {
               formError(status, error);
             }
@@ -2177,22 +2187,8 @@ export function mountSettings(options: {
     if (!data) return;
     const name = h("input", { class: "input", value: existing?.name ?? "", autocomplete: "off", placeholder: "e.g. Writer" });
     const description = h("input", { class: "input", value: existing?.description ?? "", autocomplete: "off", placeholder: "Shown to people choosing an agent" });
-    const provider = h("select", { class: "select" }, h("option", { value: "" }, existing ? "The chat's" : "Choose…"));
-    for (const p of data.providers) provider.appendChild(h("option", { value: p.id }, p.name));
-    provider.value = existing ? (existing.providerId ?? "") : (data.providers[0]?.id ?? "");
-    const model = h("input", { class: "input", value: existing?.model ?? "", autocomplete: "off", spellcheck: false });
-    const datalist = h("datalist", { id: `ai-models-${Math.random().toString(36).slice(2)}` });
-    model.setAttribute("list", datalist.id);
-    const fillModels = () => {
-      const p = data.providers.find((x) => x.id === provider.value);
-      datalist.replaceChildren(...(p?.models ?? []).map((m) => h("option", { value: m })));
-      if (!model.value && p?.models[0]) model.value = p.models[0];
-    };
-    provider.addEventListener("change", () => {
-      model.value = "";
-      fillModels();
-    });
-    fillModels();
+    // New agents start on the chat's model, as Claude Code's do.
+    const modelField = agentModelField(data.providers, existing?.providerId ?? null, existing ? existing.model : "inherit");
     const prompt = h("textarea", {
       class: "textarea ai-prompt",
       rows: 7,
@@ -2216,12 +2212,7 @@ export function mountSettings(options: {
       { class: "ai-form" },
       h("label", { class: "field" }, h("span", { class: "field-label" }, "Name"), name),
       h("label", { class: "field" }, h("span", { class: "field-label" }, "Description"), description),
-      h(
-        "div",
-        { class: "ai-form-row" },
-        h("label", { class: "field" }, h("span", { class: "field-label" }, "Provider"), provider),
-        h("label", { class: "field" }, h("span", { class: "field-label" }, "Model"), model, datalist),
-      ),
+      modelField.el,
       h("label", { class: "field" }, h("span", { class: "field-label" }, "Personality"), prompt),
       skillBoxes.length
         ? h("div", { class: "field" }, h("span", { class: "field-label" }, "Skills"), h("div", { class: "ai-checks" }, ...skillBoxes.map((s) => s.el)))
@@ -2262,8 +2253,7 @@ export function mountSettings(options: {
               name: name.value.trim(),
               description: description.value.trim(),
               systemPrompt: prompt.value,
-              providerId: provider.value || null,
-              model: model.value.trim(),
+              ...modelField.value(),
               skills: skillBoxes.filter((s) => s.box.checked).map((s) => s.skill.id),
               tools: toolBoxes.every((t) => t.box.checked) ? null : toolBoxes.filter((t) => t.box.checked).map((t) => t.tool.name),
               temperature: temp,
@@ -2282,6 +2272,83 @@ export function mountSettings(options: {
         },
       ],
     });
+  }
+
+  /** An agent's model, as Claude Code offers a subagent's: the chat's, a
+   * fast or a strong one picked among the chat's provider's models, or one
+   * model by name. */
+  function agentModelField(
+    providers: AdminProvider[],
+    providerId: string | null,
+    model: string,
+  ): { el: HTMLElement; value: () => { providerId: string | null; model: string } } {
+    const initial = tierOf(model) ?? (model.trim() ? "model" : "inherit");
+    let choice: ModelTier | "model" = initial;
+    const provider = h("select", { class: "select" });
+    for (const p of providers) provider.appendChild(h("option", { value: p.id }, p.name));
+    provider.value = providerId && providers.some((p) => p.id === providerId) ? providerId : (providers[0]?.id ?? "");
+    const named = h("select", { class: "select" });
+    const fillModels = (keep: string) => {
+      const p = providers.find((x) => x.id === provider.value);
+      const models = p?.models ?? [];
+      named.replaceChildren(
+        ...models.map((m) => {
+          const tag = m === p?.recommended?.strong ? " · strong" : m === p?.recommended?.fast ? " · fast" : "";
+          return h("option", { value: m }, `${m}${tag}`);
+        }),
+      );
+      if (keep && !models.includes(keep)) named.prepend(h("option", { value: keep }, keep));
+      named.value = keep || (models[0] ?? "");
+    };
+    fillModels(initial === "model" ? model.trim() : "");
+    provider.addEventListener("change", () => fillModels(""));
+    const pick = h("div", { class: "ai-form-row ai-model-pick" }, provider, named);
+    const options: Array<{ id: ModelTier | "model"; label: string; hint: string; example?: string }> = [
+      ...MODEL_TIERS.map((t) => {
+        const example = t.id === "inherit" ? undefined : tierExamples(providers, t.id, 1)[0];
+        return { id: t.id, label: t.label, hint: t.hint, example };
+      }),
+      { id: "model", label: "One model", hint: "Always this provider and model" },
+    ];
+    const name = `ai-model-${Math.random().toString(36).slice(2)}`;
+    const cards = options.map((o) => {
+      const radio = h("input", { type: "radio", name, checked: o.id === choice });
+      radio.addEventListener("change", () => {
+        choice = o.id;
+        draw();
+      });
+      return {
+        o,
+        el: h(
+          "label",
+          { class: "ai-tier", title: o.example ? `For example ${o.example}` : o.hint },
+          radio,
+          h(
+            "span",
+            { class: "ai-tier-text" },
+            h("span", { class: "ai-tier-name" }, o.label),
+            h("span", { class: "small muted" }, o.hint),
+            o.example ? h("span", { class: "ai-tier-example" }, o.example.replace(/ \(.*\)$/, "")) : null,
+          ),
+        ),
+      };
+    });
+    const draw = () => {
+      for (const c of cards) c.el.classList.toggle("is-on", c.o.id === choice);
+      pick.classList.toggle("hidden", choice !== "model");
+    };
+    draw();
+    return {
+      el: h(
+        "div",
+        { class: "field" },
+        h("span", { class: "field-label" }, "Model"),
+        h("div", { class: "ai-tiers" }, ...cards.map((c) => c.el)),
+        pick,
+        h("span", { class: "field-hint" }, "Fast and Strong are picked among the models of the chat's provider, leaving out models whose limits are used up."),
+      ),
+      value: () => (choice === "model" ? { providerId: provider.value || null, model: named.value } : { providerId: null, model: choice }),
+    };
   }
 
   // -------------------------------------------------------------- tools

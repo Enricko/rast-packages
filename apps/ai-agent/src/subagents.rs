@@ -455,6 +455,7 @@ pub async fn spawn(
     allowed_tools.sort();
 
     let (parent_provider_id, parent_model) = effective_parent_model(&state.db, &parent).await;
+    let chat_model = parent_model.clone();
 
     let explicit_mode = mode
         .as_deref()
@@ -561,6 +562,15 @@ pub async fn spawn(
             custom_prompt,
         )
     };
+
+    // A tier ("fast", "strong", "inherit") becomes one of the provider's models.
+    let child_model = super::recommend::resolve_id(
+        &state.db,
+        child_provider_id.as_deref(),
+        &child_model,
+        &chat_model,
+    )
+    .await;
 
     let child_id = Uuid::new_v4().to_string();
     let now = now_ms();

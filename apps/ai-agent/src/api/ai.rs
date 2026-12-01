@@ -349,6 +349,12 @@ async fn resolve(
             .await?
             .ok_or_else(|| AppError::bad_request("that provider no longer exists"))?;
     }
+    // An agent's tier ("fast", "strong") is one of the provider's models.
+    let first_model = provider.models.first().cloned().unwrap_or_default();
+    let model = ai::recommend::resolve(&state.db, &provider, &model, &first_model).await;
+    if model.is_empty() {
+        return Err(AppError::bad_request("pick a model first"));
+    }
     if !provider.enabled {
         return Err(AppError::bad_request(format!(
             "{} is turned off",
@@ -385,6 +391,20 @@ async fn resolve(
 
 // --------------------------------------------------------------- people
 
+/// Providers as the chat lists them, each with the models that fit "fast"
+/// and "strong" work (see [`ai::recommend`]).
+async fn with_recommended(state: &Agent, providers: &[ai::Provider]) -> Vec<Value> {
+    let mut picks = ai::recommend::for_providers(&state.db, providers).await;
+    providers
+        .iter()
+        .map(|p| {
+            let mut json = p.public_json();
+            json["recommended"] = picks.remove(&p.id).unwrap_or(Value::Null);
+            json
+        })
+        .collect()
+}
+
 /// GET /api/ai/options — what the account can chat with, and its allowance.
 async fn options(State(state): State<Agent>, user: AuthUser) -> AppResult<Json<Value>> {
     let limits = ai::effective_limits(&state, &user).await?;
@@ -414,7 +434,7 @@ async fn options(State(state): State<Agent>, user: AuthUser) -> AppResult<Json<V
         "version": ai::app::VERSION,
         "whatsNewSeen": seen,
         "configured": configured > 0,
-        "providers": providers.iter().map(ai::Provider::public_json).collect::<Vec<_>>(),
+        "providers": with_recommended(&state, &providers).await,
         "agents": agents,
         "allowance": ai::allowance(&state.db, user.id, &limits).await?,
         "fileLimit": ai::files::max_upload(&state.db).await,
@@ -2827,9 +2847,13 @@ async fn store_allowed_tools(state: &Agent, conversation: &ai::Conversation) -> 
 /// GET /api/ai/admin/overview — the whole setup, for the settings page.
 async fn admin_overview(State(state): State<Agent>, admin: AdminUser) -> AppResult<Json<Value>> {
     let _ = admin;
+    let all = ai::providers(&state.db).await?;
+    let mut picks = ai::recommend::for_providers(&state.db, &all).await;
     let mut providers: Vec<Value> = Vec::new();
-    for p in ai::providers(&state.db).await? {
-        providers.push(provider_json(&state, &p).await?);
+    for p in &all {
+        let mut json = provider_json(&state, p).await?;
+        json["recommended"] = picks.remove(&p.id).unwrap_or(Value::Null);
+        providers.push(json);
     }
     let kinds: Vec<Value> = ai::KINDS
         .iter()
@@ -4589,12 +4613,28 @@ async fn update_agent(
         .await?
         .ok_or(AppError::NotFound("agent not found"))?;
     if existing.builtin() && user.is_admin() {
-        sqlx::query("UPDATE ai_agents SET enabled = ?, updated_at = ? WHERE id = ?")
-            .bind(body.enabled as i64)
-            .bind(now_ms())
-            .bind(&id)
-            .execute(&state.db)
-            .await?;
+        // Its text is RAST AI's: only on/off and its model are the
+        // administrator's ("" back to its own tier).
+        let provider_id = body.provider_id.clone().filter(|id| !id.is_empty());
+        if let Some(pid) = &provider_id {
+            if ai::provider(&state.db, pid).await?.is_none() {
+                return Err(AppError::bad_request("that provider no longer exists"));
+            }
+        }
+        let model = body.model.trim().to_string();
+        if model.len() > ai::MAX_MODEL_NAME {
+            return Err(AppError::bad_request("that is not a model name"));
+        }
+        sqlx::query(
+            "UPDATE ai_agents SET enabled = ?, provider_id = ?, model = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(body.enabled as i64)
+        .bind(&provider_id)
+        .bind(&model)
+        .bind(now_ms())
+        .bind(&id)
+        .execute(&state.db)
+        .await?;
         audit_admin(
             &state,
             &user,

@@ -31,8 +31,19 @@ export interface ModelMenuSource {
 interface Group {
   label: string;
   mark: HTMLElement | null;
+  providerId: string;
   items: Array<{ value: string; label: string; agent: boolean }>;
 }
+
+/** What a model is recommended for in its provider ("strong", "fast"). */
+function tagOf(provider: PublicProvider | undefined, model: string): "strong" | "fast" | null {
+  if (!provider?.recommended) return null;
+  if (provider.recommended.strong === model) return "strong";
+  if (provider.recommended.fast === model) return "fast";
+  return null;
+}
+
+const TAGS = { strong: "Best", fast: "Fast" } as const;
 
 export function createModelMenu(source: ModelMenuSource): ModelMenu {
   const face = h("span", { class: "ai-mpick-face" });
@@ -56,11 +67,12 @@ export function createModelMenu(source: ModelMenuSource): ModelMenu {
         const providerId = first.startsWith("model:") ? first.slice(6, first.indexOf("|")) : "";
         out.push({
           label: child.label,
+          providerId,
           mark: providerId ? providerMark(kinds.get(providerId) ?? "custom", 16) : null,
           items: options.map((o) => ({ value: o.value, label: o.textContent ?? "", agent: o.value.startsWith("agent:") })),
         });
       } else if (child instanceof HTMLOptionElement) {
-        out.push({ label: "This chat", mark: null, items: [{ value: child.value, label: child.textContent ?? "", agent: false }] });
+        out.push({ label: "This chat", mark: null, providerId: "", items: [{ value: child.value, label: child.textContent ?? "", agent: false }] });
       }
     }
     return out;
@@ -149,11 +161,55 @@ export function createModelMenu(source: ModelMenuSource): ModelMenu {
       item.classList.add("is-active");
       item.scrollIntoView({ block: "nearest" });
     };
+    const providers = new Map(source.providers().map((p) => [p.id, p]));
+    const item = (value: string, label: string, agent: boolean, tag: "strong" | "fast" | null, hint?: string) => {
+      const picked = value === source.picker.value;
+      const el = h(
+        "button",
+        { class: `ai-mm-item${picked ? " is-picked" : ""}`, type: "button", role: "option", tabIndex: -1 },
+        agent ? agentAvatar(label, 16) : null,
+        hint
+          ? h("span", { class: "ai-mm-item-name" }, h("span", {}, label), h("span", { class: "ai-mm-hint" }, hint))
+          : h("span", { class: "ai-mm-item-name" }, label),
+        tag && !hint ? h("span", { class: `ai-mm-tag is-${tag}` }, TAGS[tag]) : null,
+        picked ? iconSvg("check", 14) : null,
+      );
+      el.setAttribute("aria-selected", String(picked));
+      if (label.length > 34) el.title = label;
+      el.addEventListener("click", () => {
+        popover?.close();
+        if (value !== source.picker.value) source.onPick(value);
+      });
+      el.addEventListener("pointermove", () => {
+        const at = items.indexOf(el);
+        if (at !== active) activate(at);
+      });
+      list.appendChild(el);
+      items.push(el);
+    };
+    /** Claude Code's /model: the best and the fast model of the provider
+     * the chat uses, first. */
+    const recommended = () => {
+      const chosen = source.picker.value;
+      const current = chosen.startsWith("model:") ? chosen.slice(6, chosen.indexOf("|")) : "";
+      const group = all.find((g) => g.providerId === current) ?? all.find((g) => g.providerId);
+      const provider = group ? providers.get(group.providerId) : undefined;
+      const rec = provider?.recommended;
+      if (!group || !provider || !rec) return;
+      const picks: Array<["strong" | "fast", string]> = [];
+      if (rec.strong) picks.push(["strong", rec.strong]);
+      if (rec.fast && rec.fast !== rec.strong) picks.push(["fast", rec.fast]);
+      if (!picks.length) return;
+      list.appendChild(h("div", { class: "ai-mm-group", role: "presentation" }, iconSvg("sparkle", 13), h("span", {}, `Recommended · ${provider.name}`)));
+      for (const [tier, model] of picks) {
+        item(`model:${provider.id}|${model}`, model, false, tier, tier === "strong" ? "Best for hard work" : "Fastest for quick answers");
+      }
+    };
     const draw = () => {
       const query = search.value.trim().toLowerCase();
-      const chosen = source.picker.value;
       list.replaceChildren();
       items = [];
+      if (!query) recommended();
       for (const group of all) {
         const inGroup = query && group.label.toLowerCase().includes(query);
         const shown = group.items.filter((i) => !query || inGroup || i.label.toLowerCase().includes(query));
@@ -166,32 +222,16 @@ export function createModelMenu(source: ModelMenuSource): ModelMenu {
             h("span", {}, group.label),
           ),
         );
-        for (const item of shown) {
-          const picked = item.value === chosen;
-          const el = h(
-            "button",
-            { class: `ai-mm-item${picked ? " is-picked" : ""}`, type: "button", role: "option", tabIndex: -1 },
-            item.agent ? agentAvatar(item.label, 16) : null,
-            h("span", { class: "ai-mm-item-name" }, item.label),
-            picked ? iconSvg("check", 14) : null,
-          );
-          el.setAttribute("aria-selected", String(picked));
-          if (item.label.length > 34) el.title = item.label;
-          el.addEventListener("click", () => {
-            popover?.close();
-            if (item.value !== source.picker.value) source.onPick(item.value);
-          });
-          el.addEventListener("pointermove", () => {
-            const at = items.indexOf(el);
-            if (at !== active) activate(at);
-          });
-          list.appendChild(el);
-          items.push(el);
+        for (const entry of shown) {
+          const model = entry.value.startsWith("model:") ? entry.value.slice(entry.value.indexOf("|") + 1) : "";
+          item(entry.value, entry.label, entry.agent, model ? tagOf(providers.get(group.providerId), model) : null);
         }
       }
       if (!items.length) list.appendChild(h("p", { class: "ai-mm-empty small muted" }, "No model matches."));
       active = -1;
-      const picked = items.findIndex((el) => el.classList.contains("is-picked"));
+      // The chat's own model (in its provider's group, after the picks).
+      const pickedAll = items.filter((el) => el.classList.contains("is-picked"));
+      const picked = items.indexOf(pickedAll[pickedAll.length - 1] ?? items[0]!);
       activate(query ? 0 : Math.max(0, picked));
     };
     search.addEventListener("input", draw);

@@ -292,6 +292,48 @@ export interface PublicProvider {
   kindLabel: string;
   name: string;
   models: string[];
+  /** Its models that fit quick work and the hardest work (null: none fits). */
+  recommended?: { fast: string | null; strong: string | null } | null;
+}
+
+/** An agent's model may name a kind of work instead of a model, as Claude
+ * Code's haiku/opus/inherit: picked among the chat's provider's models. */
+export type ModelTier = "inherit" | "fast" | "strong";
+
+export const MODEL_TIERS: Array<{ id: ModelTier; label: string; hint: string }> = [
+  { id: "inherit", label: "Same as the chat", hint: "The model of the chat that starts it" },
+  { id: "fast", label: "Fast", hint: "Lookups, reading, small steps" },
+  { id: "strong", label: "Strong", hint: "Hard reasoning, big changes" },
+];
+
+export function tierOf(model: string | null | undefined): ModelTier | null {
+  const m = (model ?? "").trim().toLowerCase();
+  if (m === "inherit" || m === "same") return "inherit";
+  if (m === "fast" || m === "haiku") return "fast";
+  if (m === "strong" || m === "opus") return "strong";
+  return null;
+}
+
+/** An agent's model in a few words: "Fast model", "Chat's model",
+ * "Antigravity · gemini-3-flash". */
+export function agentModelLabel(model: string, providerName: string | null): string {
+  const tier = tierOf(model);
+  if (tier === "fast") return "Fast model";
+  if (tier === "strong") return "Strong model";
+  if (tier === "inherit" || !model.trim()) return "Chat's model";
+  return providerName ? `${providerName} · ${model}` : model;
+}
+
+/** The models providers recommend for a tier, "model (Provider)", at most
+ * `max` of them. */
+export function tierExamples(providers: PublicProvider[], tier: "fast" | "strong", max = 2): string[] {
+  const out: string[] = [];
+  for (const p of providers) {
+    const model = p.recommended?.[tier];
+    if (model && !out.some((o) => o.startsWith(`${model} `))) out.push(`${model} (${p.name})`);
+    if (out.length >= max) break;
+  }
+  return out;
 }
 
 export interface PublicAgent {

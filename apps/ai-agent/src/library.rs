@@ -31,6 +31,9 @@ pub struct Builtin {
     pub system_prompt: &'static str,
     /// `None`: every tool the account has.
     pub tools: Option<&'static [&'static str]>,
+    /// Its model unless an administrator picked one: a tier of
+    /// [`super::recommend`] ("" the chat's).
+    pub model: &'static str,
 }
 
 /// Explorer's tools: reading only.
@@ -61,6 +64,7 @@ pub const BUILTIN: [Builtin; 2] = [
             and thoroughly with your reading tools; you change nothing. End with a short report: \
             what you found, where (paths, URLs, lines), and what is still unclear.",
         tools: Some(EXPLORER_TOOLS),
+        model: "fast",
     },
     Builtin {
         id: "builtin-worker",
@@ -74,6 +78,7 @@ pub const BUILTIN: [Builtin; 2] = [
             back what you wrote, look at the service), and end with a short report: what you \
             did, what changed (paths, commands, URLs) and anything left for the person.",
         tools: None,
+        model: "",
     },
 ];
 
@@ -91,8 +96,11 @@ pub fn as_built(mut agent: super::Agent) -> super::Agent {
             .tools
             .map(|list| list.iter().map(|t| t.to_string()).collect());
         agent.skills = Vec::new();
-        agent.provider_id = None;
-        agent.model = String::new();
+        // Its model is the administrator's pick, else its own tier.
+        if agent.model.trim().is_empty() {
+            agent.provider_id = None;
+            agent.model = builtin.model.to_string();
+        }
     }
     agent
 }
@@ -559,10 +567,11 @@ pub async fn agent_catalog(state: &Agent) -> String {
             shorten(&agent.description, CATALOG_DESCRIPTION)
         };
         let by = makers.name(&agent.made_by, agent.created_by);
-        let model = if agent.model.trim().is_empty() {
-            String::new()
-        } else {
-            format!(" [model {}]", agent.model.trim())
+        let model = match super::recommend::Tier::parse(&agent.model) {
+            _ if agent.model.trim().is_empty() => String::new(),
+            Some(super::recommend::Tier::Inherit) => String::new(),
+            Some(tier) => format!(" [{} model]", tier.as_str()),
+            None => format!(" [model {}]", agent.model.trim()),
         };
         lines.push(format!("- **{}**{model} (by {by}): {what}", agent.name));
     }

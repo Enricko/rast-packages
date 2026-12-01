@@ -23,6 +23,8 @@ export const WHATS_NEW: Release[] = [
       "The limits under the message box read at a glance: a small bar and the share left for the windows of the model you chat with.",
       "Providers lists every provider by how you reach it, with how many accounts each has connected; a provider's page holds its connections, models and details. Settings has its menu in the sidebar.",
       "New chats start with the effort and the permissions you picked last, on every device.",
+      "Models picked for the work, as in Claude Code: Explorer runs on a fast model, and an agent can use Same as the chat, Fast, Strong or one model. RAST AI chooses among your provider's models and passes over ones whose limits are used up.",
+      "The model menu starts with its picks for your provider: the best model for hard work and the fastest for quick answers, also tagged in the list.",
     ],
   },
   {

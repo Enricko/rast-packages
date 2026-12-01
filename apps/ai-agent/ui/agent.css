@@ -7600,3 +7600,96 @@ button.ai-artifact-card:hover {
 .ai-set-body > .ai-set-subtitle:first-child {
   margin-top: 0;
 }
+
+/* The model menu's picks (Claude Code's /model): name over what it is for,
+ * and small tags on the provider's best and fast models. */
+.ai-mm-item-name:has(> .ai-mm-hint) {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ai-mm-item-name > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ai-mm-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+
+.ai-mm-tag.is-strong {
+  background: color-mix(in srgb, #8b5cf6 16%, transparent);
+  color: color-mix(in srgb, #8b5cf6 85%, var(--text));
+}
+
+.ai-mm-tag.is-fast {
+  background: color-mix(in srgb, #0ea5e9 16%, transparent);
+  color: color-mix(in srgb, #0ea5e9 85%, var(--text));
+}
+
+/* An agent's model: four small choices, as Claude Code offers. */
+.ai-tiers {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr));
+  gap: 8px;
+}
+
+.ai-tier {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--ai-tint);
+  cursor: pointer;
+}
+
+.ai-tier:hover {
+  background: var(--ai-tint-2);
+}
+
+.ai-tier.is-on {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: var(--ai-accent-tint);
+}
+
+.ai-tier input {
+  margin: 3px 0 0;
+  accent-color: var(--accent);
+}
+
+.ai-tier-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ai-tier-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ai-model-pick {
+  margin-top: 8px;
+}
+
+.ai-tier-example {
+  overflow: hidden;
+  color: var(--text-faint);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-tiers {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}

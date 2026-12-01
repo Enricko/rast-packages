@@ -525,6 +525,12 @@ fn fake_tool_reply(body: &Value) -> String {
                 json!({"action": "create", "name": "Reviewer", "description": "Reviews code changes", "system_prompt": "You review code."}),
             ));
         }
+        if text.contains("scout quickly") {
+            calls.push((
+                "spawn_agent",
+                json!({"agent": "Explorer", "task": "find the readme", "background": false}),
+            ));
+        }
         if text.contains("delegate") {
             calls.push((
                 "spawn_agent",
@@ -6230,7 +6236,7 @@ async fn rast_ai_makes_skills_and_agents_and_goes_on_when_background_work_ends()
                 "name": "Local",
                 "baseUrl": format!("http://{addr}/v1"),
                 "apiKey": "sk-test-secret-1234",
-                "models": ["tools", "slow"],
+                "models": ["tools", "slow", "tiny-flash"],
             })),
             admin.headers_with_csrf(),
         )
@@ -6346,7 +6352,11 @@ async fn rast_ai_makes_skills_and_agents_and_goes_on_when_background_work_ends()
         "{system}"
     );
     assert!(
-        system.contains("- **Explorer** (by RAST AI (built in))"),
+        system.contains("- **Explorer** [fast model] (by RAST AI (built in))"),
+        "{system}"
+    );
+    assert!(
+        system.contains("give spawn_agent model \"fast\""),
         "{system}"
     );
     assert!(
@@ -6425,6 +6435,41 @@ async fn rast_ai_makes_skills_and_agents_and_goes_on_when_background_work_ends()
         .as_str()
         .unwrap()
         .starts_with("You are Explorer"));
+
+    // Explorer runs on the provider's fast model, as Claude Code's Explore
+    // runs on Haiku; the chat's model menu names the picks.
+    let reply = ai_say(&server, &alice, &chat, "scout quickly").await;
+    let calls = ai_tools(&reply);
+    assert_eq!(calls[0]["name"], "spawn_agent", "{reply}");
+    assert_eq!(calls[0]["status"], "done", "{reply}");
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, _, sent)| sent["model"] == "tiny-flash"
+            && sent["messages"][0]["content"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("You are Explorer")));
+    let (status, _, options) = server
+        .request("GET", "/api/ai/options", None, alice.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    assert_eq!(
+        options["providers"][0]["recommended"],
+        json!({"fast": "tiny-flash", "strong": null})
+    );
+    // An administrator puts it on the chat's model instead.
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/ai/agents/builtin-explorer",
+            Some(json!({"name": "Explorer", "enabled": true, "model": "inherit"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["agent"]["model"], "inherit");
 
     // A built-in agent: an administrator turns it off; it stays.
     let (status, _, body) = server
