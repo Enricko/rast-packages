@@ -41,7 +41,7 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// RAST AI's own version: its App Center package (`ai-agent`), released by
 /// tagging `ai-agent-v<VERSION>` (.github/workflows/ai-agent.yml checks it).
-pub const VERSION: &str = "1.16.0";
+pub const VERSION: &str = "1.17.0";
 
 /// Set once the RAST AI data RAST kept was taken (Unix ms, or `none`).
 const TAKEN_OVER: &str = "agent.takenOverAt";

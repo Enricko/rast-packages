@@ -7,6 +7,8 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-01
+
 ### Changed
 - **AI Agent is now called RAST AI** in its window, App Center, messages and
   docs. The package id `ai-agent`, app id `agent`, `/api/ai/*`, the binary
