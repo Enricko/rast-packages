@@ -7,6 +7,12 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.17.4] - 2026-12-02
+
+### Security
+- A group's chat keeps what runs without asking for each member, and it applies to the replies to that member's messages only (agent.db migration 0012 clears the old shared lists). Before, any member set one list for every member's replies, which run with that member's tools.
+- Only an agent an administrator made in Settings takes a built-in agent's name (Explorer, Worker). Agents saved under those names before are passed over, `spawn_agent` starts enabled agents only, and an agent another account made leads a subagent or a group's chat with every tool asking first, including memory, skills and agents.
+
 ## [1.17.3] - 2026-12-02
 
 ### Changed

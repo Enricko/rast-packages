@@ -11,6 +11,14 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.17.4",
+    date: "2026-12-02",
+    items: [
+      "In a group's chat, each member picks for themselves what runs without asking, and it covers the replies to their own messages. Group chats ask first again until each member picks.",
+      "Explorer and Worker are always RAST AI's own agents, or an agent an administrator gives that name in Settings. An agent another account made works in your subagents and group chats with every tool asking first.",
+    ],
+  },
+  {
     version: "1.17.3",
     date: "2026-12-02",
     items: [
