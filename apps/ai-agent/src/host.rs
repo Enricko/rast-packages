@@ -350,7 +350,14 @@ impl Host {
     }
 
     /// A session of `user` for its window of an app on the server.
-    pub async fn open_window_session(&self, user: &AuthUser) -> Result<WindowSession, String> {
+    /// A RAST with host API 8 binds the session to `app_id`'s window and
+    /// opens it only when the account allowed RAST AI to (Control Panel →
+    /// Profile → Apps that open windows as you); its answer says so.
+    pub async fn open_window_session(
+        &self,
+        user: &AuthUser,
+        app_id: &str,
+    ) -> Result<WindowSession, String> {
         let Host::Remote(remote) = self else {
             return Err("this RAST opens no sessions for apps' windows".into());
         };
@@ -358,7 +365,7 @@ impl Host {
             .call(
                 Method::POST,
                 &format!("/v1/users/{}/window-sessions", user.id),
-                None,
+                Some(&serde_json::json!({ "app": app_id })),
             )
             .await?;
         if !status.is_success() {

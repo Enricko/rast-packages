@@ -7,6 +7,15 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+### Changed
+- **App windows name their app** (`src/host.rs` `open_window_session`,
+  `src/app_window.rs`): opening File Station, Mail and RAST's other app
+  windows on the server sends `{"app": "<id>"}` to RAST's host API. RAST
+  with host API 8 binds the window's session to that app, for 12 hours,
+  once the account allowed RAST AI to open its windows (Control Panel →
+  Profile → Apps that open windows as you); RAST's answer says where to
+  allow it. RAST with an older host API ignores the field.
+
 ## [1.17.2] - 2026-12-01
 
 ### Changed

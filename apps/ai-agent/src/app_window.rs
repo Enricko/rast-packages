@@ -963,7 +963,7 @@ async fn start(
                 app.name
             ));
         }
-        let session = state.host.open_window_session(user).await?;
+        let session = state.host.open_window_session(user, &app.id).await?;
         match browser::desktop_proxy_port(rast).await {
             Ok(port) => (port, String::new(), Some(session)),
             Err(error) => {
