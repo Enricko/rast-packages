@@ -271,6 +271,10 @@ pub struct ReplyJob {
     pub tools: tools::Available,
     /// Tools the owner let run without asking in this chat.
     pub allowed_tools: Vec<String>,
+    /// Another account's agent leads this reply (see
+    /// `api::ai::reply_job`): none run without asking, and keeping something
+    /// for later chats (memory, skills, agents) asks first too.
+    pub led_by_other: bool,
     /// The reply so far (empty for a new one).
     pub blocks: Vec<Value>,
     pub limits: Effective,
@@ -468,7 +472,7 @@ async fn reply(state: &Agent, runs: &Runs, run: &Arc<Active>, mut job: ReplyJob)
                     for call in &calls {
                         let status = if !job.tools.has(&call.name) {
                             "error"
-                        } else if !tools::asks_first(&call.name, &call.input)
+                        } else if !tools::asks_first_in(&call.name, &call.input, job.led_by_other)
                             || tools::allowed_in(&call.name, &job.allowed_tools)
                         {
                             "allowed"

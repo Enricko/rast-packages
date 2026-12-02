@@ -225,8 +225,12 @@ export interface Conversation {
   providerId: string | null;
   model: string;
   title: string;
-  /** Tools that run without asking in this chat. */
+  /** Tools that run without asking in this chat (a group's chat: none,
+   * see memberTools). */
   allowedTools: string[];
+  /** A group's chat: each member's own tools that run without asking in the
+   * replies to their messages, by account id. */
+  memberTools?: Record<string, string[]>;
   /** How hard the model thinks ("" = the provider's default). */
   effort?: Effort;
   /** When its owner pinned it to the top of the list (null: not pinned). */

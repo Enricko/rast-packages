@@ -127,6 +127,27 @@ pub async fn ensure_builtin(pool: &SqlitePool) -> AppResult<()> {
 
 // ---------------------------------------------------------------- who may
 
+/// Whether `name` is a built-in agent's (Explorer, Worker): only an agent an
+/// administrator made in Settings goes by it and takes the built-in one's
+/// place, because every chat hands its work to them without asking.
+pub fn builtin_name(name: &str) -> bool {
+    BUILTIN
+        .iter()
+        .any(|b| b.name.eq_ignore_ascii_case(name.trim()))
+}
+
+/// What an agent that RAST AI saves is told when it picks a built-in's name.
+pub const BUILTIN_NAME_TAKEN: &str =
+    "Explorer and Worker are RAST AI's own agents: pick another name";
+
+/// Whether `agent`'s instructions may lead `user`'s replies with the tools
+/// `user` lets run without asking: a built-in agent, one an administrator
+/// made in Settings, or one RAST AI made for `user`. Another account's agent
+/// still works, and every tool it calls asks first (see `api::ai::reply_job`).
+pub fn trusted_by(agent: &super::Agent, user: &AuthUser) -> bool {
+    agent.builtin() || agent.made_by == "admin" || agent.created_by == Some(user.id)
+}
+
 /// Whether `user` may change or delete something made by `made_by`
 /// (`created_by`): administrators anything but the built-in agents' text,
 /// everyone else what RAST AI made for them.
@@ -541,17 +562,22 @@ pub async fn manage_skill(state: &Agent, user: &AuthUser, input: &Value) -> Resu
 
 // ---------------------------------------------------------------- agents
 
-/// Enabled agents for `spawn_agent`, a saved agent before a built-in one
-/// of the same name (it takes its place).
+/// Enabled agents for `spawn_agent`. An agent an administrator made takes
+/// the place of a built-in one of the same name; another saved agent with a
+/// built-in's name (made before names were kept for them) is left out.
 pub fn spawnable(agents: Vec<super::Agent>) -> Vec<super::Agent> {
     let named: Vec<String> = agents
         .iter()
-        .filter(|a| a.enabled && !a.builtin())
+        .filter(|a| a.enabled && a.made_by == "admin")
         .map(|a| a.name.to_lowercase())
         .collect();
     agents
         .into_iter()
-        .filter(|a| a.enabled && !(a.builtin() && named.contains(&a.name.to_lowercase())))
+        .filter(|a| {
+            a.enabled
+                && !(a.builtin() && named.contains(&a.name.to_lowercase()))
+                && (a.builtin() || a.made_by == "admin" || !builtin_name(&a.name))
+        })
         .collect()
 }
 
@@ -578,7 +604,8 @@ pub async fn agent_catalog(state: &Agent) -> String {
     lines.join("\n")
 }
 
-/// The agent called `name` (id or name), a saved one before a built-in one.
+/// The agent called `name` (id or name). Of agents with the same name, one
+/// an administrator made comes first, then a built-in one, then the others.
 pub fn find_agent<'a>(agents: &'a [super::Agent], name: &str) -> Option<&'a super::Agent> {
     let wanted = name.trim();
     agents.iter().find(|a| a.id == wanted).or_else(|| {
@@ -586,7 +613,11 @@ pub fn find_agent<'a>(agents: &'a [super::Agent], name: &str) -> Option<&'a supe
             .iter()
             .filter(|a| a.name.eq_ignore_ascii_case(wanted))
             .collect();
-        same.sort_by_key(|a| a.builtin());
+        same.sort_by_key(|a| match a.made_by.as_str() {
+            "admin" => 0,
+            "builtin" => 1,
+            _ => 2,
+        });
         same.first().copied()
     })
 }
@@ -631,6 +662,9 @@ pub async fn manage_agent(
             }
             let name = Some(text("name")).filter(|s| !s.is_empty());
             if let Some(name) = &name {
+                if builtin_name(name) {
+                    return Err(BUILTIN_NAME_TAKEN.into());
+                }
                 if agents
                     .iter()
                     .any(|a| !a.builtin() && a.name.eq_ignore_ascii_case(name))
@@ -672,7 +706,7 @@ pub async fn manage_agent(
                         "the agent {:?} is not yours to change: make a new one instead{}",
                         agent.name,
                         if agent.builtin() {
-                            " (an agent of yours with the same name takes a built-in one's place)"
+                            " with another name"
                         } else {
                             ""
                         }
@@ -698,6 +732,9 @@ pub async fn manage_agent(
             };
             if name.is_empty() {
                 return Err("give the agent a name".into());
+            }
+            if builtin_name(&name) {
+                return Err(BUILTIN_NAME_TAKEN.into());
             }
             if name.chars().count() > super::MAX_NAME {
                 return Err(format!(
@@ -947,25 +984,48 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_agent_takes_a_built_in_ones_place() {
+    fn only_an_administrators_agent_takes_a_built_in_ones_place() {
         let list = vec![
             agent("builtin-worker", "Worker", "builtin", true),
             agent("builtin-explorer", "Explorer", "builtin", true),
             agent("a1", "worker", "ai", true),
             agent("a2", "Off", "admin", false),
+            agent("a3", "Reviewer", "ai", true),
         ];
-        let names: Vec<String> = spawnable(list.clone()).into_iter().map(|a| a.id).collect();
-        assert_eq!(names, ["builtin-explorer", "a1"]);
-        assert_eq!(find_agent(&list, "WORKER").unwrap().id, "a1");
+        // An account's agent named Worker stays out: the built-in one runs.
+        let ids: Vec<String> = spawnable(list.clone()).into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["builtin-worker", "builtin-explorer", "a3"]);
+        assert_eq!(find_agent(&list, "WORKER").unwrap().id, "builtin-worker");
+        assert_eq!(find_agent(&list, "a1").unwrap().id, "a1");
+        // An administrator's agent of the same name takes its place.
+        let mut list = list;
+        list.push(agent("a4", "Explorer", "admin", true));
+        let ids: Vec<String> = spawnable(list.clone()).into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["builtin-worker", "a3", "a4"]);
+        assert_eq!(find_agent(&list, "explorer").unwrap().id, "a4");
         assert_eq!(
-            find_agent(&list, "builtin-worker").unwrap().id,
-            "builtin-worker"
-        );
-        assert_eq!(
-            find_agent(&list, "Explorer").unwrap().id,
+            find_agent(&list, "builtin-explorer").unwrap().id,
             "builtin-explorer"
         );
         assert!(find_agent(&list, "nobody").is_none());
+        assert!(builtin_name(" worker ") && builtin_name("EXPLORER") && !builtin_name("Workers"));
+    }
+
+    #[test]
+    fn another_accounts_agent_is_not_trusted_with_approvals() {
+        let mut theirs = agent("a1", "Reviewer", "ai", true);
+        theirs.created_by = Some(2);
+        assert!(trusted_by(&theirs, &user(2, false)));
+        assert!(!trusted_by(&theirs, &user(3, false)));
+        assert!(!trusted_by(&theirs, &user(1, true)), "administrators too");
+        assert!(trusted_by(
+            &agent("a2", "Ops", "admin", true),
+            &user(3, false)
+        ));
+        assert!(trusted_by(
+            &agent("builtin-worker", "Worker", "builtin", true),
+            &user(1, true)
+        ));
     }
 
     #[test]

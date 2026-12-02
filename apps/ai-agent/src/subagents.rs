@@ -370,11 +370,8 @@ pub fn publish_subagent(state: &Agent, owner_id: i64, summary: &SubagentSummary)
     );
 }
 
-async fn find_main_agent(
-    pool: &SqlitePool,
-    owner: &AuthUser,
-    query: &str,
-) -> Result<Option<super::Agent>, String> {
+/// The enabled agent `query` names (turned off: never started, for anyone).
+async fn find_main_agent(pool: &SqlitePool, query: &str) -> Result<Option<super::Agent>, String> {
     let q = query.trim();
     if q.is_empty() {
         return Ok(None);
@@ -383,7 +380,7 @@ async fn find_main_agent(
         .await
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter(|a| a.enabled || owner.is_admin())
+        .filter(|a| a.enabled)
         .collect();
     Ok(super::library::find_agent(&all, q).cloned())
 }
@@ -447,7 +444,8 @@ pub async fn spawn(
         ));
     }
 
-    let mut allowed_set: HashSet<String> = parent.allowed_tools.iter().cloned().collect();
+    // The spawning member's own (a group's chat keeps each member's).
+    let mut allowed_set: HashSet<String> = parent.allowed_for(owner.id).iter().cloned().collect();
     for tool in SUBAGENT_AUTO_TOOLS {
         allowed_set.insert((*tool).to_string());
     }
@@ -477,7 +475,7 @@ pub async fn spawn(
 
     let resolved_main: Option<super::Agent> = if want_main {
         let lookup = agent_ref.or(name_clean.as_deref()).unwrap_or("");
-        match find_main_agent(&state.db, owner, lookup).await? {
+        match find_main_agent(&state.db, lookup).await? {
             Some(a) => Some(a),
             None => {
                 let avail: Vec<String> =
@@ -586,14 +584,27 @@ pub async fn spawn(
 
     let child_id = Uuid::new_v4().to_string();
     let now = now_ms();
-    let allowed_json = serde_json::to_string(&allowed_tools).unwrap_or_else(|_| "[]".into());
+    // A group's subagent keeps them as its spawning member's.
+    let (allowed_json, member_json) = if parent.group_id.is_some() {
+        let mut member = std::collections::BTreeMap::new();
+        member.insert(owner.id, allowed_tools);
+        (
+            "[]".to_string(),
+            serde_json::to_string(&member).unwrap_or_else(|_| "{}".into()),
+        )
+    } else {
+        (
+            serde_json::to_string(&allowed_tools).unwrap_or_else(|_| "[]".into()),
+            "{}".to_string(),
+        )
+    };
 
     sqlx::query(
         "INSERT INTO ai_conversations (
-            id, user_id, agent_id, provider_id, model, title, allowed_tools, effort,
+            id, user_id, agent_id, provider_id, model, title, allowed_tools, member_tools, effort,
             workspace_id, parent_id, subagent_name, subagent_task, subagent_depth,
             subagent_kind, subagent_prompt, group_id, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&child_id)
     .bind(owner.id)
@@ -602,6 +613,7 @@ pub async fn spawn(
     .bind(&child_model)
     .bind(&final_name)
     .bind(&allowed_json)
+    .bind(&member_json)
     .bind(parent.effort.map_or("", super::Effort::as_str))
     .bind(&parent.workspace_id)
     .bind(parent_id)
@@ -688,6 +700,9 @@ pub async fn promote_to_main(
         });
     if name.is_empty() {
         return Err("give the Main Agent a name".into());
+    }
+    if made_by != "admin" && super::library::builtin_name(&name) {
+        return Err(super::library::BUILTIN_NAME_TAKEN.into());
     }
     if name.len() > super::MAX_NAME {
         return Err(format!("name is too long (max {} chars)", super::MAX_NAME));

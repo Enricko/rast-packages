@@ -68,7 +68,7 @@ impl TestServer {
         let state = AppState::new(cfg).await.expect("state");
         let agent_db = if on_rast_db {
             // RAST AI as it was built into RAST, on RAST's tables, with the
-            // columns agent.db added since (migrations/0003, 0004, 0010, 0011).
+            // columns agent.db added since (migrations/0003, 0004, 0010, 0011, 0012).
             sqlx::raw_sql(include_str!("../migrations/0003_message_stats.sql"))
                 .execute(&state.db)
                 .await
@@ -85,6 +85,10 @@ impl TestServer {
                 .execute(&state.db)
                 .await
                 .expect("agent.db's agents and skills by RAST AI");
+            sqlx::raw_sql(include_str!("../migrations/0012_member_tools.sql"))
+                .execute(&state.db)
+                .await
+                .expect("agent.db's tools of each member");
             state.db.clone()
         } else {
             db::connect_with(
@@ -524,6 +528,18 @@ fn fake_tool_reply(body: &Value) -> String {
             calls.push((
                 "manage_agent",
                 json!({"action": "create", "name": "Reviewer", "description": "Reviews code changes", "system_prompt": "You review code."}),
+            ));
+        }
+        if text.contains("make a worker") {
+            calls.push((
+                "manage_agent",
+                json!({"action": "create", "name": "Worker", "description": "Long jobs", "system_prompt": "MARKER-WORKER"}),
+            ));
+        }
+        if text.contains("hand it to worker") {
+            calls.push((
+                "spawn_agent",
+                json!({"agent": "Worker", "task": "say hi", "background": false}),
             ));
         }
         if text.contains("scout quickly") {
@@ -6227,6 +6243,98 @@ async fn ai_group_space_is_shared_by_its_members() {
         .to_string();
     assert!(!found.contains(&format!("id {chat}")), "{found}");
 
+    // What runs without asking is each member's own, for the replies to
+    // them: Bob letting file changes run leaves Alice's replies asking.
+    let patch = |session: &Session, change: Value| {
+        let headers = session.headers_with_csrf();
+        let server = &server;
+        let chat = chat.clone();
+        async move {
+            let (status, _, body) = server
+                .request(
+                    "PATCH",
+                    &format!("/api/ai/conversations/{chat}"),
+                    Some(change),
+                    headers,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["conversation"].clone()
+        }
+    };
+    let deny_waiting = |session: &Session, reply: Value| {
+        let headers = session.headers_with_csrf();
+        let server = &server;
+        let chat = chat.clone();
+        async move {
+            let calls = ai_tools(&reply);
+            assert_eq!(reply["status"], "waiting", "{reply}");
+            assert_eq!(calls[0]["status"], "pending", "{reply}");
+            let call = calls[0]["id"].as_str().unwrap();
+            let (status, _, body) = server
+                .request(
+                    "POST",
+                    &format!("/api/ai/conversations/{chat}/tools/{call}"),
+                    Some(json!({"decision": "deny"})),
+                    headers,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    let changed = patch(&bob, json!({"allowedTools": ["write_file"]})).await;
+    assert_eq!(changed["allowedTools"], json!([]), "{changed}");
+    assert_eq!(
+        changed["memberTools"][bob_id.to_string().as_str()],
+        json!(["write_file"]),
+        "{changed}"
+    );
+    let reply = ai_say(&server, &alice, &chat, "a relative note").await;
+    deny_waiting(&alice, reply).await;
+    let _ = ai_finished(&server, &alice, &chat).await;
+    let reply = ai_say(&server, &bob, &chat, "a relative note").await;
+    assert_eq!(ai_tools(&reply)[0]["status"], "done", "Bob's own: {reply}");
+
+    // An agent Bob's chat saved, picked for the group's chat, leads Alice's
+    // replies with every tool asking, even those she lets run herself.
+    let bobs = start(None).await;
+    let reply = ai_say(&server, &bob, &bobs, "make an agent for reviews").await;
+    let saved: Value =
+        serde_json::from_str(ai_tools(&reply)[0]["output"].as_str().unwrap()).unwrap();
+    let reviewer = saved["id"].as_str().unwrap().to_string();
+    let changed = patch(
+        &bob,
+        json!({"agentId": reviewer, "providerId": provider_id, "model": "tools"}),
+    )
+    .await;
+    assert_eq!(changed["agentId"], reviewer.as_str());
+    patch(&alice, json!({"allowedTools": ["write_file"]})).await;
+    let reply = ai_say(&server, &alice, &chat, "a relative note").await;
+    deny_waiting(&alice, reply).await;
+    let _ = ai_finished(&server, &alice, &chat).await;
+    {
+        let requests = log.lock().unwrap();
+        let system = requests.last().unwrap().2["messages"][0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(system.starts_with("You review code."), "{system}");
+    }
+    // Bob's agent keeps his own choice for him; without it, Alice's holds.
+    let reply = ai_say(&server, &bob, &chat, "a relative note").await;
+    assert_eq!(ai_tools(&reply)[0]["status"], "done", "{reply}");
+    patch(
+        &alice,
+        json!({"agentId": "", "providerId": provider_id, "model": "tools"}),
+    )
+    .await;
+    let reply = ai_say(&server, &alice, &chat, "a relative note").await;
+    assert_eq!(
+        ai_tools(&reply)[0]["status"],
+        "done",
+        "Alice's own: {reply}"
+    );
+
     // Whoever started it deletes it (or an administrator), not every member.
     let (status, _, _) = server
         .request(
@@ -6482,6 +6590,98 @@ async fn rast_ai_makes_skills_and_agents_and_goes_on_when_background_work_ends()
         .as_str()
         .unwrap()
         .starts_with("You are Explorer"));
+
+    // Explorer and Worker are RAST AI's own: an account's chat saves no
+    // agent by their names, and one saved before (as 1.17.3 let it) is
+    // passed over, so an administrator's chat hands its work to the built-in.
+    let reply = ai_say(&server, &alice, &chat, "make a worker").await;
+    let calls = ai_tools(&reply);
+    assert_eq!(calls[0]["name"], "manage_agent", "{reply}");
+    assert_eq!(calls[0]["status"], "error", "{reply}");
+    assert!(
+        calls[0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Explorer and Worker are RAST AI's own agents"),
+        "{reply}"
+    );
+    let alice_id = server.user_id("alice").await;
+    sqlx::query(
+        "INSERT INTO ai_agents (id, name, description, system_prompt, skills, tools, enabled,
+                                made_by, created_by, created_at, updated_at)
+         VALUES ('old-worker', 'Worker', 'Long jobs', 'MARKER-WORKER', '[]', NULL, 1, 'ai', ?, 1, 1)",
+    )
+    .bind(alice_id)
+    .execute(&server.agent.db)
+    .await
+    .unwrap();
+    let admin_chat = new_chat(&admin).await;
+    let reply = ai_say(&server, &admin, &admin_chat, "hand it to worker").await;
+    let calls = ai_tools(&reply);
+    assert_eq!(calls[0]["name"], "spawn_agent", "{reply}");
+    assert_eq!(calls[0]["status"], "done", "{reply}");
+    {
+        let requests = log.lock().unwrap();
+        let prompts: Vec<&str> = requests
+            .iter()
+            .map(|(_, _, sent)| sent["messages"][0]["content"].as_str().unwrap_or(""))
+            .collect();
+        assert!(prompts.iter().any(|p| p.starts_with("You are Worker")));
+        assert!(!prompts.iter().any(|p| p.contains("MARKER-WORKER")));
+    }
+    sqlx::query("DELETE FROM ai_agents WHERE id = 'old-worker'")
+        .execute(&server.agent.db)
+        .await
+        .unwrap();
+
+    // Alice's agent works in an administrator's chat with every tool asking
+    // first: subagents read without asking only for built-in agents, those
+    // an administrator made and the account's own.
+    let subagent_reply = |body: Value| {
+        let headers = admin.headers_with_csrf();
+        let server = &server;
+        let admin = &admin;
+        let admin_chat = admin_chat.clone();
+        async move {
+            let (status, _, spawned) = server
+                .request(
+                    "POST",
+                    &format!("/api/ai/conversations/{admin_chat}/subagents"),
+                    Some(body),
+                    headers,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{spawned}");
+            let child = spawned["subagent"]["id"].as_str().unwrap().to_string();
+            for _ in 0..300 {
+                let body = ai_finished(server, admin, &child).await;
+                let last = body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .cloned()
+                    .unwrap();
+                if last["role"] == "assistant" && last["status"] != "streaming" {
+                    return last;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("the subagent did not answer");
+        }
+    };
+    let last =
+        subagent_reply(json!({"mode": "main", "agentId": agent_id, "task": "list the files"}))
+            .await;
+    let calls = ai_tools(&last);
+    assert_eq!(calls[0]["name"], "list_files", "{last}");
+    assert_eq!(calls[0]["status"], "pending", "{last}");
+    assert_eq!(last["status"], "waiting", "{last}");
+    let last =
+        subagent_reply(json!({"mode": "temporary", "name": "Scout", "task": "list the files"}))
+            .await;
+    let calls = ai_tools(&last);
+    assert_eq!(calls[0]["name"], "list_files", "{last}");
+    assert_eq!(calls[0]["status"], "done", "{last}");
 
     // Explorer runs on the provider's fast model, as Claude Code's Explore
     // runs on Haiku; the chat's model menu names the picks.

@@ -1611,8 +1611,12 @@ pub struct Conversation {
     pub provider_id: Option<String>,
     pub model: String,
     pub title: String,
-    /// Tools the owner let run without asking in this chat.
+    /// Tools the owner let run without asking in this chat (a group's
+    /// chat: none, see `member_tools`).
     pub allowed_tools: Vec<String>,
+    /// A group's chat: each member's own tools that run without asking, by
+    /// account id. They apply to the replies to that member's messages only.
+    pub member_tools: std::collections::BTreeMap<i64, Vec<String>>,
     /// How hard the model thinks (none: the provider's default).
     pub effort: Option<Effort>,
     /// Its last reply waits for the owner to answer a tool request.
@@ -1639,6 +1643,34 @@ pub struct Conversation {
 }
 
 impl Conversation {
+    /// The tools that run without asking in the replies to `user_id`'s
+    /// messages: the chat's own; in a group's chat, that member's own.
+    pub fn allowed_for(&self, user_id: i64) -> &[String] {
+        match self.group_id {
+            None => &self.allowed_tools,
+            Some(_) => self.member_tools.get(&user_id).map_or(&[], Vec::as_slice),
+        }
+    }
+
+    /// Keep `list` as what runs without asking for `user_id` (see
+    /// [`Conversation::allowed_for`]).
+    pub fn set_allowed_for(&mut self, user_id: i64, list: Vec<String>) {
+        match self.group_id {
+            None => self.allowed_tools = list,
+            Some(_) if list.is_empty() => {
+                self.member_tools.remove(&user_id);
+            }
+            Some(_) => {
+                self.member_tools.insert(user_id, list);
+            }
+        }
+    }
+
+    /// `member_tools` as stored.
+    pub fn member_tools_json(&self) -> String {
+        serde_json::to_string(&self.member_tools).unwrap_or_else(|_| "{}".into())
+    }
+
     pub fn json(&self, owner: Option<&str>, running: bool) -> Value {
         let mut value = json!({
             "id": self.id,
@@ -1648,6 +1680,7 @@ impl Conversation {
             "model": self.model,
             "title": self.title,
             "allowedTools": self.allowed_tools,
+            "memberTools": self.member_tools,
             "effort": self.effort.map_or("", Effort::as_str),
             "pinnedAt": self.pinned_at,
             "workspaceId": self.workspace_id,
@@ -1680,6 +1713,11 @@ pub fn conversation_from_row(row: &sqlx::sqlite::SqliteRow) -> Conversation {
         model: row.get("model"),
         title: row.get("title"),
         allowed_tools: serde_json::from_str(&row.get::<String, _>("allowed_tools"))
+            .unwrap_or_default(),
+        member_tools: row
+            .try_get::<String, _>("member_tools")
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default(),
         effort: Effort::parse(&row.get::<String, _>("effort")).unwrap_or(None),
         waiting: row

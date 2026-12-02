@@ -209,6 +209,13 @@ pub fn asks_first(name: &str, input: &Value) -> bool {
     }
 }
 
+/// [`asks_first`], in a reply another account's agent leads (`led`): the
+/// tools that keep something for later chats (memory, skills, agents) ask
+/// first too, so its instructions end with the reply.
+pub fn asks_first_in(name: &str, input: &Value, led: bool) -> bool {
+    asks_first(name, input) || (led && matches!(name, MEMORY | MANAGE_SKILL | MANAGE_AGENT))
+}
+
 /// Whether multiple allowed calls of this tool in a single model step can
 /// execute concurrently instead of strictly 1-by-1.
 pub fn is_parallel_safe(name: &str) -> bool {
@@ -2557,6 +2564,12 @@ mod tests {
             json!(["files", "code"])
         );
         assert!(!asks_first(OPEN_APP, &json!({})));
+        // Led by another account's agent, keeping something for later asks.
+        for name in [MEMORY, MANAGE_SKILL, MANAGE_AGENT] {
+            assert!(!asks_first_in(name, &json!({}), false), "{name}");
+            assert!(asks_first_in(name, &json!({}), true), "{name}");
+        }
+        assert!(!asks_first_in(ARTIFACT, &json!({}), true));
 
         let available = Available {
             names: vec![OPEN_APP],

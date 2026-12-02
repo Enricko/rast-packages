@@ -1109,7 +1109,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   let draftEffort: Effort = storedEffort();
   let draftAllowed: string[] = [];
   guard.addEventListener("click", () => {
-    const allowed = current ? current.conversation.allowedTools ?? [] : draftAllowed;
+    const allowed = current ? allowedIn(current.conversation) : draftAllowed;
     const mode = permissionMode(allowed);
     const icons: Record<string, string> = { ask: "shield", read: "eye", edit: "edit", act: "network", all: "terminal" };
     contextMenu(
@@ -1523,7 +1523,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   /** What runs without asking: this chat's, or the next new chat's. */
   async function setPermissions(tools: string[]): Promise<void> {
     // Commands as root without asking: say so once more.
-    const allowed = current ? current.conversation.allowedTools ?? [] : draftAllowed;
+    const allowed = current ? allowedIn(current.conversation) : draftAllowed;
     if (isAdmin && tools.includes("run_command") && !allowed.includes("run_command")) {
       const ok = await confirmDialog({
         title: "Allow everything",
@@ -2050,7 +2050,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     sendButton.setAttribute("aria-label", running ? "Stop" : "Send");
     sendButton.classList.toggle("is-stop", running);
     sendButton.disabled = !running && ((!input.value.trim() && !attachments.ready().length) || !picker.value);
-    const allowed = current ? current.conversation.allowedTools ?? [] : draftAllowed;
+    const allowed = current ? allowedIn(current.conversation) : draftAllowed;
     const mode = permissionMode(allowed);
     guardLabel.textContent = mode?.short ?? "Some allowed";
     guard.classList.toggle("is-on", mode?.id !== "ask");
@@ -2212,6 +2212,13 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     const lead = command ? `/${command.name}` : "";
     if (!lead || !text.toLowerCase().startsWith(lead)) return h("div", { class: "ai-bubble" }, text);
     return h("div", { class: "ai-bubble" }, h("span", { class: "ai-cmd" }, lead), text.slice(lead.length));
+  }
+
+  /** What runs without asking for you in a chat: in a group's chat, your
+   * own choice (each member keeps theirs, for the replies to them). */
+  function allowedIn(chat: Conversation): string[] {
+    if (chat.groupId) return chat.memberTools?.[String(me)] ?? [];
+    return chat.allowedTools ?? [];
   }
 
   /** Whether the open (or new) chat is a group's: it keeps the group's folder. */

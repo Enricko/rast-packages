@@ -734,14 +734,15 @@ async fn create_conversation(
     )
     .await?;
     let now = now_ms();
-    let conversation = ai::Conversation {
+    let mut conversation = ai::Conversation {
         id: ai::new_id(),
         user_id: user.id,
         agent_id: resolved.agent.as_ref().map(|a| a.id.clone()),
         provider_id: Some(resolved.provider.id.clone()),
         model: resolved.model.clone(),
         title: String::new(),
-        allowed_tools,
+        allowed_tools: Vec::new(),
+        member_tools: Default::default(),
         effort,
         waiting: false,
         pinned_at: None,
@@ -757,10 +758,12 @@ async fn create_conversation(
         created_at: now,
         updated_at: now,
     };
+    // In a group's chat they are the starting member's own.
+    conversation.set_allowed_for(user.id, allowed_tools);
     sqlx::query(
         "INSERT INTO ai_conversations (id, user_id, agent_id, provider_id, model, title, allowed_tools,
-                                       effort, workspace_id, group_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)",
+                                       member_tools, effort, workspace_id, group_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&conversation.id)
     .bind(user.id)
@@ -768,6 +771,7 @@ async fn create_conversation(
     .bind(&conversation.provider_id)
     .bind(&conversation.model)
     .bind(serde_json::to_string(&conversation.allowed_tools).unwrap_or_else(|_| "[]".into()))
+    .bind(conversation.member_tools_json())
     .bind(conversation.effort.map_or("", ai::Effort::as_str))
     .bind(&conversation.workspace_id)
     .bind(conversation.group_id)
@@ -920,7 +924,8 @@ async fn update_conversation(
         conversation.title = bounded(title.trim(), "the title", 200)?;
     }
     if let Some(list) = &body.allowed_tools {
-        conversation.allowed_tools = allowed_tool_list(list)?;
+        // In a group's chat: the member's own, for the replies to them.
+        conversation.set_allowed_for(user.id, allowed_tool_list(list)?);
     }
     if let Some(effort) = &body.effort {
         conversation.effort = ai::Effort::parse(effort).map_err(AppError::bad_request)?;
@@ -990,13 +995,14 @@ async fn update_conversation(
     }
     sqlx::query(
         "UPDATE ai_conversations SET title = ?, agent_id = ?, provider_id = ?, model = ?, allowed_tools = ?,
-         effort = ?, pinned_at = ?, workspace_id = ?, updated_at = ? WHERE id = ?",
+         member_tools = ?, effort = ?, pinned_at = ?, workspace_id = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&conversation.title)
     .bind(&conversation.agent_id)
     .bind(&conversation.provider_id)
     .bind(&conversation.model)
     .bind(serde_json::to_string(&conversation.allowed_tools).unwrap_or_else(|_| "[]".into()))
+    .bind(conversation.member_tools_json())
     .bind(conversation.effort.map_or("", ai::Effort::as_str))
     .bind(conversation.pinned_at)
     .bind(&conversation.workspace_id)
@@ -1933,21 +1939,39 @@ async fn reply_job(
         )
         .await,
     );
-    // A subagent runs as freely as the chats above it do now (their
-    // choice may have changed since it was spawned).
-    let mut allowed_tools = conversation.allowed_tools.clone();
+    // What runs without asking is the asking member's own choice (in a
+    // group's chat, theirs alone). A subagent runs as freely as the chats
+    // above it do now (their choice may have changed since it was spawned).
+    // When another account's agent leads this reply, or a chat above it,
+    // nothing does: every tool it calls asks first. Only an account's own
+    // chat keeps the agent its owner picked for it.
+    let mut allowed_tools = conversation.allowed_for(user.id).to_vec();
+    let mut led_by_other = resolved.agent.as_ref().is_some_and(|agent| {
+        !ai::library::trusted_by(agent, user)
+            && (conversation.parent_id.is_some() || conversation.group_id.is_some())
+    });
     let mut above = conversation.parent_id.clone();
     for _ in 0..=ai::subagents::MAX_DEPTH {
         let Some(id) = above.take() else { break };
         let Some(parent) = ai::conversation(&state.db, &id).await? else {
             break;
         };
-        for tool in &parent.allowed_tools {
+        for tool in parent.allowed_for(user.id) {
             if !allowed_tools.contains(tool) {
                 allowed_tools.push(tool.clone());
             }
         }
+        if parent.parent_id.is_some() || parent.group_id.is_some() {
+            if let Some(id) = parent.agent_id.as_deref() {
+                if let Some(agent) = ai::agent(&state.db, id).await? {
+                    led_by_other |= !ai::library::trusted_by(&agent, user);
+                }
+            }
+        }
         above = parent.parent_id;
+    }
+    if led_by_other {
+        allowed_tools.clear();
     }
     let mut messages = ai::history(&earlier);
     let owners = ai::files::owners(&state.db, &conversation.id).await;
@@ -1984,6 +2008,7 @@ async fn reply_job(
         request,
         tools: available,
         allowed_tools,
+        led_by_other,
         blocks,
         limits,
         tokens,
@@ -2705,7 +2730,8 @@ async fn decide_tool(
         })
         .ok_or_else(|| AppError::conflict("that request was already answered"))?;
     let name = blocks[at]["name"].as_str().unwrap_or("").to_string();
-    let mut allowed_tools = conversation.allowed_tools.clone();
+    // "Always" goes in the asking member's own list (see allowed_for).
+    let mut allowed_tools = conversation.allowed_for(user.id).to_vec();
     if name == tools::ASK {
         // Questions: their answers (or that they were skipped) are the result.
         let output = match body.decision.as_str() {
@@ -2739,8 +2765,8 @@ async fn decide_tool(
         blocks[at]["status"] = json!("denied");
     }
     let save_allowed = |conversation: &mut ai::Conversation| {
-        let changed = conversation.allowed_tools != allowed_tools;
-        conversation.allowed_tools = allowed_tools.clone();
+        let changed = conversation.allowed_for(user.id) != allowed_tools.as_slice();
+        conversation.set_allowed_for(user.id, allowed_tools.clone());
         changed
     };
     let answered = !blocks.iter().any(|b| b["status"] == "pending");
@@ -2880,8 +2906,9 @@ pub(crate) fn publish_whole(state: &Agent, owner_id: i64, message: &ai::Message,
 }
 
 async fn store_allowed_tools(state: &Agent, conversation: &ai::Conversation) -> AppResult<()> {
-    sqlx::query("UPDATE ai_conversations SET allowed_tools = ? WHERE id = ?")
+    sqlx::query("UPDATE ai_conversations SET allowed_tools = ?, member_tools = ? WHERE id = ?")
         .bind(serde_json::to_string(&conversation.allowed_tools).unwrap_or_else(|_| "[]".into()))
+        .bind(conversation.member_tools_json())
         .bind(&conversation.id)
         .execute(&state.db)
         .await?;
@@ -4733,6 +4760,10 @@ async fn update_agent(
         ));
     }
     let agent = check_agent(&state, &body).await?;
+    // A built-in agent's name is for agents administrators make in Settings.
+    if existing.made_by != "admin" && ai::library::builtin_name(&agent.name) {
+        return Err(AppError::bad_request(ai::library::BUILTIN_NAME_TAKEN));
+    }
     sqlx::query(
         "UPDATE ai_agents SET name = ?, description = ?, system_prompt = ?, provider_id = ?, model = ?,
                 skills = ?, tools = ?, temperature = ?, max_output_tokens = ?, enabled = ?, updated_at = ?
