@@ -7,6 +7,8 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.17.3] - 2026-12-02
+
 ### Changed
 - **App windows name their app** (`src/host.rs` `open_window_session`,
   `src/app_window.rs`): opening File Station, Mail and RAST's other app

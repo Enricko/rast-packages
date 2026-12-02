@@ -11,6 +11,13 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.17.3",
+    date: "2026-12-02",
+    items: [
+      "App windows open with your permission: on the new RAST, allow RAST AI once for each of File Station, Mail, Resource Monitor and Activity Logs in Control Panel → Profile → Apps that open windows as you. Each window then reaches its own app only, for 12 hours.",
+    ],
+  },
+  {
     version: "1.17.2",
     date: "2026-12-01",
     items: [
