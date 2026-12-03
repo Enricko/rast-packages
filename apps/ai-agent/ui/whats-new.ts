@@ -11,6 +11,16 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.20.0",
+    date: "2026-12-03",
+    items: [
+      "RAST AI works in your own WordCraft window: you watch it write in the window on your desktop and edit in the same document. Each step waits until you pause.",
+      "Your document goes on exactly as it was when the page reloads or the browser closes: RAST AI keeps a copy after each step, carries on in WordCraft on the server, and brings the document back into your window when you open RAST again.",
+      "Several chats share one WordCraft: they take turns, each in its own document.",
+      "The chat list holds the last 7 days and your pinned chats; Show older chats brings the rest, and search finds every chat.",
+    ],
+  },
+  {
     version: "1.19.0",
     date: "2026-12-03",
     items: [

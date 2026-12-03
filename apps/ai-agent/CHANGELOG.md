@@ -7,6 +7,8 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-03
+
 ### Added
 - **RAST AI works in your own WordCraft window** (`src/desk.rs`, RAST host
   API 10): while your RAST is open, `open_app` and `use_app` of an app with
