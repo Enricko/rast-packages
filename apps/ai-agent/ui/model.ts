@@ -25,6 +25,8 @@ export interface ToolBlock {
   server?: boolean;
   /** The file that window has open (the person opens it from the card). */
   document?: string;
+  /** `desk`: the work is in the person's own window of the app (RAST host API 10). */
+  place?: string;
   /** `ask`: the person's answers (one per question), or that they skipped. */
   answers?: unknown[];
   skipped?: boolean;

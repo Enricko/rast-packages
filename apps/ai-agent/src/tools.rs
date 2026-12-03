@@ -307,6 +307,9 @@ pub struct Available {
     /// The windows on the server include RAST's own window code (RAST's
     /// window sessions, host API 3): `use_app` works in every app then.
     pub desktop_apps: bool,
+    /// An app that takes commands works in the person's own window of it
+    /// while their RAST is open (RAST host API 10, [`super::desk`]).
+    pub person_apps: bool,
 }
 
 /// Apps `use_app` leaves alone even on the server: RAST AI itself, and
@@ -384,9 +387,18 @@ impl Available {
             .iter()
             .filter_map(|name| {
                 if *name == OPEN_APP {
-                    open_app_spec(&self.apps, self.server_apps && self.has(USE_APP))
+                    open_app_spec(
+                        &self.apps,
+                        self.server_apps && self.has(USE_APP),
+                        self.person_apps && self.has(USE_APP),
+                    )
                 } else if *name == USE_APP {
-                    super::use_app::spec(&self.usable_apps(), self.pictures, self.server_apps)
+                    super::use_app::spec(
+                        &self.usable_apps(),
+                        self.pictures,
+                        self.server_apps,
+                        self.person_apps,
+                    )
                 } else {
                     spec(name, self.shell, self.guarded)
                 }
@@ -470,6 +482,7 @@ pub async fn available(state: &Agent, user: &AuthUser) -> Available {
     if !out.apps.is_empty() {
         out.server_apps = super::app_window::available(state).await;
         out.desktop_apps = out.server_apps && state.host.window_sessions();
+        out.person_apps = out.server_apps && state.host.person_windows();
     }
     if out.apps.iter().any(|app| out.works_in(app)) {
         out.names.push(USE_APP);
@@ -478,7 +491,11 @@ pub async fn available(state: &Agent, user: &AuthUser) -> Available {
 }
 
 /// `open_app`, naming the apps the account may open.
-pub fn open_app_spec(apps: &[super::host::HostApp], server: bool) -> Option<ToolSpec> {
+pub fn open_app_spec(
+    apps: &[super::host::HostApp],
+    server: bool,
+    person: bool,
+) -> Option<ToolSpec> {
     if apps.is_empty() {
         return None;
     }
@@ -509,7 +526,9 @@ pub fn open_app_spec(apps: &[super::host::HostApp], server: bool) -> Option<Tool
         name: OPEN_APP.into(),
         description: format!(
             "Open one of the person's RAST apps in a window beside this chat, to show them something there: Code Editor at a file and line you wrote or are talking about, File Station at a folder, or another app. It only opens the window (reading and changing nothing), and only when the person would want it: when they ask, or to show a result.{server}The apps they may open:\n{list}",
-            server = if server {
+            server = if person {
+                " An app you work in with use_app that has commands of its own (WordCraft, PdfCraft) opens in the person's own window of it on their desktop (while their RAST is closed: in a window on the server, which comes back to theirs when they open RAST): open_app opens it there (with a file: the file), for use_app to work on. RAST's own windows you work in run on the server. "
+            } else if server {
                 " An app you work in with use_app runs in a window on the server: open_app opens it there (with a file: the file), for use_app to work on; the person opens the file themselves from the chat. "
             } else {
                 " "
@@ -1096,6 +1115,11 @@ pub async fn execute_kept(
             .iter()
             .find(|app| app.id == app_id && app.commands)
         {
+            // The person's own window of the app (RAST host API 10), or its
+            // window on the server.
+            if let Some(answer) = super::desk::open(state, user, conversation, app, path).await {
+                return answer.map(Output::from);
+            }
             return super::app_window::open(state, user, conversation, app, path)
                 .await
                 .map(Output::from);
@@ -2551,8 +2575,8 @@ mod tests {
             app("files", "File Station", &[]),
             app("code", "Code Editor", &["text", ".py"]),
         ];
-        assert!(open_app_spec(&[], false).is_none());
-        let spec = open_app_spec(&apps, false).unwrap();
+        assert!(open_app_spec(&[], false, false).is_none());
+        let spec = open_app_spec(&apps, false, false).unwrap();
         assert!(spec.description.contains(
             "- files (File Station): File Station does things. path: the folder to show"
         ));
@@ -2620,7 +2644,7 @@ mod tests {
             ..Available::default()
         };
         assert!(open_app(&on_server, &json!({"app": "photocraft", "path": "/a.png"})).is_ok());
-        assert!(open_app_spec(&[photo], false)
+        assert!(open_app_spec(&[photo], false, false)
             .unwrap()
             .description
             .contains(

@@ -39,6 +39,7 @@ pub mod browser;
 pub mod commands;
 pub mod context;
 pub mod convert;
+pub mod desk;
 pub mod files;
 pub mod github;
 pub mod guard;

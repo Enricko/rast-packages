@@ -608,6 +608,66 @@ impl Window {
         Ok(in_app)
     }
 
+    /// Open a copy RAST AI kept of a new document (WordCraft's Markdown copy,
+    /// see [`crate::desk`]) as the document `file` (WordCraft's .docx), not
+    /// saved: what the app saves next is that file.
+    async fn open_copy(&self, copy: &DocumentCopy) -> Result<(), String> {
+        if self.is_desktop() || !self.offers().await.documents {
+            return Err(format!("{} opens no documents from RAST", self.app.name));
+        }
+        let data = base64::engine::general_purpose::STANDARD.encode(&copy.bytes);
+        self.evaluate(
+            format!(
+                "window.__rast.open({}, \"{data}\", {})",
+                json!(copy.name),
+                START_LIMIT.as_millis()
+            ),
+            START_LIMIT + Duration::from_secs(30),
+        )
+        .await?;
+        // Save As the document's own format, the file kept out of the
+        // person's files.
+        self.snapshot("file.saveAs", Some(json!({ "path": copy.file })))
+            .await?;
+        // The work goes on at its end.
+        let _ = self
+            .request("engine.execute", &json!({"command": "caret.docEnd"}))
+            .await;
+        *lock(&self.path) = None;
+        self.dirty.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// A copy of the open document as the app saves it (`command`, such as
+    /// its Save), kept out of the person's files: its name and bytes.
+    async fn snapshot(
+        &self,
+        command: &str,
+        params: Option<Value>,
+    ) -> Result<(String, Vec<u8>), String> {
+        if self.is_desktop() {
+            return Err(format!("{} keeps no documents of its own", self.app.name));
+        }
+        let taken = self
+            .evaluate(
+                format!(
+                    "window.__rast.snapshot({}, {}, {})",
+                    json!(command),
+                    SAVE_LIMIT.as_millis(),
+                    params.unwrap_or(Value::Null)
+                ),
+                SAVE_LIMIT + Duration::from_secs(10),
+            )
+            .await?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(taken["bytes"].as_str().unwrap_or(""))
+            .map_err(|_| "the app handed over unreadable data".to_string())?;
+        if bytes.is_empty() || bytes.len() > MAX_DOCUMENT {
+            return Err("the app handed over no copy of 64 MB or less".into());
+        }
+        Ok((clean_file_name(taken["name"].as_str().unwrap_or("")), bytes))
+    }
+
     /// Open the window of RAST's own window code again with these
     /// parameters (`{path}`, Code Editor's `{path, line}`, …).
     async fn open_with(&self, params: &Value) -> Result<(), String> {
@@ -888,7 +948,7 @@ impl Window {
 
 /// Whether a call starts a new document that shows only after the app's
 /// start screen goes (`file.new` of the Craft apps).
-fn leaves_start_screen(method: &str, params: &Value) -> bool {
+pub fn leaves_start_screen(method: &str, params: &Value) -> bool {
     method == "engine.execute" && params["command"].as_str() == Some("file.new")
 }
 
@@ -1151,6 +1211,7 @@ pub fn close(conversation: &str) {
         keys.iter().filter_map(|k| map.remove(k)).collect()
     };
     last_paths().retain(|(c, _), _| c != conversation);
+    crate::desk::forget(conversation);
     drop(gone);
 }
 
@@ -1245,30 +1306,11 @@ async fn window_for(
     make_room()?;
     let window = start(state, user, conversation, app).await?;
     windows().insert(key.clone(), window.clone());
-    // The person watches it: its live window on their desktop.
-    let pictures = Arc::downgrade(&window);
-    crate::live::started(
-        &key,
-        &app.name,
-        Box::new(move |on| {
-            let (Some(window), Ok(runtime)) =
-                (pictures.upgrade(), tokio::runtime::Handle::try_current())
-            else {
-                return;
-            };
-            runtime.spawn(async move { window.screencast(on).await });
-        }),
-    );
-    let (host, owner, live_key) = (state.host.clone(), user.id, key.clone());
-    tokio::spawn(async move {
-        host.add_live_window(
-            owner,
-            &crate::live::desktop_key(&live_key),
-            &live_key.1,
-            &crate::live::source(&live_key),
-        )
-        .await;
-    });
+    // The work comes to the person's own window of the app when they are
+    // there (`crate::desk`): no live window for it.
+    if !(state.host.person_windows() && crate::desk::in_person(app)) {
+        show_live(state, user.id, &window);
+    }
     let mut note = String::new();
     let last = last_paths().get(&key).cloned();
     if let (true, Some(path)) = (reopen, last) {
@@ -1294,6 +1336,151 @@ async fn window_for(
         }
     }
     Ok((window, note))
+}
+
+/// The person watches a window on the server: its live window on their
+/// desktop (RAST host API 9) shows its pictures and RAST AI's pointer.
+fn show_live(state: &Agent, owner: i64, window: &Arc<Window>) {
+    let key = window.live_key();
+    let pictures = Arc::downgrade(window);
+    crate::live::started(
+        &key,
+        &window.app.name,
+        Box::new(move |on| {
+            let (Some(window), Ok(runtime)) =
+                (pictures.upgrade(), tokio::runtime::Handle::try_current())
+            else {
+                return;
+            };
+            runtime.spawn(async move { window.screencast(on).await });
+        }),
+    );
+    let host = state.host.clone();
+    tokio::spawn(async move {
+        host.add_live_window(
+            owner,
+            &crate::live::desktop_key(&key),
+            &key.1,
+            &crate::live::source(&key),
+        )
+        .await;
+    });
+}
+
+// ------------------------------------------- the person's own window (desk)
+
+/// The chat's document in its window of an app on the server, for the
+/// person's own window of the app ([`crate::desk`]).
+#[derive(Debug)]
+pub struct Handover {
+    /// The name the app knows it by.
+    pub name: String,
+    /// Its file in the person's files (None: a new document).
+    pub path: Option<String>,
+    /// What it holds with the changes not saved yet (None: its file has it
+    /// all, or a new document holds nothing yet).
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// Whether the chat has a window of the app on the server now.
+pub fn has_window(conversation: &str, app_id: &str) -> bool {
+    windows()
+        .get(&(conversation.to_string(), app_id.to_string()))
+        .is_some_and(|w| w.alive())
+}
+
+/// The chat's document in its window of the app on the server, to go on in
+/// the person's own window ([`close_app`] closes this one once it does).
+/// None without such a window, or while it works.
+pub async fn hand_over(conversation: &str, app_id: &str) -> Option<Result<Handover, String>> {
+    let key = (conversation.to_string(), app_id.to_string());
+    let window = windows().get(&key).filter(|w| w.alive()).cloned()?;
+    let _busy = window.busy.try_lock().ok()?;
+    window.wake().await;
+    window.touch();
+    let path = lock(&window.path).clone();
+    let unsaved = window.dirty.load(Ordering::Relaxed);
+    if !unsaved {
+        let name = path
+            .as_deref()
+            .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
+            .unwrap_or_default();
+        return Some(Ok(Handover {
+            name,
+            path,
+            bytes: None,
+        }));
+    }
+    Some(
+        window
+            .snapshot("file.save", None)
+            .await
+            .map(|(name, bytes)| Handover {
+                name: if name.is_empty() {
+                    path.as_deref()
+                        .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
+                        .unwrap_or_else(|| "Untitled".into())
+                } else {
+                    name
+                },
+                path,
+                bytes: Some(bytes),
+            }),
+    )
+}
+
+/// Close the chat's window of the app on the server (its work went on in
+/// the person's own window); what the page stored is kept first.
+pub async fn close_app(conversation: &str, app_id: &str) {
+    let key = (conversation.to_string(), app_id.to_string());
+    let Some(window) = windows().remove(&key) else {
+        return;
+    };
+    if window.alive() && !window.is_desktop() {
+        window.wake().await;
+        let _ = window
+            .evaluate("window.__rast.flush()".into(), Duration::from_secs(10))
+            .await;
+    }
+}
+
+/// A copy RAST AI kept of a new document in the person's window (see
+/// [`crate::desk`]): its name and bytes as the app made it (WordCraft's
+/// Markdown), and the file name the document takes again (its .docx).
+#[derive(Debug, Clone)]
+pub struct DocumentCopy {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub file: String,
+}
+
+/// The work goes on in the chat's window of the app on the server (the
+/// person's page closed): a window opens with `path` as last saved, the
+/// kept copy of a new document, or nothing. A window still open from
+/// before closes first.
+pub async fn take_over(
+    state: &Agent,
+    user: &AuthUser,
+    conversation: &str,
+    app: &HostApp,
+    path: Option<&str>,
+    copy: Option<&DocumentCopy>,
+) -> Result<(), String> {
+    close_app(conversation, &app.id).await;
+    let key = (conversation.to_string(), app.id.clone());
+    match path {
+        Some(path) => last_paths().insert(key, path.to_string()),
+        None => last_paths().remove(&key),
+    };
+    let (window, _) = window_for(state, user, conversation, app, false).await?;
+    if let Some(path) = path {
+        let _busy = window.busy.lock().await;
+        window.open(state, path).await?;
+    } else if let Some(copy) = copy {
+        let _busy = window.busy.lock().await;
+        window.open_copy(copy).await?;
+    }
+    Ok(())
 }
 
 /// RAST's address as an origin.
@@ -2082,6 +2269,9 @@ pub async fn use_app(
 /// The document the chat's window of the app has open (for the chat's
 /// cards).
 pub fn document(conversation: &str, app_id: &str) -> Option<String> {
+    if let Some(path) = crate::desk::document(conversation, app_id) {
+        return Some(path);
+    }
     let key = (conversation.to_string(), app_id.to_string());
     let open = windows().get(&key).and_then(|w| lock(&w.path).clone());
     open.or_else(|| last_paths().get(&key).cloned())

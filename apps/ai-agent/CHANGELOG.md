@@ -7,6 +7,22 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+### Added
+- **RAST AI works in your own WordCraft window** (`src/desk.rs`, RAST host
+  API 10): while your RAST is open, `open_app` and `use_app` of an app with
+  commands of its own (WordCraft, PdfCraft) work in that app's window on
+  your desktop, the one you see and edit in, in place of a live window of
+  a window on the server. Each step waits until you pause, says when you
+  worked in the window or put another document in front, and what it saves
+  goes beside the open file (Home for a new one). When your browser closes,
+  the work goes on in the app on the server: from the file as last saved,
+  or, for a new document, from the copy RAST AI keeps after each step
+  (WordCraft's Markdown copy, opened again as the document's .docx, the
+  cursor at its end). When you open RAST again, the document comes back
+  into your window, unsaved, within seconds. A chat card's **Show** brings
+  the app's window forward. With an older RAST (host API 9 or before) the
+  app works on the server with its live window as before.
+
 ## [1.19.0] - 2026-12-03
 
 ### Added

@@ -1013,7 +1013,9 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       ctx.toast.warning(`${appName(call.app)} is not available to this account.`);
       return;
     }
-    if (block.server && block.document) ctx.openApp(call.app, { path: block.document });
+    // The work is in the person's own window: bring it forward as it is.
+    if (block.place === "desk") ctx.openApp(call.app);
+    else if (block.server && block.document) ctx.openApp(call.app, { path: block.document });
     else ctx.openApp(call.app);
   }
 
@@ -2723,11 +2725,11 @@ function mountAgentApp(ctx: AppContext): AppInstance {
               {
                 class: "btn btn-ghost btn-sm ai-tool-view",
                 type: "button",
-                title: block.server ? `Open ${block.document} as last saved` : "Show the app",
+                title: block.server && block.place !== "desk" ? `Open ${block.document} as last saved` : "Show the app",
                 onClick: () => showApp(block),
               },
               iconSvg("external", 13),
-              h("span", {}, block.server ? "Open" : "Show"),
+              h("span", {}, block.server && block.place !== "desk" ? "Open" : "Show"),
             )
           : null,
         viewable(block)

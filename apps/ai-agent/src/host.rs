@@ -132,6 +132,19 @@ pub struct HostApp {
     pub window: String,
 }
 
+/// One request for the person's own window of an app ([`Host::desktop_request`]).
+#[derive(Debug, Clone)]
+pub struct DesktopRequest<'a> {
+    pub app: &'a str,
+    pub method: &'a str,
+    pub params: Value,
+    /// Only this page takes it (from an earlier answer).
+    pub page: Option<&'a str>,
+    /// Only this window of the app (from an earlier answer).
+    pub window: Option<&'a str>,
+    pub wait: Duration,
+}
+
 /// A session of an account for its window of an app on the server (host
 /// API 3): the window's page signs in with the cookie `cookie=token`.
 #[derive(Debug, Clone)]
@@ -394,6 +407,74 @@ impl Host {
                 )
                 .await;
         }
+    }
+
+    /// Whether RAST hands requests to the account's own app windows on its
+    /// open desktop pages (host API 10): RAST AI works in the person's
+    /// WordCraft as they see it ([`crate::desk`]).
+    pub fn person_windows(&self) -> bool {
+        matches!(self, Host::Remote(remote) if remote.info.host_api >= 10)
+    }
+
+    /// How many desktop pages of the account are open now (host API 10;
+    /// none before it, or when RAST does not answer).
+    pub async fn desktop_pages(&self, user_id: i64) -> usize {
+        let Host::Remote(remote) = self else {
+            return 0;
+        };
+        if remote.info.host_api < 10 {
+            return 0;
+        }
+        match remote
+            .call(
+                Method::GET,
+                &format!("/v1/users/{user_id}/desktop/pages"),
+                None,
+            )
+            .await
+        {
+            Ok((status, answer)) if status.is_success() => {
+                answer["open"].as_u64().unwrap_or(0) as usize
+            }
+            _ => 0,
+        }
+    }
+
+    /// One request to the account's own window of `app` on one of its open
+    /// desktop pages (host API 10): RAST's answer, `{ok, result | error,
+    /// code?, page?, window?}` (`code` `no_page`, `page_gone`,
+    /// `window_closed`, `timeout`, `busy`).
+    pub async fn desktop_request(
+        &self,
+        user_id: i64,
+        request: &DesktopRequest<'_>,
+    ) -> Result<Value, String> {
+        let Host::Remote(remote) = self else {
+            return Err("this RAST hands no requests to the person's windows".into());
+        };
+        let mut body = json!({
+            "app": request.app,
+            "method": request.method,
+            "params": request.params,
+            "waitMs": request.wait.as_millis() as u64,
+        });
+        if let Some(page) = request.page {
+            body["page"] = json!(page);
+        }
+        if let Some(window) = request.window {
+            body["window"] = json!(window);
+        }
+        let (status, answer) = remote
+            .call(
+                Method::POST,
+                &format!("/v1/users/{user_id}/desktop/requests"),
+                Some(&body),
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(error_text(&answer));
+        }
+        Ok(answer)
     }
 
     /// Put a live window of `app` on the account's desktop (RAST host API 9):

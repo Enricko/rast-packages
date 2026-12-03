@@ -677,7 +677,11 @@ async fn run_allowed_tools(
                 result = async {
                     match page {
                         Some(answer) => super::use_app::run(state, &job.owner, &job.tools, &job.conversation_id, &input, answer).await,
-                        None if on_server && name == tools::USE_APP => super::app_window::use_app(state, &job.owner, &job.tools, &job.conversation_id, &input).await,
+                        None if on_server && name == tools::USE_APP => match super::desk::use_app(state, &job.owner, &job.tools, &job.conversation_id, &input).await {
+                            // The person's own window of the app (RAST host API 10).
+                            Some(answer) => answer,
+                            None => super::app_window::use_app(state, &job.owner, &job.tools, &job.conversation_id, &input).await,
+                        },
                         None => tools::execute_kept(state, &job.owner, &job.tools, &job.conversation_id, &name, &input, kept.as_deref()).await,
                     }
                 } => Some(result),
@@ -692,10 +696,20 @@ async fn run_allowed_tools(
             .then(|| input.get("app").and_then(Value::as_str))
             .flatten()
             .and_then(|app| super::app_window::document(&job.conversation_id, app));
+            // The work is in the person's own window of the app (the card
+            // brings it forward).
+            let in_person = name == tools::USE_APP
+                && input
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .is_some_and(|app| super::desk::placed(&job.conversation_id, app));
             run.with(|s| {
                 let block = &mut s.blocks[at];
                 if let Some(path) = &document {
                     block["document"] = json!(path);
+                }
+                if in_person {
+                    block["place"] = json!("desk");
                 }
                 match outcome {
                     Some(Ok(output)) => {

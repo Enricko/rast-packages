@@ -138,7 +138,7 @@ pub fn reads(input: &Value) -> bool {
 /// `use_app`, naming `apps` (the apps it works in, [`Available::works_in`];
 /// `pictures`: the model reads the window pictures; `server`: it works in
 /// the apps' windows on the server, [`super::app_window`]).
-pub fn spec(apps: &[HostApp], pictures: bool, server: bool) -> Option<ToolSpec> {
+pub fn spec(apps: &[HostApp], pictures: bool, server: bool, person: bool) -> Option<ToolSpec> {
     let apps: Vec<&HostApp> = apps.iter().collect();
     if apps.is_empty() {
         return None;
@@ -152,6 +152,9 @@ pub fn spec(apps: &[HostApp], pictures: bool, server: bool) -> Option<ToolSpec> 
                 None
             };
             let about = match known {
+                _ if person && server && super::desk::in_person(app) => {
+                    "; in the person's own window on their desktop (on the server while their RAST is closed)"
+                }
                 _ if app.window == "desktop" => {
                     if app.id == "files" || !app.opens.is_empty() {
                         "; RAST's own window: app.open {path} opens a file in it"
@@ -176,7 +179,25 @@ pub fn spec(apps: &[HostApp], pictures: bool, server: bool) -> Option<ToolSpec> 
     } else {
         "a picture of the window, shown to the person in the chat (you get only its description)"
     };
-    let description = if server {
+    let description = if server && person {
+        format!(
+            "Work inside one of the person's RAST apps as the person would: look at it, click, type, run its commands. An app marked \"in the person's own window\" works in their own window of it on their desktop while their RAST is open, the window they see: they watch each step as it happens and can edit in it too (your next step waits until they pause, and says when they worked in it: look again before you change their work). While their RAST is closed it works in a window of the app on the server for this chat, and comes back to their window when they open RAST again; the result says when it moves, and a call that could not run says what to do again. RAST's own windows work on the server. It works on what the window has open: to work on one of the person's files, open it first with open_app and the file's path (otherwise work on what it shows, or start a new document, such as WordCraft's file.new). Changes stay in the window until it saves: save when the work is done or the person wants the file saved (Save writes the open file back to their files; Save As, exports and downloads go into the open file's folder, Home for a new document).\n\
+Methods of every app's window (points are x from the left, y from the top, as in its latest picture; a window on the server is {w}×{h}):\n\
+- ui.screenshot {{}}: {screenshot}\n\
+- ui.click {{x, y, button?, count?}}: click at a point (button left, right or middle; count 2 double-clicks)\n\
+- ui.text {{text}}: type text at the cursor; ui.key {{key, shift?, alt?, cmd?}}: press a key (Enter, Tab, Escape, Left, Backspace, PageDown, B with cmd)\n\
+- ui.drag {{x, y, toX, toY}}: drag; ui.move {{x, y}}: point at; ui.scroll {{x, y, dy?, dx?}}: scroll at a point (windows on the server; in the person's window use keys such as PageDown)\n\
+- ui.inspect {{}}: the window's state (the open documents, the one in front)\n\
+- app.open {{path, line?}}: (RAST's own windows such as Code Editor and File Station) open a file or folder in it\n\
+Methods of an app with commands of its own (its control channel):\n\
+- engine.commands {{search?}}: the app's commands (id, label, params, enabled); search with a word, e.g. \"insert\", since the full list is long\n\
+- engine.execute {{command, params?}}: run a command by its id (WordCraft: text.insert {{text}}, file.new, file.save)\n\
+- document.inspect {{text?}}: what the open document holds\n\
+For a series of steps give calls: [{{method, params}}, …] instead of method and params: up to {MAX_CALLS} run in order in one go (much faster than one call each, and the person sees them happen) and stop at the first that fails. Check your work (document.inspect, or a picture). The apps:\n{list}",
+            w = super::app_window::WINDOW_SIZE.0,
+            h = super::app_window::WINDOW_SIZE.1,
+        )
+    } else if server {
         format!(
             "Work inside one of the person's RAST apps, in a window of it that runs on the server for this chat, as the person would: look at it, click, type, run its commands. It keeps working when the person closes RAST; they watch it live in a window on their desktop (your pointer, clicks and typing), can edit in it too (your next step then waits until they pause and says they worked in it: look again before you change their work), and see its pictures in the chat. It works on what the window has open: to work on one of the person's files, open it first with open_app and the file's path (otherwise the app starts a new document). Changes stay in the window until it saves: save when the work is done or the person wants the file saved (Save writes the open file back to their files; Save As, exports and downloads go into the open file's folder). The window closes 30 minutes after the chat's reply ends, and what it has not saved goes with it.\n\
 Methods of every app's window (the window is {w}×{h}; points are x from the left, y from the top, as in its picture):\n\
@@ -539,7 +560,7 @@ mod tests {
 
     #[test]
     fn only_apps_that_take_commands_are_offered() {
-        assert!(spec(&[], false, false).is_none());
+        assert!(spec(&[], false, false, false).is_none());
         let apps = [
             app("files", "File Station", false),
             app("wordcraft", "WordCraft", true),
@@ -549,7 +570,7 @@ mod tests {
             apps: apps.to_vec(),
             ..Available::default()
         };
-        let spec = spec(&in_page.usable_apps(), false, false).unwrap();
+        let spec = spec(&in_page.usable_apps(), false, false, false).unwrap();
         assert_eq!(spec.name, "use_app");
         assert!(spec.description.contains("you get only its description"));
         assert!(spec
@@ -641,7 +662,7 @@ mod tests {
         )
         .unwrap_err()
         .contains("these may: files, code, wordcraft"));
-        let spec = spec(&available.usable_apps(), false, true).unwrap();
+        let spec = spec(&available.usable_apps(), false, true, false).unwrap();
         assert!(spec.description.contains("ui.drag {x, y, toX, toY}: drag"));
         assert!(spec.description.contains("- app.open {path, line?}"));
         assert!(spec
@@ -657,7 +678,7 @@ mod tests {
             apps: apps.to_vec(),
             ..Available::default()
         };
-        let spec = spec(&apps, true, false).unwrap();
+        let spec = spec(&apps, true, false, false).unwrap();
         assert!(spec.description.contains("you see it right after"));
         assert!(spec.description.contains("up to 50 run in order"));
         assert_eq!(spec.parameters["required"], json!(["app"]));

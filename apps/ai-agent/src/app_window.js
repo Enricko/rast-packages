@@ -568,6 +568,8 @@
   let lastSave = 0;
   /** The file for the app's next file picker: `{name, bytes}`. */
   let staged = null;
+  /** A copy of the document being taken (`snapshot`): the app's next save is it. */
+  let capture = null;
 
   /** Store what the app saved; `saveAs` when it names the file itself. */
   function store(save, done) {
@@ -628,10 +630,19 @@
       frame.setAttribute("allow", "fullscreen; clipboard-read; clipboard-write");
       frame.setAttribute("referrerpolicy", "no-referrer");
       bridge = new Bridge(() => frame && frame.contentWindow, {
-        save: (save) =>
+        save: (save) => {
+          if (capture) {
+            // The copy for the person's own window, kept out of their files.
+            const taken = capture;
+            capture = null;
+            if (save.id !== undefined) bridge.saved(save.id);
+            taken({ name: String(save.name || ""), bytes: base64(new Uint8Array(save.bytes)) });
+            return;
+          }
           store(save, () => {
             if (save.id !== undefined) bridge.saved(save.id);
-          }),
+          });
+        },
         dirty: (dirty) => tell({ kind: "dirty", dirty }),
         failed: (error) => {
           if (error) tell({ kind: "note", text: `${name}: ${error}` });
@@ -685,6 +696,27 @@
       const result = await bridge.request(String(method), params, limitMs);
       await settle();
       return result === undefined ? null : result;
+    },
+
+    /**
+     * A copy of the open document as the app saves it (`command`, such as
+     * `file.save`, with `params`), kept out of the person's files: `{name,
+     * bytes}` (base64).
+     */
+    async snapshot(command, limitMs, params) {
+      await opening.catch(() => undefined);
+      if (!(await bridge.takesCommands(5000))) throw new Error(`${name} takes no commands`);
+      const taken = new Promise((resolve, reject) => {
+        capture = resolve;
+        setTimeout(() => {
+          if (capture !== resolve) return;
+          capture = null;
+          reject(new Error(`${name} handed over no copy`));
+        }, limitMs);
+      });
+      const execute = { command: String(command), ...(params && typeof params === "object" ? { params } : {}) };
+      bridge.request("engine.execute", execute, limitMs).catch(() => undefined);
+      return taken;
     },
 
     /** RAST AI's answer to an asking message. */
