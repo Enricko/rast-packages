@@ -26,6 +26,9 @@
 //!   browser's file picker and saves downloads) gets the person's file at
 //!   its file picker, and its downloads are stored as Save As stores them
 //!   (`app_frame.js`, added to the app's frame before its scripts).
+//! * The person watches it as it happens: a live window of the app on their
+//!   desktop (RAST host API 9) shows its pictures and RAST AI's pointer
+//!   ([`crate::live`]).
 //! * A window stays while its chat replies and [`IDLE`] after (what it did
 //!   not save goes with it), at most [`MAX_WINDOWS`] on the server. A window
 //!   that stopped starts again with its file as last saved.
@@ -282,6 +285,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        crate::live::closed(&(self.conversation.clone(), self.app.id.clone()));
         // The window's session ends with it (RAST ends it after 12 hours
         // anyway).
         if let (Some(session), Ok(runtime)) =
@@ -295,6 +299,44 @@ impl Drop for Window {
 }
 
 impl Window {
+    /// The chat's window of the app, as the live windows name it.
+    fn live_key(&self) -> Key {
+        (self.conversation.clone(), self.app.id.clone())
+    }
+
+    /// Start (or stop) the pictures of the window for its live window: one
+    /// picture at once (also of a resting page), then each change.
+    async fn screencast(&self, on: bool) {
+        if !on {
+            let _ = self
+                .cdp
+                .call(Some(&self.page), "Page.stopScreencast", json!({}))
+                .await;
+            return;
+        }
+        if let Ok(shot) = self
+            .cdp
+            .call(
+                Some(&self.page),
+                "Page.captureScreenshot",
+                json!({"format": "jpeg", "quality": 60}),
+            )
+            .await
+        {
+            if let Some(data) = shot["data"].as_str() {
+                crate::live::frame(&self.live_key(), data, WIDTH, HEIGHT);
+            }
+        }
+        let _ = self
+            .cdp
+            .call(
+                Some(&self.page),
+                "Page.startScreencast",
+                json!({"format": "jpeg", "quality": 60, "maxWidth": WIDTH, "maxHeight": HEIGHT, "everyNthFrame": 1}),
+            )
+            .await;
+    }
+
     /// A window of RAST's own window code (not a web page app's).
     fn is_desktop(&self) -> bool {
         self.session.is_some()
@@ -497,6 +539,7 @@ impl Window {
         if self.is_desktop() {
             self.open_with(&json!({ "path": path })).await?;
             *lock(&self.path) = Some(path.to_string());
+            crate::live::document(&self.live_key(), path);
             return Ok(true);
         }
         let bytes = state.host.file_bytes(&self.owner, path).await?;
@@ -523,6 +566,7 @@ impl Window {
         self.evaluate(expression, START_LIMIT + Duration::from_secs(30))
             .await?;
         *lock(&self.path) = Some(path.to_string());
+        crate::live::document(&self.live_key(), path);
         lock(&self.documents).insert(name, path.to_string());
         self.dirty.store(false, Ordering::Relaxed);
         Ok(in_app)
@@ -584,6 +628,7 @@ impl Window {
                     self.open_with(params).await?;
                     if let Some(path) = params["path"].as_str() {
                         *lock(&self.path) = Some(path.to_string());
+                        crate::live::document(&self.live_key(), path);
                     }
                     return Ok(Value::String(format!("{} opened it.", self.app.name)));
                 }
@@ -911,6 +956,30 @@ async fn window_for(
     make_room()?;
     let window = start(state, user, conversation, app).await?;
     windows().insert(key.clone(), window.clone());
+    // The person watches it: its live window on their desktop.
+    let pictures = Arc::downgrade(&window);
+    crate::live::started(
+        &key,
+        &app.name,
+        Box::new(move |on| {
+            let (Some(window), Ok(runtime)) =
+                (pictures.upgrade(), tokio::runtime::Handle::try_current())
+            else {
+                return;
+            };
+            runtime.spawn(async move { window.screencast(on).await });
+        }),
+    );
+    let (host, owner, live_key) = (state.host.clone(), user.id, key.clone());
+    tokio::spawn(async move {
+        host.add_live_window(
+            owner,
+            &crate::live::desktop_key(&live_key),
+            &live_key.1,
+            &crate::live::source(&live_key),
+        )
+        .await;
+    });
     let mut note = String::new();
     let last = last_paths().get(&key).cloned();
     if let (true, Some(path)) = (reopen, last) {
@@ -1226,6 +1295,31 @@ async fn listen(
         };
         let params = &event["params"];
         match event["method"].as_str().unwrap_or("") {
+            // A picture for the live window; Chrome sends the next once this
+            // one is acknowledged, at most FRAMES_PER_SECOND.
+            "Page.screencastFrame" if event["sessionId"] == win.page.as_str() => {
+                if let Some(data) = params["data"].as_str() {
+                    crate::live::frame(&win.live_key(), data, WIDTH, HEIGHT);
+                }
+                let (cdp, page, id) = (
+                    win.cdp.clone(),
+                    win.page.clone(),
+                    params["sessionId"].clone(),
+                );
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(
+                        1000 / crate::live::FRAMES_PER_SECOND,
+                    ))
+                    .await;
+                    let _ = cdp
+                        .call(
+                            Some(&page),
+                            "Page.screencastFrameAck",
+                            json!({"sessionId": id}),
+                        )
+                        .await;
+                });
+            }
             "Target.attachedToTarget" if event["sessionId"] == win.page.as_str() => {
                 let Some(child) = params["sessionId"].as_str().map(str::to_string) else {
                     continue;
@@ -1562,6 +1656,7 @@ async fn save(state: &Agent, window: &Window, message: &Value) -> Result<Value, 
         *lock(&window.path) = Some(target.clone());
         lock(&window.documents).insert(name, target.clone());
     }
+    crate::live::saved(&window.live_key(), &target, lock(&window.path).as_deref());
     if let Some(path) = lock(&window.path).clone() {
         last_paths().insert((window.conversation.clone(), window.app.id.clone()), path);
     }
@@ -1611,7 +1706,7 @@ pub async fn open(
         (false, false) => "It takes no commands: look with ui.screenshot and work with ui.click, ui.text, ui.key, ui.scroll and ui.drag. What it saves as a download goes into the file's folder (Home for a new one).",
     };
     Ok(format!(
-        "{started}{notes}{open} in its window on the server: work in it with use_app (it keeps working when the person closes RAST; they see its pictures in the chat). {how}"
+        "{started}{notes}{open} in its window on the server: work in it with use_app (it keeps working when the person closes RAST; they watch it live in a window on their desktop and see its pictures in the chat). {how}"
     ))
 }
 
@@ -1636,6 +1731,7 @@ pub async fn use_app(
             results.push(json!({"ok": false, "error": failed.clone()}));
             break;
         }
+        crate::live::acting(&window.live_key(), method, params);
         match window.request(method, params).await {
             Ok(value) => results.push(json!({"ok": true, "result": value})),
             Err(error) => {

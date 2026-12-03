@@ -68,6 +68,7 @@ pub fn routes() -> Router<Agent> {
         .route("/api/ai/view/convert", post(convert_document))
         .route("/api/ai/view/converted/{id}", get(converted_document))
         .route("/api/ai/conversations/{id}/stop", post(stop_reply))
+        .route("/api/ai/live/{id}/{app}", get(live_stream))
         .route("/api/ai/conversations/{id}/retry", post(retry_now))
         .route(
             "/api/ai/conversations/{id}/artifacts/{call_id}",
@@ -2633,6 +2634,20 @@ async fn stop_reply(
         );
     }
     Ok(Json(json!({ "stopped": ended })))
+}
+
+/// GET /api/ai/live/{id}/{app} — the chat's window of the app on the
+/// server as it happens (`text/event-stream`, see [`crate::live`]).
+async fn live_stream(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Path((id, app)): Path<(String, String)>,
+) -> AppResult<axum::response::Response> {
+    if !crate::live::plain(&id) || !crate::live::plain(&app) {
+        return Err(AppError::NotFound("not found"));
+    }
+    let conversation = owned(&state, &user, &id, false).await?;
+    Ok(crate::live::stream((conversation.id, app)).into_response())
 }
 
 /// POST /api/ai/conversations/{id}/retry — a reply waiting to try a step

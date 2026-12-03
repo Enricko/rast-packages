@@ -396,6 +396,27 @@ impl Host {
         }
     }
 
+    /// Put a live window of `app` on the account's desktop (RAST host API 9):
+    /// it shows the stream at `source` (see [`crate::live`]). A RAST before
+    /// host API 9 shows none.
+    pub async fn add_live_window(&self, user_id: i64, key: &str, app: &str, source: &str) {
+        if let Host::Remote(remote) = self {
+            if remote.info.host_api >= 9 {
+                let body = json!({"key": key, "app": app, "source": source});
+                if let Err(error) = remote
+                    .call(
+                        Method::POST,
+                        &format!("/v1/users/{user_id}/desktop/windows"),
+                        Some(&body),
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, "RAST did not put the live window on the desktop");
+                }
+            }
+        }
+    }
+
     /// A web page app's page on [`Self::local_address`], for an account that
     /// may open it (`/api/appweb/{key}/{page}`).
     pub async fn app_page(&self, user: &AuthUser, app_id: &str) -> Option<String> {

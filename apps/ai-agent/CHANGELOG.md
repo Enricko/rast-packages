@@ -7,6 +7,18 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+### Added
+- **Watch RAST AI work, live** (`src/live.rs`, `GET /api/ai/live/{id}/{app}`):
+  when a chat's app window starts on the server, RAST (host API 9) puts a
+  live window of the app on the person's desktop ("WordCraft · RAST AI").
+  It shows the window as it changes (Chrome's screencast while someone
+  watches, at most 8 pictures a second), RAST AI's pointer gliding to each
+  click, drag and scroll, a line saying what it does ("RAST AI is typing in
+  Report.docx"), and Open chat, Stop and Open Report.docx. The window is in
+  the person's desktop session, so after they close the browser and open
+  it again it is there, still moving. A RAST before host API 9 shows no
+  live window; everything else works as before.
+
 ## [1.17.4] - 2026-12-02
 
 ### Security

@@ -45,6 +45,7 @@ pub mod guard;
 pub mod host;
 pub mod jobs;
 pub mod library;
+pub mod live;
 pub mod memory;
 pub mod naming;
 pub mod next;

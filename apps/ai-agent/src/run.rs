@@ -229,6 +229,8 @@ impl Runs {
                 .is_some_and(|current| Arc::ptr_eq(current, run))
             {
                 active.remove(conversation_id);
+                // Its live windows say the work ended.
+                crate::live::reply_ended(conversation_id);
             }
         }
     }
