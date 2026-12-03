@@ -40,7 +40,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
         Arc, LazyLock, Mutex, Once, Weak,
     },
     time::Duration,
@@ -66,6 +66,18 @@ pub const IDLE: Duration = Duration::from_secs(30 * 60);
 const REST: Duration = Duration::from_secs(60);
 /// The longest a window's Chrome runs.
 const LIFETIME_SECS: u32 = 12 * 3600;
+/// RAST AI's next step waits until the person paused this long in the
+/// window (they edit in its live window too) ...
+const PERSON_PAUSE: Duration = Duration::from_millis(1500);
+/// ... at most this long.
+const PERSON_WAIT: Duration = Duration::from_secs(15);
+/// While the person used the window this recently, its live window gets
+/// pictures faster.
+const PERSON_RECENT_MS: i64 = 3000;
+/// Clicks, keys and pastes the person sends at once.
+pub const MAX_PERSON_EVENTS: usize = 300;
+/// Characters one paste types.
+const MAX_PASTED: usize = 5000;
 /// How long the app may take to start (its files are tens of megabytes).
 const START_LIMIT: Duration = Duration::from_secs(150);
 /// How long one method may take once the app runs.
@@ -145,6 +157,10 @@ struct Window {
     /// What the app offers, once it said ([`Window::offers`]).
     offers: Mutex<Option<Offers>>,
     last_used: AtomicI64,
+    /// When the person last clicked or typed in the window (its live
+    /// window), and how often since RAST AI's last step.
+    person_at: AtomicI64,
+    person_inputs: AtomicU64,
     busy: tokio::sync::Mutex<()>,
     /// Saves are stored one after another.
     saving: tokio::sync::Mutex<()>,
@@ -344,6 +360,26 @@ impl Window {
 
     fn touch(&self) {
         self.last_used.store(crate::db::now_ms(), Ordering::Relaxed);
+    }
+
+    /// Whether the person clicked or typed in the window in the last `ms`.
+    fn person_recent(&self, ms: i64) -> bool {
+        crate::db::now_ms() - self.person_at.load(Ordering::Relaxed) < ms
+    }
+
+    /// Wait until the person paused (at most [`PERSON_WAIT`]); a note for
+    /// RAST AI when they worked in the window since its last step.
+    async fn after_person(&self) -> String {
+        let start = std::time::Instant::now();
+        while self.person_recent(PERSON_PAUSE.as_millis() as i64) && start.elapsed() < PERSON_WAIT {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        match self.person_inputs.swap(0, Ordering::Relaxed) {
+            0 => String::new(),
+            n => format!(
+                "The person worked in this window since your last step ({n} clicks, keys or pastes in its live window): what you saw may have changed; look again (document.inspect or ui.screenshot) before you change their work, and keep what they wrote.\n"
+            ),
+        }
     }
 
     fn alive(&self) -> bool {
@@ -850,6 +886,259 @@ impl Window {
     }
 }
 
+/// Whether a call starts a new document that shows only after the app's
+/// start screen goes (`file.new` of the Craft apps).
+fn leaves_start_screen(method: &str, params: &Value) -> bool {
+    method == "engine.execute" && params["command"].as_str() == Some("file.new")
+}
+
+/// Why the person's input did not reach the window.
+#[derive(Debug, PartialEq)]
+pub enum PersonInputError {
+    /// The chat has no window of the app on the server (now).
+    Closed,
+    /// The window works for another account.
+    NotYours,
+    /// An event the window does not take.
+    Bad(String),
+}
+
+/// What the person did in the window's live window: clicks, keys, wheel
+/// turns and pastes, in the window's pixels (1440×900), sent to the app as
+/// if they used it there. RAST AI's next step waits until they pause.
+pub async fn person_input(
+    user: &AuthUser,
+    conversation: &str,
+    app_id: &str,
+    events: &[Value],
+) -> Result<usize, PersonInputError> {
+    if events.len() > MAX_PERSON_EVENTS {
+        return Err(PersonInputError::Bad(format!(
+            "at most {MAX_PERSON_EVENTS} events at a time"
+        )));
+    }
+    let inputs = events
+        .iter()
+        .map(PersonEvent::read)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(PersonInputError::Bad)?;
+    let key = (conversation.to_string(), app_id.to_string());
+    let window = windows()
+        .get(&key)
+        .cloned()
+        .filter(|w| w.alive())
+        .ok_or(PersonInputError::Closed)?;
+    if window.owner.id != user.id {
+        return Err(PersonInputError::NotYours);
+    }
+    window.wake().await;
+    window.touch();
+    for input in &inputs {
+        window
+            .person_at
+            .store(crate::db::now_ms(), Ordering::Relaxed);
+        window.person_inputs.fetch_add(1, Ordering::Relaxed);
+        input
+            .send(&window)
+            .await
+            .map_err(|_| PersonInputError::Closed)?;
+    }
+    window.touch();
+    Ok(inputs.len())
+}
+
+/// One thing the person did in the live window.
+#[derive(Debug, PartialEq)]
+enum PersonEvent {
+    Mouse {
+        kind: &'static str,
+        x: f64,
+        y: f64,
+        button: &'static str,
+        count: u64,
+        modifiers: u32,
+    },
+    Wheel {
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        modifiers: u32,
+    },
+    Key {
+        down: bool,
+        key: String,
+        code: String,
+        key_code: u32,
+        modifiers: u32,
+        text: Option<String>,
+    },
+    Paste(String),
+}
+
+impl PersonEvent {
+    fn read(value: &Value) -> Result<Self, String> {
+        let number = |name: &str| value[name].as_f64().filter(|v| v.is_finite());
+        let point = || -> Result<(f64, f64), String> {
+            let x = number("x").ok_or("give x")?;
+            let y = number("y").ok_or("give y")?;
+            Ok((x.clamp(0.0, WIDTH as f64), y.clamp(0.0, HEIGHT as f64)))
+        };
+        let modifiers = value["m"].as_u64().unwrap_or(0);
+        if modifiers > 15 {
+            return Err("m is the modifier keys (Alt 1, Ctrl 2, Meta 4, Shift 8)".into());
+        }
+        let modifiers = modifiers as u32;
+        let short = |name: &str| -> Result<String, String> {
+            let text = value[name].as_str().unwrap_or("");
+            if text.chars().count() > 32 || text.chars().any(char::is_control) {
+                return Err(format!("{name} is a key's name"));
+            }
+            Ok(text.to_string())
+        };
+        match value["t"].as_str().unwrap_or("") {
+            kind @ ("down" | "up" | "move") => {
+                let (x, y) = point()?;
+                let button = match value["b"].as_str().unwrap_or("none") {
+                    "left" => "left",
+                    "middle" => "middle",
+                    "right" => "right",
+                    "none" => "none",
+                    _ => return Err("b is left, middle, right or none".into()),
+                };
+                Ok(PersonEvent::Mouse {
+                    kind: match kind {
+                        "down" => "mousePressed",
+                        "up" => "mouseReleased",
+                        _ => "mouseMoved",
+                    },
+                    x,
+                    y,
+                    button,
+                    count: value["n"].as_u64().unwrap_or(0).min(3),
+                    modifiers,
+                })
+            }
+            "wheel" => {
+                let (x, y) = point()?;
+                let delta = |name: &str| number(name).unwrap_or(0.0).clamp(-10_000.0, 10_000.0);
+                Ok(PersonEvent::Wheel {
+                    x,
+                    y,
+                    dx: delta("dx"),
+                    dy: delta("dy"),
+                    modifiers,
+                })
+            }
+            kind @ ("kd" | "ku") => {
+                let key = short("key")?;
+                if key.is_empty() {
+                    return Err("give key".into());
+                }
+                let text = match value["text"].as_str() {
+                    Some(text) if text.chars().count() == 1 => Some(text.to_string()),
+                    Some("") | None => None,
+                    Some(_) => return Err("text is the one character a key types".into()),
+                };
+                Ok(PersonEvent::Key {
+                    down: kind == "kd",
+                    code: short("code")?,
+                    key_code: value["kc"].as_u64().unwrap_or(0).min(255) as u32,
+                    // Enter types a line break (as in ui.key).
+                    text: text.or_else(|| (key == "Enter").then(|| "\r".to_string())),
+                    key,
+                    modifiers,
+                })
+            }
+            "paste" => {
+                let text = value["text"].as_str().unwrap_or("");
+                if text.chars().count() > MAX_PASTED {
+                    return Err(format!("a paste types at most {MAX_PASTED} characters"));
+                }
+                Ok(PersonEvent::Paste(text.to_string()))
+            }
+            _ => Err("t is down, up, move, wheel, kd, ku or paste".into()),
+        }
+    }
+
+    async fn send(&self, window: &Window) -> Result<(), String> {
+        let (method, params) = match self {
+            PersonEvent::Mouse {
+                kind,
+                x,
+                y,
+                button,
+                count,
+                modifiers,
+            } => (
+                "Input.dispatchMouseEvent",
+                json!({"type": kind, "x": x, "y": y, "button": button, "clickCount": count,
+                "modifiers": modifiers,
+                "buttons": match (*kind, *button) {
+                    ("mouseReleased", _) | (_, "none") => 0,
+                    (_, "right") => 2,
+                    (_, "middle") => 4,
+                    _ => 1,
+                }}),
+            ),
+            PersonEvent::Wheel {
+                x,
+                y,
+                dx,
+                dy,
+                modifiers,
+            } => (
+                "Input.dispatchMouseEvent",
+                json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy,
+                       "modifiers": modifiers}),
+            ),
+            PersonEvent::Key {
+                down,
+                key,
+                code,
+                key_code,
+                modifiers,
+                text,
+            } => {
+                let typed = text.as_ref().filter(|_| modifiers & 0b110 == 0);
+                let mut params = json!({
+                    "type": match (down, typed) {
+                        (false, _) => "keyUp",
+                        (true, Some(_)) => "keyDown",
+                        (true, None) => "rawKeyDown",
+                    },
+                    "key": key,
+                    "code": code,
+                    "windowsVirtualKeyCode": key_code,
+                    "modifiers": modifiers,
+                });
+                if let (true, Some(text)) = (down, typed) {
+                    params["text"] = json!(text);
+                    params["unmodifiedText"] = json!(text);
+                }
+                ("Input.dispatchKeyEvent", params)
+            }
+            PersonEvent::Paste(text) => {
+                // Key by key, as ui.text types: canvas apps read keys.
+                for ch in text.chars() {
+                    match ch {
+                        '\n' => window.key(&key_named("Enter")?, 0).await?,
+                        '\t' => window.key(&key_named("Tab")?, 0).await?,
+                        '\r' => {}
+                        ch => window.key(&key_typed(ch), 0).await?,
+                    }
+                }
+                return Ok(());
+            }
+        };
+        window
+            .cdp
+            .call(Some(&window.page), method, params)
+            .await
+            .map(|_| ())
+    }
+}
+
 /// Close a chat's app windows (the chat is being deleted).
 pub fn close(conversation: &str) {
     let gone: Vec<Arc<Window>> = {
@@ -1099,6 +1388,8 @@ async fn start(
         frozen: AtomicBool::new(false),
         offers: Mutex::new(None),
         last_used: AtomicI64::new(0),
+        person_at: AtomicI64::new(0),
+        person_inputs: AtomicU64::new(0),
         busy: tokio::sync::Mutex::new(()),
         saving: tokio::sync::Mutex::new(()),
     });
@@ -1306,11 +1597,13 @@ async fn listen(
                     win.page.clone(),
                     params["sessionId"].clone(),
                 );
+                let fps = if win.person_recent(PERSON_RECENT_MS) {
+                    crate::live::FRAMES_PER_SECOND_EDITING
+                } else {
+                    crate::live::FRAMES_PER_SECOND
+                };
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(
-                        1000 / crate::live::FRAMES_PER_SECOND,
-                    ))
-                    .await;
+                    tokio::time::sleep(Duration::from_millis(1000 / fps)).await;
                     let _ = cdp
                         .call(
                             Some(&page),
@@ -1656,7 +1949,15 @@ async fn save(state: &Agent, window: &Window, message: &Value) -> Result<Value, 
         *lock(&window.path) = Some(target.clone());
         lock(&window.documents).insert(name, target.clone());
     }
-    crate::live::saved(&window.live_key(), &target, lock(&window.path).as_deref());
+    // The person saved (Ctrl+S in the live window) when RAST AI is between
+    // steps and they just used the window.
+    let by_person = window.person_recent(10_000) && window.busy.try_lock().is_ok();
+    crate::live::saved(
+        &window.live_key(),
+        &target,
+        lock(&window.path).as_deref(),
+        by_person,
+    );
     if let Some(path) = lock(&window.path).clone() {
         last_paths().insert((window.conversation.clone(), window.app.id.clone()), path);
     }
@@ -1706,7 +2007,7 @@ pub async fn open(
         (false, false) => "It takes no commands: look with ui.screenshot and work with ui.click, ui.text, ui.key, ui.scroll and ui.drag. What it saves as a download goes into the file's folder (Home for a new one).",
     };
     Ok(format!(
-        "{started}{notes}{open} in its window on the server: work in it with use_app (it keeps working when the person closes RAST; they watch it live in a window on their desktop and see its pictures in the chat). {how}"
+        "{started}{notes}{open} in its window on the server: work in it with use_app (it keeps working when the person closes RAST; they watch it live in a window on their desktop, can click and type in it too, and see its pictures in the chat). {how}"
     ))
 }
 
@@ -1721,6 +2022,7 @@ pub async fn use_app(
     let (app, methods, batch) = use_app::check(available, input)?;
     let (window, started) = window_for(state, user, conversation, app, true).await?;
     let busy = window.busy.lock().await;
+    let person = window.after_person().await;
     window.wake().await;
     window.touch();
     let mut results = Vec::new();
@@ -1733,7 +2035,17 @@ pub async fn use_app(
         }
         crate::live::acting(&window.live_key(), method, params);
         match window.request(method, params).await {
-            Ok(value) => results.push(json!({"ok": true, "result": value})),
+            Ok(value) => {
+                results.push(json!({"ok": true, "result": value}));
+                if leaves_start_screen(method, params) {
+                    // A new document starts behind the app's start screen
+                    // (WordCraft's File page): Escape brings it forward, so
+                    // the person sees it being written.
+                    // As ui.key does: Craft apps take it through their own
+                    // page API (their canvas may not have the keys' focus).
+                    let _ = window.request("ui.key", &json!({"key": "Escape"})).await;
+                }
+            }
             Err(error) => {
                 results.push(json!({"ok": false, "error": error}));
                 failed = Some(error);
@@ -1744,7 +2056,7 @@ pub async fn use_app(
     }
     window.touch();
     drop(busy);
-    let notes = format!("{started}{}", window.take_notes());
+    let notes = format!("{started}{person}{}", window.take_notes());
     if !batch {
         if let Some(error) = failed {
             return Err(format!("{notes}{}: {error}", app.name));
@@ -1778,6 +2090,68 @@ pub fn document(conversation: &str, app_id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_persons_events_are_read_and_checked() {
+        let click =
+            PersonEvent::read(&json!({"t": "down", "x": 2000, "y": -5, "b": "left", "n": 2}));
+        assert_eq!(
+            click,
+            Ok(PersonEvent::Mouse {
+                kind: "mousePressed",
+                x: WIDTH as f64,
+                y: 0.0,
+                button: "left",
+                count: 2,
+                modifiers: 0,
+            })
+        );
+        let key = PersonEvent::read(
+            &json!({"t": "kd", "key": "a", "code": "KeyA", "kc": 65, "text": "a"}),
+        )
+        .unwrap();
+        assert!(
+            matches!(key, PersonEvent::Key { down: true, ref text, .. } if text.as_deref() == Some("a"))
+        );
+        let enter =
+            PersonEvent::read(&json!({"t": "kd", "key": "Enter", "code": "Enter", "kc": 13}))
+                .unwrap();
+        assert!(
+            matches!(enter, PersonEvent::Key { ref text, .. } if text.as_deref() == Some("\r"))
+        );
+        assert!(PersonEvent::read(&json!({"t": "kd", "key": "a", "text": "abc"})).is_err());
+        assert!(PersonEvent::read(&json!({"t": "kd", "key": "a\u{1b}[2J"})).is_err());
+        assert!(PersonEvent::read(&json!({"t": "kd", "key": ""})).is_err());
+        assert!(PersonEvent::read(&json!({"t": "down", "x": 1, "y": 1, "b": "back"})).is_err());
+        assert!(PersonEvent::read(&json!({"t": "down", "x": 1, "y": 1, "m": 16})).is_err());
+        assert!(PersonEvent::read(&json!({"t": "exec", "x": 1})).is_err());
+        assert!(
+            PersonEvent::read(&json!({"t": "paste", "text": "x".repeat(MAX_PASTED + 1)})).is_err()
+        );
+        assert_eq!(
+            PersonEvent::read(&json!({"t": "wheel", "x": 5, "y": 6, "dy": 1e9})),
+            Ok(PersonEvent::Wheel {
+                x: 5.0,
+                y: 6.0,
+                dx: 0.0,
+                dy: 10_000.0,
+                modifiers: 0
+            })
+        );
+    }
+
+    #[test]
+    fn a_new_document_leaves_the_start_screen() {
+        assert!(leaves_start_screen(
+            "engine.execute",
+            &json!({"command": "file.new", "params": {"template": "blank"}})
+        ));
+        assert!(!leaves_start_screen(
+            "engine.execute",
+            &json!({"command": "file.save"})
+        ));
+        assert!(!leaves_start_screen("ui.key", &json!({"key": "Escape"})));
+    }
 
     #[test]
     fn the_window_works_by_hand_what_an_app_leaves() {

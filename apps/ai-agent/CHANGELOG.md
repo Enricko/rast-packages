@@ -7,6 +7,25 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+### Added
+- **Edit alongside RAST AI** (`POST /api/ai/live/{id}/{app}/input`,
+  `app_window::person_input`): the live window is the app on the server
+  itself. Click into it and type, scroll, paste and save (Ctrl+S, or
+  Command+S on a Mac) while RAST AI works or waits for your answer. RAST
+  AI's next step waits until you pause, and its result tells it you worked
+  in the window, so it looks again before it changes your work. The live
+  window gets pictures faster while you use it (15 a second). Your saves
+  say "You saved Report.docx".
+
+### Fixed
+- A new document shows in the live window as it is written: after
+  `file.new`, RAST AI leaves WordCraft's start screen (the document started
+  behind it, and the live window kept showing "Good morning").
+
+### Changed
+- The live window's line says what a command does in words ("RAST AI is
+  writing in Report.docx", "formats", "saves") rather than its id.
+
 ## [1.18.0] - 2026-12-03
 
 ### Added

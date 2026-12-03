@@ -69,6 +69,7 @@ pub fn routes() -> Router<Agent> {
         .route("/api/ai/view/converted/{id}", get(converted_document))
         .route("/api/ai/conversations/{id}/stop", post(stop_reply))
         .route("/api/ai/live/{id}/{app}", get(live_stream))
+        .route("/api/ai/live/{id}/{app}/input", post(live_input))
         .route("/api/ai/conversations/{id}/retry", post(retry_now))
         .route(
             "/api/ai/conversations/{id}/artifacts/{call_id}",
@@ -2648,6 +2649,37 @@ async fn live_stream(
     }
     let conversation = owned(&state, &user, &id, false).await?;
     Ok(crate::live::stream((conversation.id, app)).into_response())
+}
+
+/// POST /api/ai/live/{id}/{app}/input — what the person did in the live
+/// window (`{events: [...]}`: clicks, keys, wheel turns, pastes), sent to
+/// the chat's window of the app on the server: they edit in it too. Only
+/// the account the window works for; RAST AI's next step waits until they
+/// pause and hears that they worked in it.
+async fn live_input(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Path((id, app)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> AppResult<Json<Value>> {
+    if !crate::live::plain(&id) || !crate::live::plain(&app) {
+        return Err(AppError::NotFound("not found"));
+    }
+    let conversation = owned(&state, &user, &id, true).await?;
+    let events = body["events"]
+        .as_array()
+        .ok_or_else(|| AppError::bad_request("give events"))?;
+    use crate::app_window::PersonInputError;
+    match crate::app_window::person_input(&user, &conversation.id, &app, events).await {
+        Ok(done) => Ok(Json(json!({"done": done}))),
+        Err(PersonInputError::Closed) => Err(AppError::NotFound(
+            "the app's window on the server has closed",
+        )),
+        Err(PersonInputError::NotYours) => Err(AppError::Forbidden(
+            "this window works for the account whose message started it",
+        )),
+        Err(PersonInputError::Bad(error)) => Err(AppError::bad_request(error)),
+    }
 }
 
 /// POST /api/ai/conversations/{id}/retry — a reply waiting to try a step

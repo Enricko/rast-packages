@@ -4,10 +4,12 @@
 //! when the window starts (`frontend/src/apps/live` in RAST); it reads
 //! `GET /api/ai/live/{conversation}/{app}`, a `text/event-stream` of
 //!
-//! * `status` `{state, text, by, chat, stop, open}`: how the work stands
-//!   (`working` while the chat replies, `done` after, `closed` once the
-//!   window closed), the chat it comes from, where to stop it and the file
-//!   it has open, to open in the person's own app;
+//! * `status` `{state, text, by, chat, stop, open, input}`: how the work
+//!   stands (`working` while the chat replies, `done` after, `closed` once
+//!   the window closed), the chat it comes from, where to stop it, the file
+//!   it has open, to open in the person's own app, and where the person's
+//!   clicks and keys go while the window is open (`POST .../input`, see
+//!   [`crate::app_window::person_input`]): they edit in it too;
 //! * `frame` `{jpeg, w, h}`: a picture of the window (Chrome's screencast,
 //!   only while someone watches, at most [`FRAMES_PER_SECOND`]);
 //! * `pointer` `{x, y, action, toX?, toY?}`: where RAST AI pointed, clicked,
@@ -38,6 +40,8 @@ pub type Key = (String, String);
 
 /// Pictures sent per second at most.
 pub const FRAMES_PER_SECOND: u64 = 8;
+/// ... and while the person clicks and types in the window.
+pub const FRAMES_PER_SECOND_EDITING: u64 = 15;
 /// How long a live entry stays after its window closed and nobody watches.
 const KEEP_CLOSED_MS: i64 = 12 * 3600 * 1000;
 /// Who works in the windows.
@@ -121,6 +125,11 @@ pub fn source(key: &Key) -> String {
     format!("/api/ai/live/{}/{}", key.0, key.1)
 }
 
+/// Where the live window sends the person's clicks and keys.
+pub fn input_path(key: &Key) -> String {
+    format!("{}/input", source(key))
+}
+
 /// Whether `id` may be part of a stream's address.
 pub fn plain(id: &str) -> bool {
     !id.is_empty()
@@ -138,6 +147,7 @@ fn status_value(key: &Key, live: &Live, state: &str, text: String) -> Value {
         json!({"appId": key.1, "params": {"path": path}, "label": format!("Open {name}")})
     });
     let stop = (state == "working").then(|| format!("/api/ai/conversations/{}/stop", key.0));
+    let input = (state != "closed").then(|| input_path(key));
     json!({
         "state": state,
         "text": text,
@@ -145,6 +155,7 @@ fn status_value(key: &Key, live: &Live, state: &str, text: String) -> Value {
         "chat": {"appId": "agent", "params": {"conversationId": key.0}},
         "stop": stop,
         "open": open,
+        "input": input,
     })
 }
 
@@ -186,13 +197,24 @@ pub fn document(key: &Key, path: &str) {
 
 /// The window saved `path`; it has `document` open (a copy, such as an
 /// export, leaves the document as it was).
-pub fn saved(key: &Key, path: &str, document: Option<&str>) {
+pub fn saved(key: &Key, path: &str, document: Option<&str>, by_person: bool) {
     if let Some(live) = existing(key) {
         if let Some(document) = document {
             *lock(&live.document) = Some(document.to_string());
         }
         let name = path.rsplit('/').next().unwrap_or(path);
-        publish_status(key, &live, "working", format!("{BY} saved {name}"));
+        // A save of the person's (after RAST AI finished, too) keeps the
+        // state as it was.
+        let state = match lock(&live.status)["state"].as_str() {
+            Some(state @ ("done" | "idle")) if by_person => state.to_string(),
+            _ => "working".to_string(),
+        };
+        let text = if by_person {
+            format!("You saved {name}")
+        } else {
+            format!("{BY} saved {name}")
+        };
+        publish_status(key, &live, &state, text);
     }
 }
 
@@ -262,10 +284,31 @@ pub fn describe(
         "engine.commands" => (format!("{BY} looks through {app_name}'s commands"), None),
         "engine.execute" => {
             let command = params["command"].as_str().unwrap_or("a command");
-            (format!("{BY} runs {command} in {subject}"), None)
+            (command_line(command, app_name, subject), None)
         }
         "app.open" => (format!("{BY} opens a file in {app_name}"), None),
         _ => (format!("{BY} works in {subject}"), None),
+    }
+}
+
+/// What an app command does, in words (Craft apps' command ids, as
+/// `group.name`), and its id for the rest.
+fn command_line(command: &str, app_name: &str, subject: &str) -> String {
+    let (group, name) = command.split_once('.').unwrap_or((command, ""));
+    match (group, name) {
+        ("file", "new") => format!("{BY} starts a new document in {app_name}"),
+        ("file", n) if n.starts_with("save") => format!("{BY} saves {subject}"),
+        ("file", n) if n.starts_with("export") || n.starts_with("print") => {
+            format!("{BY} exports {subject}")
+        }
+        ("text", _) | ("edit", _) => format!("{BY} is writing in {subject}"),
+        ("para", _) | ("format", _) | ("font", _) | ("styles", _) | ("style", _) => {
+            format!("{BY} formats {subject}")
+        }
+        ("caret", _) | ("select", _) => format!("{BY} moves through {subject}"),
+        ("insert", _) | ("table", _) => format!("{BY} adds to {subject}"),
+        ("review", _) => format!("{BY} checks {subject}"),
+        _ => format!("{BY} runs {command} in {subject}"),
     }
 }
 
@@ -306,10 +349,10 @@ pub fn reply_ended(conversation: &str) {
         let app_name = lock(&live.app_name).clone();
         let text = match lock(&live.document).as_deref() {
             Some(path) => format!(
-                "{BY} finished · {} stays open in {app_name} on the server for 30 minutes",
+                "{BY} finished · keep editing {} here, or open it in your {app_name}",
                 path.rsplit('/').next().unwrap_or(path)
             ),
-            None => format!("{BY} finished · {app_name} stays open on the server for 30 minutes"),
+            None => format!("{BY} finished · keep working in {app_name} here"),
         };
         publish_status(&key, &live, "done", text);
     }
@@ -429,8 +472,17 @@ mod tests {
         let (text, pointer) = d("engine.execute", json!({"command": "text.insert"}));
         assert_eq!(
             (text.as_str(), pointer),
-            ("RAST AI runs text.insert in Report.docx", None)
+            ("RAST AI is writing in Report.docx", None)
         );
+        let line = |command: &str| d("engine.execute", json!({"command": command})).0;
+        assert_eq!(
+            line("file.new"),
+            "RAST AI starts a new document in WordCraft"
+        );
+        assert_eq!(line("file.saveAs"), "RAST AI saves Report.docx");
+        assert_eq!(line("para.heading2"), "RAST AI formats Report.docx");
+        assert_eq!(line("review.wordCount"), "RAST AI checks Report.docx");
+        assert_eq!(line("draw.shape"), "RAST AI runs draw.shape in Report.docx");
         assert_eq!(
             d("ui.screenshot", json!({})).0,
             "RAST AI looks at Report.docx"
@@ -460,12 +512,30 @@ mod tests {
         );
         assert_eq!(status["open"]["params"]["path"], "/Docs/Report.docx");
         assert_eq!(status["chat"]["params"]["conversationId"], k.0);
+        assert_eq!(
+            status["input"],
+            format!("/api/ai/live/{}/wordcraft/input", k.0)
+        );
         reply_ended(&k.0);
         let status = lock(&entry(&k).status).clone();
         assert_eq!(status["state"], "done");
+        assert_eq!(
+            status["text"],
+            "RAST AI finished · keep editing Report.docx here, or open it in your WordCraft"
+        );
         assert!(status["stop"].is_null(), "nothing to stop");
+        saved(&k, "/Docs/Report.docx", Some("/Docs/Report.docx"), true);
+        let status = lock(&entry(&k).status).clone();
+        assert_eq!(
+            (status["state"].as_str(), status["text"].as_str()),
+            (Some("done"), Some("You saved Report.docx"))
+        );
         closed(&k);
         assert_eq!(lock(&entry(&k).status)["state"], "closed");
+        assert!(
+            lock(&entry(&k).status)["input"].is_null(),
+            "a closed window takes no input"
+        );
         assert_eq!(*lock(&screens), vec![false]);
         assert!(desktop_key(&k).len() <= 48 && plain(&desktop_key(&k)));
         assert_eq!(source(&k), "/api/ai/live/live-test-1/wordcraft");
