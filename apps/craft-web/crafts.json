@@ -21,7 +21,7 @@
     {
       "package": "pdfcraft",
       "name": "PdfCraft",
-      "version": "0.22.0",
+      "version": "0.23.2",
       "repo": "pdfcraft",
       "summary": "Read, annotate and edit PDF documents.",
       "homepage": "https://getartcraft.com/apps/pdfcraft",
