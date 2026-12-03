@@ -7,6 +7,8 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.19.0] - 2026-12-03
+
 ### Added
 - **Edit alongside RAST AI** (`POST /api/ai/live/{id}/{app}/input`,
   `app_window::person_input`): the live window is the app on the server

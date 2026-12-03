@@ -11,6 +11,14 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.19.0",
+    date: "2026-12-03",
+    items: [
+      "Edit alongside RAST AI: its live window is WordCraft on the server itself. Click into it to type, scroll, paste and save (Command+S on a Mac) while RAST AI works or waits for your answer. RAST AI waits until you pause and looks again before it changes your work.",
+      "A new document shows in the live window as RAST AI writes it, and the line above it says what happens in words: writing, formatting, saving.",
+    ],
+  },
+  {
     version: "1.18.0",
     date: "2026-12-03",
     items: [
