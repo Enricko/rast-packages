@@ -147,6 +147,9 @@ struct Window {
     documents: Mutex<HashMap<String, String>>,
     /// Files this window wrote (Save As may replace them).
     written: Mutex<HashSet<String>>,
+    /// The file the last method named (`file.saveAs {path}`): the app's next
+    /// save of that name goes there.
+    wanted: Mutex<Option<(String, String)>>,
     /// What happened since the last call (saves, the app's words).
     notes: Mutex<Vec<String>>,
     dirty: AtomicBool,
@@ -516,6 +519,9 @@ impl Window {
     /// One control method: the app's own when it has a command API (and
     /// knows the method), the window's otherwise ([`by_hand`]).
     async fn request(&self, method: &str, params: &Value) -> Result<Value, String> {
+        if let Some(wanted) = wanted_file(method, params) {
+            *lock(&self.wanted) = Some(wanted);
+        }
         if WINDOW_ONLY.contains(&method) {
             return self.by_hand(method, params).await;
         }
@@ -608,34 +614,56 @@ impl Window {
         Ok(in_app)
     }
 
-    /// Open a copy RAST AI kept of a new document (WordCraft's Markdown copy,
-    /// see [`crate::desk`]) as the document `file` (WordCraft's .docx), not
-    /// saved: what the app saves next is that file.
-    async fn open_copy(&self, copy: &DocumentCopy) -> Result<(), String> {
+    /// Open the copy of a document RAST AI kept from the person's window (the
+    /// app's own Save of it, see [`crate::desk`]), not saved: as its file
+    /// `path` when it has one (what the app saves next writes that file), as
+    /// a new document otherwise.
+    async fn open_copy(&self, name: &str, bytes: &[u8], path: Option<&str>) -> Result<(), String> {
         if self.is_desktop() || !self.offers().await.documents {
             return Err(format!("{} opens no documents from RAST", self.app.name));
         }
-        let data = base64::engine::general_purpose::STANDARD.encode(&copy.bytes);
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         self.evaluate(
             format!(
                 "window.__rast.open({}, \"{data}\", {})",
-                json!(copy.name),
+                json!(name),
                 START_LIMIT.as_millis()
             ),
             START_LIMIT + Duration::from_secs(30),
         )
         .await?;
-        // Save As the document's own format, the file kept out of the
-        // person's files.
-        self.snapshot("file.saveAs", Some(json!({ "path": copy.file })))
-            .await?;
-        // The work goes on at its end.
+        *lock(&self.path) = path.map(str::to_string);
+        if let Some(path) = path {
+            lock(&self.documents).insert(name.to_string(), path.to_string());
+        }
+        self.dirty.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// After a document moved in: close WordCraft's offer of missing fonts
+    /// (it opens with a document whose fonts it lacks) and put the cursor
+    /// where it was (`selection`, the app's own).
+    async fn settle_document(&self, selection: Option<&Value>) {
+        if self.app.id != "wordcraft" {
+            return;
+        }
+        if let Ok(ui) = self.request("ui.inspect", &json!({})).await {
+            if ui["dialog"]["dialog"] == "fontDownload" {
+                let _ = self.request("ui.key", &json!({"key": "Escape"})).await;
+            }
+        }
+        if let Some(selection) = selection.filter(|s| s["anchor"].is_object()) {
+            let range = json!({
+                "command": "select.range",
+                "params": {"anchor": selection["anchor"], "focus": selection["focus"]},
+            });
+            if self.request("engine.execute", &range).await.is_ok() {
+                return;
+            }
+        }
         let _ = self
             .request("engine.execute", &json!({"command": "caret.docEnd"}))
             .await;
-        *lock(&self.path) = None;
-        self.dirty.store(true, Ordering::Relaxed);
-        Ok(())
     }
 
     /// A copy of the open document as the app saves it (`command`, such as
@@ -1380,6 +1408,10 @@ pub struct Handover {
     /// What it holds with the changes not saved yet (None: its file has it
     /// all, or a new document holds nothing yet).
     pub bytes: Option<Vec<u8>>,
+    /// Where its cursor is (the app's own selection), when it says.
+    pub selection: Option<Value>,
+    /// A new document that holds nothing yet.
+    pub blank: bool,
 }
 
 /// Whether the chat has a window of the app on the server now.
@@ -1400,33 +1432,43 @@ pub async fn hand_over(conversation: &str, app_id: &str) -> Option<Result<Handov
     window.touch();
     let path = lock(&window.path).clone();
     let unsaved = window.dirty.load(Ordering::Relaxed);
-    if !unsaved {
-        let name = path
+    let inspected = window
+        .request("document.inspect", &json!({"text": false}))
+        .await
+        .unwrap_or_default();
+    let selection = Some(inspected["selection"].clone()).filter(Value::is_object);
+    let blank = path.is_none() && crate::desk::blank(&inspected);
+    let as_saved = || Handover {
+        name: path
             .as_deref()
             .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
-            .unwrap_or_default();
-        return Some(Ok(Handover {
-            name,
-            path,
-            bytes: None,
-        }));
+            .unwrap_or_default(),
+        path: path.clone(),
+        bytes: None,
+        selection: selection.clone(),
+        blank,
+    };
+    if !unsaved && (path.is_some() || blank) {
+        return Some(Ok(as_saved()));
     }
-    Some(
-        window
-            .snapshot("file.save", None)
-            .await
-            .map(|(name, bytes)| Handover {
-                name: if name.is_empty() {
-                    path.as_deref()
-                        .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
-                        .unwrap_or_else(|| "Untitled".into())
-                } else {
-                    name
-                },
-                path,
-                bytes: Some(bytes),
-            }),
-    )
+    // A new document goes as the app saves it too (it may hold a template).
+    let snapshot = window.snapshot("file.save", None).await;
+    if snapshot.is_err() && !unsaved {
+        return Some(Ok(as_saved()));
+    }
+    Some(snapshot.map(|(name, bytes)| Handover {
+        name: if name.is_empty() {
+            path.as_deref()
+                .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
+                .unwrap_or_else(|| "Untitled".into())
+        } else {
+            name
+        },
+        path,
+        bytes: Some(bytes),
+        selection,
+        blank: false,
+    }))
 }
 
 /// Close the chat's window of the app on the server (its work went on in
@@ -1444,42 +1486,69 @@ pub async fn close_app(conversation: &str, app_id: &str) {
     }
 }
 
-/// A copy RAST AI kept of a new document in the person's window (see
-/// [`crate::desk`]): its name and bytes as the app made it (WordCraft's
-/// Markdown), and the file name the document takes again (its .docx).
-#[derive(Debug, Clone)]
-pub struct DocumentCopy {
-    pub name: String,
-    pub bytes: Vec<u8>,
-    pub file: String,
+/// The document as it was in the person's window at the end of a call (see
+/// [`crate::desk`]), to go on from exactly.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Resume {
+    /// The app had no document open.
+    Empty,
+    /// A new document that holds nothing yet.
+    Blank,
+    /// The document was its file as saved.
+    File(String),
+    /// The app's own Save of the document (its name and bytes), and its file
+    /// when it has one.
+    Copy {
+        name: String,
+        bytes: Vec<u8>,
+        path: Option<String>,
+    },
 }
 
 /// The work goes on in the chat's window of the app on the server (the
-/// person's page closed): a window opens with `path` as last saved, the
-/// kept copy of a new document, or nothing. A window still open from
-/// before closes first.
+/// person's page closed) with the document as `resume` has it, the cursor
+/// at `selection` (the app's own, from `document.inspect`). A window still
+/// open from before closes first.
 pub async fn take_over(
     state: &Agent,
     user: &AuthUser,
     conversation: &str,
     app: &HostApp,
-    path: Option<&str>,
-    copy: Option<&DocumentCopy>,
+    resume: &Resume,
+    selection: Option<&Value>,
 ) -> Result<(), String> {
     close_app(conversation, &app.id).await;
     let key = (conversation.to_string(), app.id.clone());
+    let path = match resume {
+        Resume::File(path) => Some(path.as_str()),
+        Resume::Copy { path, .. } => path.as_deref(),
+        Resume::Empty | Resume::Blank => None,
+    };
     match path {
         Some(path) => last_paths().insert(key, path.to_string()),
         None => last_paths().remove(&key),
     };
     let (window, _) = window_for(state, user, conversation, app, false).await?;
-    if let Some(path) = path {
-        let _busy = window.busy.lock().await;
-        window.open(state, path).await?;
-    } else if let Some(copy) = copy {
-        let _busy = window.busy.lock().await;
-        window.open_copy(copy).await?;
+    let _busy = window.busy.lock().await;
+    match resume {
+        Resume::Empty => return Ok(()),
+        Resume::Blank => {
+            window
+                .request(
+                    "engine.execute",
+                    &json!({"command": "file.new", "params": {"template": "blank"}}),
+                )
+                .await?;
+            let _ = window.request("ui.key", &json!({"key": "Escape"})).await;
+        }
+        Resume::File(path) => {
+            window.open(state, path).await?;
+        }
+        Resume::Copy { name, bytes, path } => {
+            window.open_copy(name, bytes, path.as_deref()).await?;
+        }
     }
+    window.settle_document(selection).await;
     Ok(())
 }
 
@@ -1569,6 +1638,7 @@ async fn start(
         path: Mutex::new(None),
         documents: Mutex::new(HashMap::new()),
         written: Mutex::new(HashSet::new()),
+        wanted: Mutex::new(None),
         notes: Mutex::new(Vec::new()),
         dirty: AtomicBool::new(false),
         gone: AtomicBool::new(false),
@@ -2080,16 +2150,48 @@ pub fn numbered(name: &str, n: u32) -> String {
     }
 }
 
-/// Where a save goes (see the module docs).
+/// The file a method names for the app to save (`engine.execute` of
+/// `file.saveAs {path: "/Docs/Report.docx"}` and the like): its name and
+/// path in the person's files.
+pub fn wanted_file(method: &str, params: &Value) -> Option<(String, String)> {
+    if method != "engine.execute" {
+        return None;
+    }
+    let path = params["params"]["path"].as_str()?.trim();
+    if !path.starts_with('/') || path.split('/').any(|part| part == "..") {
+        return None;
+    }
+    let name = clean_file_name(path);
+    (!name.is_empty()).then(|| (name, path.to_string()))
+}
+
+/// Where a save goes (see the module docs): the file the method named, the
+/// open file's folder, or Home, under a numbered name when one of the
+/// person's files has the name.
 async fn target_for(state: &Agent, window: &Window, name: &str, save_as: bool) -> String {
     if !save_as {
         if let Some(path) = lock(&window.documents).get(name).cloned() {
             return path;
         }
     }
+    let wanted = lock(&window.wanted)
+        .take()
+        .filter(|(wanted, _)| wanted == name)
+        .map(|(_, path)| parent_of(&path).to_string());
     let current = lock(&window.path).clone();
-    let folder = current.as_deref().map(parent_of).unwrap_or("/").to_string();
-    let taken: HashSet<String> = match state.host.files_list(&window.owner, &folder).await {
+    let mut folder = current.as_deref().map(parent_of).unwrap_or("/").to_string();
+    let mut listing = None;
+    if let Some(wanted) = wanted {
+        if let Ok(found) = state.host.files_list(&window.owner, &wanted).await {
+            folder = wanted;
+            listing = Some(found);
+        }
+    }
+    let listing = match listing {
+        Some(found) => Ok(found),
+        None => state.host.files_list(&window.owner, &folder).await,
+    };
+    let taken: HashSet<String> = match listing {
         Ok(listing) => listing.items.into_iter().map(|e| e.name).collect(),
         Err(_) => HashSet::new(),
     };
@@ -2193,8 +2295,13 @@ pub async fn open(
         (false, true) => "It takes no commands: look with ui.screenshot and work with ui.click, ui.text, ui.key, ui.scroll and ui.drag; save with its Save command (Save writes the file back).",
         (false, false) => "It takes no commands: look with ui.screenshot and work with ui.click, ui.text, ui.key, ui.scroll and ui.drag. What it saves as a download goes into the file's folder (Home for a new one).",
     };
+    let watched = if state.host.person_windows() && crate::desk::in_person(app) {
+        "the person's RAST is closed now: it keeps working here, and moves into their own window of it when they open RAST again"
+    } else {
+        "it keeps working when the person closes RAST; they watch it live in a window on their desktop, can click and type in it too, and see its pictures in the chat"
+    };
     Ok(format!(
-        "{started}{notes}{open} in its window on the server: work in it with use_app (it keeps working when the person closes RAST; they watch it live in a window on their desktop, can click and type in it too, and see its pictures in the chat). {how}"
+        "{started}{notes}{open} in its window on the server: work in it with use_app ({watched}). {how}"
     ))
 }
 
@@ -2280,6 +2387,26 @@ pub fn document(conversation: &str, app_id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_as_path_says_where_the_save_goes() {
+        let save_as = |path: &str| json!({"command": "file.saveAs", "params": {"path": path}});
+        assert_eq!(
+            wanted_file("engine.execute", &save_as("/Docs/Report.docx")),
+            Some(("Report.docx".into(), "/Docs/Report.docx".into()))
+        );
+        assert_eq!(wanted_file("engine.execute", &save_as("Report.docx")), None);
+        assert_eq!(
+            wanted_file("engine.execute", &save_as("/Docs/../x.docx")),
+            None
+        );
+        assert_eq!(wanted_file("engine.execute", &save_as("/Docs/")), None);
+        assert_eq!(wanted_file("ui.key", &save_as("/Docs/Report.docx")), None);
+        assert_eq!(
+            wanted_file("engine.execute", &json!({"command": "file.save"})),
+            None
+        );
+    }
 
     #[test]
     fn the_persons_events_are_read_and_checked() {

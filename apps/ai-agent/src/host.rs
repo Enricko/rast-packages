@@ -416,6 +416,12 @@ impl Host {
         matches!(self, Host::Remote(remote) if remote.info.host_api >= 10)
     }
 
+    /// Whether a call of a `rast.batch` in the person's window may wait on
+    /// an earlier call's answer (`when`, host API 11).
+    pub fn batch_conditions(&self) -> bool {
+        matches!(self, Host::Remote(remote) if remote.info.host_api >= 11)
+    }
+
     /// How many desktop pages of the account are open now (host API 10;
     /// none before it, or when RAST does not answer).
     pub async fn desktop_pages(&self, user_id: i64) -> usize {

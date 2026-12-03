@@ -12,16 +12,31 @@ to people is also in `ui/whats-new.ts`, shown once per version.
   API 10): while your RAST is open, `open_app` and `use_app` of an app with
   commands of its own (WordCraft, PdfCraft) work in that app's window on
   your desktop, the one you see and edit in, in place of a live window of
-  a window on the server. Each step waits until you pause, says when you
-  worked in the window or put another document in front, and what it saves
-  goes beside the open file (Home for a new one). When your browser closes,
-  the work goes on in the app on the server: from the file as last saved,
-  or, for a new document, from the copy RAST AI keeps after each step
-  (WordCraft's Markdown copy, opened again as the document's .docx, the
-  cursor at its end). When you open RAST again, the document comes back
-  into your window, unsaved, within seconds. A chat card's **Show** brings
-  the app's window forward. With an older RAST (host API 9 or before) the
-  app works on the server with its live window as before.
+  a window on the server. Each step waits until you pause, and says when
+  you worked in the window or put another document in front. Save As with
+  a path (`/Docs/Report.docx`) saves there, in your window and on the
+  server; without a folder, beside the open file (Home for a new one).
+- **The document goes on exactly as it was** when your window goes away:
+  after each step, and before one when you edited, RAST AI keeps a
+  checkpoint of the WordCraft document (WordCraft's own full .docx Save,
+  kept out of your files, and where the cursor is). When your page loads
+  again or the window closes during a step, the document opens from the
+  checkpoint in a page of yours still open, or in WordCraft on the server
+  when your browser closed, the cursor where it was, and the step runs
+  again there: the chat goes on without a failed step and every paragraph,
+  margin and style stays. When you open RAST again, the document comes
+  back into your window, unsaved, the cursor where it was, within seconds;
+  WordCraft's offer of missing fonts closes by itself. WordCraft keeps
+  showing your document as unsaved after a checkpoint, its undo steps as
+  they were (with RAST host API 11). A chat card's
+  **Show** brings the app's window forward. With an older RAST (host API 9
+  or before) the app works on the server with its live window as before.
+- **Several chats in one WordCraft**: chats take turns in your WordCraft
+  window, one step at a time, and each writes in its own document. When
+  another document is in front (another chat's, or yours), the chat's own
+  comes to the front before its step, so no chat's paragraphs land in
+  another's document; when you close a chat's document, it opens again
+  from its checkpoint and the chat goes on.
 
 ## [1.19.0] - 2026-12-03
 

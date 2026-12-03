@@ -8,21 +8,29 @@
 //! * Before each call RAST AI waits until the person paused their own clicks
 //!   and keys in the window (`rast.pause`); the model hears when they worked
 //!   in it, or put another document in front.
-//! * What the app saves for RAST AI goes beside the open file (Home for a
-//!   new one), as in its window on the server.
-//! * With no page of the account open, the work goes on in the chat's
-//!   window of the app on the server ([`super::app_window`]). When the
-//!   person's page (or the app's window in it) closes in the middle of the
-//!   work, the work goes on with the file as last saved, in a page of theirs
-//!   still open or on the server: the model hears that it does again what it
-//!   did since.
-//! * A new document only that window had (never saved) RAST AI keeps a
-//!   copy of after each call (WordCraft's Markdown, [`copy_method`]): the
-//!   work goes on from it instead.
-//! * When a page of theirs is open again, the work comes back to their
-//!   window: the server window's document opens there, unsaved, and the
-//!   server window closes ([`come_back`]), at the next call or, between
-//!   calls, within seconds ([`watch`]).
+//! * Chats take turns in the person's window of an app (one call of one chat
+//!   at a time, [`DESKS`]), and each works in its own document: when another
+//!   is in front (another chat's, or the person's), the chat's own comes to
+//!   the front before its call ([`switch_method`]), and when the person
+//!   closed it, it opens again from its checkpoint.
+//! * What the app saves for RAST AI goes where the method said
+//!   (`file.saveAs {path}`), else beside the open file (Home for a new one).
+//! * The document goes on exactly as it was when the window goes away: after
+//!   each call, and before one when the person worked in the window, RAST AI
+//!   keeps a checkpoint of it ([`Checkpoint`]: the app's own Save of it, kept
+//!   out of the person's files, and where the cursor was). When the person's
+//!   page or the app's window in it closes (or the page loads again) during a
+//!   call, the document opens from the checkpoint in a page of theirs still
+//!   open, or in the chat's window of the app on the server
+//!   ([`super::app_window`]) when their browser closed, the cursor where it
+//!   was, and the call runs again there: the model reads its answer as if
+//!   nothing happened (a call that clicks at points is not run again: the
+//!   window's points may differ).
+//! * With no page of the account open, the work goes on in that window on
+//!   the server. When a page of theirs is open again, the work comes back to
+//!   their window: the server window's document opens there, unsaved, the
+//!   cursor where it was, and the server window closes ([`come_back`]), at
+//!   the next call or, between calls, within seconds ([`watch`]).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -33,7 +41,7 @@ use std::{
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-use super::app_window::{self, DocumentCopy};
+use super::app_window::{self, Resume};
 use super::host::{Agent, DesktopRequest, HostApp};
 use super::tools::{Available, Output};
 use super::use_app;
@@ -53,10 +61,17 @@ const WATCH_EVERY: Duration = Duration::from_secs(5);
 const WATCH_TRIES: u32 = 3;
 /// The largest document that moves to the person's window.
 const MAX_MOVE: usize = 32 * 1024 * 1024;
-/// How long the person's window may take for a copy of a new document.
-const COPY_WAIT: Duration = Duration::from_secs(30);
+/// How long a checkpoint may take.
+const CHECKPOINT_WAIT: Duration = Duration::from_secs(30);
+/// How long a page that went away may take to load again (a reload) before
+/// the work goes on on the server.
+const RELOAD_WAIT: Duration = Duration::from_secs(8);
+/// How often a step cut short runs again.
+const REPLAYS: u32 = 3;
 
 type Key = (String, String);
+/// A turn at a window: one at a time.
+type Turn = Arc<tokio::sync::Mutex<()>>;
 
 /// Where a chat's work in an app is on the person's desktop.
 #[derive(Debug, Clone, Default)]
@@ -67,19 +82,36 @@ struct Place {
     path: Option<String>,
     /// The document in front of the app after the last call: its id and title.
     front: Option<(Value, String)>,
+    /// Calls done in this window.
+    done: u64,
+    /// The person worked in the window after the last checkpoint, and no
+    /// checkpoint has it.
+    unkept: bool,
+}
+
+/// The document as it was in the person's window between calls, to go on
+/// from exactly.
+#[derive(Debug, Clone)]
+struct Checkpoint {
+    /// The calls done in the window when it was kept ([`Place::done`]).
+    done: u64,
+    resume: Resume,
+    /// Where the cursor was (the app's own selection).
+    selection: Option<Value>,
 }
 
 static PLACES: LazyLock<Mutex<HashMap<Key, Place>>> = LazyLock::new(Default::default);
+static CHECKPOINTS: LazyLock<Mutex<HashMap<Key, Checkpoint>>> = LazyLock::new(Default::default);
 /// One call or move at a time for a chat's work in an app.
-static TURNS: LazyLock<Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(Default::default);
+static TURNS: LazyLock<Mutex<HashMap<Key, Turn>>> = LazyLock::new(Default::default);
 /// What the model hears at its next call (the work moved between calls).
 static NOTES: LazyLock<Mutex<HashMap<Key, String>>> = LazyLock::new(Default::default);
 /// Chats whose work on the server looks for the person's page.
 static WATCHING: LazyLock<Mutex<HashSet<Key>>> = LazyLock::new(Default::default);
-/// The copy of a chat's new document in the person's window, as of its
-/// last call.
-static COPIES: LazyLock<Mutex<HashMap<Key, DocumentCopy>>> = LazyLock::new(Default::default);
+/// One chat's call at a time in a person's window of an app (an account's
+/// id and the app's), so that two chats' calls go each into its own
+/// document, whole.
+static DESKS: LazyLock<Mutex<HashMap<(i64, String), Turn>>> = LazyLock::new(Default::default);
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -89,8 +121,16 @@ fn key(conversation: &str, app_id: &str) -> Key {
     (conversation.to_string(), app_id.to_string())
 }
 
-fn turn(key: &Key) -> Arc<tokio::sync::Mutex<()>> {
+fn turn(key: &Key) -> Turn {
     lock(&TURNS).entry(key.clone()).or_default().clone()
+}
+
+/// The turn of the person's window of an app (taken after the chat's own).
+fn desk(user_id: i64, app_id: &str) -> Turn {
+    lock(&DESKS)
+        .entry((user_id, app_id.to_string()))
+        .or_default()
+        .clone()
 }
 
 /// Whether RAST AI works in the person's own window of `app`: a web page
@@ -122,80 +162,47 @@ pub fn placed(conversation: &str, app_id: &str) -> bool {
 /// Forget a chat (it was deleted).
 pub fn forget(conversation: &str) {
     lock(&PLACES).retain(|(c, _), _| c != conversation);
+    lock(&CHECKPOINTS).retain(|(c, _), _| c != conversation);
     lock(&NOTES).retain(|(c, _), _| c != conversation);
-    lock(&COPIES).retain(|(c, _), _| c != conversation);
-}
-
-/// The app's method to the end of the document, where the work goes on
-/// after the document moved (WordCraft's `caret.docEnd`).
-fn to_end(app: &HostApp) -> Option<(&'static str, Value)> {
-    (app.id == "wordcraft").then(|| ("engine.execute", json!({"command": "caret.docEnd"})))
-}
-
-/// How the app makes a copy of a new document that leaves the document as
-/// it is (`rast.copy`), titled `title`: WordCraft's Save As .md writes a
-/// copy (the document stays unsaved and untitled), and its .docx is the
-/// file the document takes again from it. None: the app has none.
-fn copy_method(app: &HostApp, title: &str) -> Option<(Value, String)> {
-    if app.id != "wordcraft" {
-        return None;
-    }
-    let stem: String = title
-        .chars()
-        .filter(|c| {
-            !matches!(
-                c,
-                '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-            )
-        })
-        .take(80)
-        .collect();
-    let stem = match stem.trim() {
-        "" => "Document",
-        stem => stem,
-    };
-    Some((
-        json!({
-            "method": "engine.execute",
-            "params": {"command": "file.saveAs", "params": {"path": format!("{stem}.md")}},
-        }),
-        format!("{stem}.docx"),
-    ))
-}
-
-/// Keep a copy of the chat's new document in the person's window (one only
-/// that window has); forget it once the document is a file.
-async fn keep_copy(state: &Agent, user: &AuthUser, app: &HostApp, key: &Key, front: &Value) {
-    let place = lock(&PLACES).get(key).cloned().unwrap_or_default();
-    // `dirty` is also a document handed over unsaved (the app takes it as saved).
-    let unsaved = front["dirty"] == true || front["active"]["dirty"] == true;
-    if place.path.is_some() || !unsaved {
-        if place.path.is_some() {
-            lock(&COPIES).remove(key);
-        }
-        return;
-    }
-    let title = front["active"]["title"].as_str().unwrap_or("");
-    let Some((params, file)) = copy_method(app, title) else {
-        return;
-    };
-    let Answer::Done { result, .. } =
-        ask(state, user, app, &place, "rast.copy", params, COPY_WAIT).await
-    else {
-        return;
-    };
-    let bytes = result["bytes"]
-        .as_str()
-        .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
-        .filter(|bytes| !bytes.is_empty());
-    if let Some(bytes) = bytes {
-        let name = result["name"].as_str().unwrap_or("Document.md").to_string();
-        lock(&COPIES).insert(key.clone(), DocumentCopy { name, bytes, file });
-    }
 }
 
 fn take_note(key: &Key) -> String {
     lock(&NOTES).remove(key).unwrap_or_default()
+}
+
+/// The app's own Save of its document, for `rast.copy` (the window keeps
+/// it out of the person's files): WordCraft's `file.save`, which keeps
+/// everything the document has. None: the app keeps no checkpoints.
+fn snapshot_method(app: &HostApp) -> Option<Value> {
+    (app.id == "wordcraft").then(|| {
+        json!({
+            "method": "engine.execute",
+            "params": {"command": "file.save"},
+        })
+    })
+}
+
+/// The app's method that puts one of its open documents (by the id its
+/// `rast.state` gives) in front: WordCraft's `view.switchWindows`. None: the
+/// app has one document, or RAST AI does not switch them.
+fn switch_method(app: &HostApp, id: &Value) -> Option<Value> {
+    (app.id == "wordcraft" && !id.is_null()).then(|| {
+        json!({
+            "method": "engine.execute",
+            "params": {"command": "view.switchWindows", "params": {"id": id}},
+        })
+    })
+}
+
+/// Whether a call can run again in another window: one that clicks, drags
+/// or scrolls at points of the window it was written for cannot.
+fn replayable(methods: &[(String, Value)]) -> bool {
+    methods.iter().all(|(method, _)| {
+        !matches!(
+            method.as_str(),
+            "ui.click" | "ui.drag" | "ui.move" | "ui.scroll"
+        )
+    })
 }
 
 /// RAST's answer to a request, read.
@@ -260,6 +267,21 @@ async fn ask(
     }
 }
 
+/// How a call in the person's window went.
+enum Ran {
+    /// The app's answer (a series': `{"batch": [...]}`), or the error of a
+    /// single method.
+    Done(Result<Value, String>),
+    /// No page of the account took the chat's first call.
+    NoPage,
+    /// The page, or the app's window in it, went away.
+    Gone,
+    /// The chat's document (its title) is closed in the window: the person
+    /// closed it.
+    Closed(String),
+    Failed(String),
+}
+
 /// `use_app` of a chat (None: not one for the person's window, see
 /// [`in_person`]; RAST before host API 10).
 pub async fn use_app(
@@ -287,29 +309,209 @@ pub async fn use_app(
     let key = key(conversation, &app.id);
     let turn = turn(&key);
     let _turn = turn.lock().await;
+    // Other chats' calls in the person's window wait for this one.
+    let desk = desk(user.id, &app.id);
+    let mut at_desk = Some(desk.lock().await);
     let mut notes = take_note(&key);
-    if page_of(&key).is_none() {
-        if state.host.desktop_pages(user.id).await == 0 {
-            // Nobody is there: on the server, until a page of theirs opens.
-            return Some(on_server(state, user, available, conversation, app, input, &notes).await);
+    let mut replays = 0;
+    loop {
+        if page_of(&key).is_none() {
+            if state.host.desktop_pages(user.id).await == 0 {
+                // Nobody is there: on the server, until a page of theirs opens.
+                drop(at_desk.take());
+                return Some(
+                    on_server(state, user, available, conversation, app, input, &notes).await,
+                );
+            }
+            if app_window::has_window(conversation, &app.id) {
+                match come_back(state, user, conversation, app).await {
+                    Ok(note) => notes.push_str(&note),
+                    Err(_) => {
+                        drop(at_desk.take());
+                        return Some(
+                            on_server(state, user, available, conversation, app, input, &notes)
+                                .await,
+                        );
+                    }
+                }
+            }
         }
-        if app_window::has_window(conversation, &app.id) {
-            match come_back(state, user, conversation, app).await {
-                Ok(note) => notes.push_str(&note),
-                Err(_) => {
+        match in_window(state, user, app, &key, &methods, batch, &mut notes).await {
+            Ran::Done(Ok(answer)) => {
+                return Some(
+                    match use_app::shape(state, user, conversation, app, &methods, batch, answer)
+                        .await
+                    {
+                        Ok(mut output) => {
+                            output.text = format!("{notes}{}", output.text);
+                            Ok(output)
+                        }
+                        Err(error) => Err(format!("{notes}{error}")),
+                    },
+                )
+            }
+            Ran::Done(Err(error)) => return Some(Err(format!("{notes}{}: {error}", app.name))),
+            Ran::Failed(error) => return Some(Err(format!("{notes}{}: {error}", app.name))),
+            Ran::NoPage => {
+                drop(at_desk.take());
+                return Some(
+                    on_server(state, user, available, conversation, app, input, &notes).await,
+                );
+            }
+            ran @ (Ran::Gone | Ran::Closed(_)) => {
+                let replay = replays < REPLAYS && replayable(&methods);
+                let closed = match ran {
+                    Ran::Closed(title) => Some(title),
+                    _ => None,
+                };
+                let recovered = recover(state, user, conversation, app, closed.as_deref()).await;
+                let (note, on_the_server) = match recovered {
+                    Recovered::InPage(note) => (note, false),
+                    Recovered::OnServer(note) => (note, true),
+                    Recovered::Lost(note) => return Some(Err(format!("{notes}{note}"))),
+                };
+                notes.push_str(&note);
+                if !replay {
+                    let why = if replays >= REPLAYS {
+                        "their window went away during it again and again"
+                    } else {
+                        "it works at points of the window it was written for"
+                    };
+                    return Some(Err(format!(
+                        "{notes}This call did not run ({why}): look (ui.screenshot or document.inspect) and do it again."
+                    )));
+                }
+                replays += 1;
+                if on_the_server {
+                    notes.push_str("Your step ran there from the start.\n");
+                    drop(at_desk.take());
                     return Some(
                         on_server(state, user, available, conversation, app, input, &notes).await,
+                    );
+                }
+                notes.push_str("Your step ran there from the start.\n");
+            }
+        }
+    }
+}
+
+/// One call in the person's window where the chat's work is: wait until the
+/// person paused, keep a checkpoint when they worked in the window, run the
+/// call, keep a checkpoint.
+async fn in_window(
+    state: &Agent,
+    user: &AuthUser,
+    app: &HostApp,
+    key: &Key,
+    methods: &[(String, Value)],
+    batch: bool,
+    notes: &mut String,
+) -> Ran {
+    let place = lock(&PLACES).get(key).cloned().unwrap_or_default();
+    let had_page = place.page.is_some();
+    // The person's own clicks and keys come first.
+    let (paused, page, window) =
+        match ask(state, user, app, &place, "rast.pause", json!({}), CALL_WAIT).await {
+            Answer::Done {
+                result,
+                page,
+                window,
+            } => (result, page, window),
+            Answer::NoPage if !had_page => return Ran::NoPage,
+            Answer::NoPage | Answer::Gone => return Ran::Gone,
+            Answer::Failed(error) => return Ran::Failed(error),
+        };
+    let place = {
+        let mut places = lock(&PLACES);
+        let entry = places.entry(key.clone()).or_default();
+        entry.page = page.or(entry.page.take());
+        entry.window = window.or(entry.window.take());
+        entry.path = paused["path"].as_str().map(str::to_string);
+        entry.clone()
+    };
+    let worked = paused["worked"].as_u64().unwrap_or(0);
+    if worked > 0 && had_page {
+        notes.push_str(&format!(
+            "The person worked in {} since your last step ({worked} clicks or keys in their window): what you saw may have changed; look again (document.inspect or ui.screenshot) before you change their work, and keep what they wrote.\n",
+            app.name
+        ));
+    }
+    let mut paused = paused;
+    let mut front_before = front_of(&paused);
+    if let Some((mine, my_title)) = place.front.clone() {
+        let other = front_before
+            .as_ref()
+            .map(|(id, title)| (id.clone(), title.clone()));
+        if other.as_ref().map(|(id, _)| id) != Some(&mine) {
+            match switch_method(app, &mine) {
+                // Another chat's document is in front, or the person's, or
+                // none: the chat's own comes to the front, and the call goes
+                // into it.
+                Some(switch) => {
+                    let params = json!({
+                        "calls": [switch],
+                        "after": {"method": "rast.state", "params": {}},
+                    });
+                    let result = match ask(
+                        state,
+                        user,
+                        app,
+                        &place,
+                        "rast.batch",
+                        params,
+                        CALL_WAIT,
                     )
+                    .await
+                    {
+                        Answer::Done { result, .. } => result,
+                        Answer::NoPage | Answer::Gone => return Ran::Gone,
+                        Answer::Failed(error) => return Ran::Failed(error),
+                    };
+                    let switched = &result["batch"][0];
+                    if switched["ok"] != true {
+                        let error = switched["error"].as_str().unwrap_or("");
+                        if error.contains("no open document") {
+                            return Ran::Closed(my_title);
+                        }
+                        return Ran::Failed(format!(
+                            "your document {my_title} did not come to the front: {error}"
+                        ));
+                    }
+                    paused = result["after"]["result"].clone();
+                    front_before = front_of(&paused);
+                    if let (Some((_, title)), true) = (&other, worked > 0) {
+                        notes.push_str(&format!(
+                            "The person had {title} in front; your step went into your own document, {my_title}, as before (to work in theirs when they ask, put it in front: view.switchWindows with its id, from ui.inspect).\n"
+                        ));
+                    }
+                }
+                None => {
+                    if let Some((_, title)) = &other {
+                        notes.push_str(&format!(
+                            "{} has another document in front now: {title} (yours was {my_title}; the person put it there). Work in yours again unless they asked otherwise (ui.inspect lists the open documents).\n",
+                            app.name
+                        ));
+                    }
                 }
             }
         }
     }
-    let place = lock(&PLACES).get(&key).cloned().unwrap_or_default();
-    let had_page = place.page.is_some();
+    // What the person changed is kept too, before the call changes more.
+    let kept = lock(&CHECKPOINTS)
+        .get(key)
+        .is_some_and(|checkpoint| checkpoint.done == place.done);
+    if worked > 0 || !kept {
+        let kept = checkpoint(state, user, app, key, &paused).await;
+        if worked > 0 && !kept {
+            if let Some(place) = lock(&PLACES).get_mut(key) {
+                place.unkept = true;
+            }
+        }
+    }
     // The series as the window runs it: a new document's start screen goes.
     let mut calls = Vec::new();
     let mut shown = Vec::new();
-    for (method, params) in &methods {
+    for (method, params) in methods {
         shown.push(calls.len());
         calls.push(json!({"method": method, "params": params}));
         if app_window::leaves_start_screen(method, params) {
@@ -318,53 +520,14 @@ pub async fn use_app(
     }
     let wait = (CALL_WAIT + STEP_WAIT * (methods.len() as u32).saturating_sub(1)).min(MAX_WAIT);
     let params = json!({
-        "before": {"method": "rast.pause", "params": {}},
         "calls": calls,
         "after": {"method": "rast.state", "params": {}},
     });
-    let (result, page, window) = match ask(state, user, app, &place, "rast.batch", params, wait)
-        .await
-    {
-        Answer::Done {
-            result,
-            page,
-            window,
-        } => (result, page, window),
-        Answer::NoPage if !had_page => {
-            return Some(on_server(state, user, available, conversation, app, input, &notes).await)
-        }
-        Answer::NoPage | Answer::Gone => {
-            let note = went_away(state, user, conversation, app, place.path.as_deref()).await;
-            return Some(Err(format!("{notes}{note}")));
-        }
-        Answer::Failed(error) => return Some(Err(format!("{notes}{}: {error}", app.name))),
+    let result = match ask(state, user, app, &place, "rast.batch", params, wait).await {
+        Answer::Done { result, .. } => result,
+        Answer::NoPage | Answer::Gone => return Ran::Gone,
+        Answer::Failed(error) => return Ran::Failed(error),
     };
-    // Where it is, and what happened there since the last call.
-    let before = &result["before"];
-    if before["ok"] != true {
-        let error = before["error"].as_str().unwrap_or("it did not answer");
-        if before["code"] == "window_closed" {
-            let note = went_away(state, user, conversation, app, place.path.as_deref()).await;
-            return Some(Err(format!("{notes}{note}")));
-        }
-        return Some(Err(format!("{notes}{}: {error}", app.name)));
-    }
-    let worked = before["result"]["worked"].as_u64().unwrap_or(0);
-    if worked > 0 && had_page {
-        notes.push_str(&format!(
-            "The person worked in {} since your last step ({worked} clicks or keys in their window): what you saw may have changed; look again (document.inspect or ui.screenshot) before you change their work, and keep what they wrote.\n",
-            app.name
-        ));
-    }
-    let front_before = front_of(&before["result"]);
-    if let (Some((id, title)), Some((was_id, was_title))) = (&front_before, &place.front) {
-        if id != was_id {
-            notes.push_str(&format!(
-                "{} has another document in front now: {title} (yours was {was_title}; the person put it there). Work in yours again unless they asked otherwise (ui.inspect lists the open documents).\n",
-                app.name
-            ));
-        }
-    }
     let after = &result["after"]["result"];
     for saved in after["saved"].as_array().into_iter().flatten() {
         if let Some(path) = saved.as_str() {
@@ -374,14 +537,17 @@ pub async fn use_app(
     {
         let mut places = lock(&PLACES);
         let entry = places.entry(key.clone()).or_default();
-        entry.page = page.or(entry.page.take());
-        entry.window = window.or(entry.window.take());
-        if let Some(path) = after["path"].as_str() {
-            entry.path = Some(path.to_string());
+        entry.done += 1;
+        if after.is_object() {
+            entry.path = after["path"].as_str().map(str::to_string);
         }
         entry.front = front_of(after).or(front_before);
     }
-    keep_copy(state, user, app, &key, after).await;
+    if after.is_object() && checkpoint(state, user, app, key, after).await {
+        if let Some(place) = lock(&PLACES).get_mut(key) {
+            place.unkept = false;
+        }
+    }
     if !had_page {
         notes.push_str(&format!(
             "This works in the person's own {} window on their desktop: they see each step and can edit in it too.\n",
@@ -394,27 +560,223 @@ pub async fn use_app(
         .iter()
         .filter_map(|&at| ran.get(at).cloned())
         .collect();
-    let answer = if batch {
-        json!({ "batch": answers })
-    } else {
-        match answers.into_iter().next() {
-            Some(one) if one["ok"] == true => one["result"].clone(),
-            Some(one) => {
-                let error = one["error"].as_str().unwrap_or("the app could not do it");
-                return Some(Err(format!("{notes}{}: {error}", app.name)));
-            }
-            None => return Some(Err(format!("{notes}{}: the call did not run", app.name))),
-        }
+    if batch {
+        return Ran::Done(Ok(json!({ "batch": answers })));
+    }
+    Ran::Done(match answers.into_iter().next() {
+        Some(one) if one["ok"] == true => Ok(one["result"].clone()),
+        Some(one) => Err(one["error"]
+            .as_str()
+            .unwrap_or("the app could not do it")
+            .to_string()),
+        None => Err("the call did not run".into()),
+    })
+}
+
+/// Keep the chat's document as the window has it now (`window_state`, its
+/// `rast.state`): its file when it is saved, a blank document as blank, the
+/// app's own Save of it otherwise (kept out of the person's files), and
+/// where the cursor is. Without one (false), a checkpoint kept before stays
+/// (it lacks what changed since, and goes unused once a call ran after it).
+async fn checkpoint(
+    state: &Agent,
+    user: &AuthUser,
+    app: &HostApp,
+    key: &Key,
+    window_state: &Value,
+) -> bool {
+    let Some(snapshot) = snapshot_method(app) else {
+        return true;
     };
-    Some(
-        match use_app::shape(state, user, conversation, app, &methods, batch, answer).await {
-            Ok(mut output) => {
-                output.text = format!("{notes}{}", output.text);
-                Ok(output)
-            }
-            Err(error) => Err(format!("{notes}{error}")),
+    let Some(place) = lock(&PLACES).get(key).cloned() else {
+        return false;
+    };
+    let keep = |resume: Resume, selection: Option<Value>| {
+        lock(&CHECKPOINTS).insert(
+            key.clone(),
+            Checkpoint {
+                done: place.done,
+                resume,
+                selection,
+            },
+        );
+    };
+    if !window_state["active"].is_object() {
+        keep(Resume::Empty, None);
+        return true;
+    }
+    let path = window_state["path"].as_str().map(str::to_string);
+    // `dirty` is also a document handed over unsaved (the app takes it as saved).
+    let unsaved = window_state["dirty"] == true || window_state["active"]["dirty"] == true;
+    let inspect = json!({"method": "document.inspect", "params": {"text": false}});
+    let copy = json!({"method": "rast.copy", "params": snapshot});
+    let mut calls = vec![inspect];
+    if unsaved {
+        calls.push(copy.clone());
+    }
+    let batch = |calls: Vec<Value>| {
+        ask(
+            state,
+            user,
+            app,
+            &place,
+            "rast.batch",
+            json!({ "calls": calls }),
+            CHECKPOINT_WAIT,
+        )
+    };
+    let Answer::Done { result, .. } = batch(calls).await else {
+        return false;
+    };
+    let ran = result["batch"].as_array().cloned().unwrap_or_default();
+    let Some(inspected) = ran.first().filter(|one| one["ok"] == true) else {
+        // Its start screen, with no document open.
+        if !unsaved && path.is_none() {
+            keep(Resume::Empty, None);
+            return true;
+        }
+        return false;
+    };
+    let selection = Some(inspected["result"]["selection"].clone()).filter(Value::is_object);
+    let copied = match (unsaved, &path) {
+        (false, Some(path)) => {
+            keep(Resume::File(path.clone()), selection);
+            return true;
+        }
+        (false, None) if blank(&inspected["result"]) => {
+            // A Save would name it after its first line: a blank one stays blank.
+            keep(Resume::Blank, selection);
+            return true;
+        }
+        // A new document from a template: its own Save too.
+        (false, None) => match batch(vec![copy]).await {
+            Answer::Done { result, .. } => result["batch"][0].clone(),
+            _ => return false,
         },
-    )
+        (true, _) => ran.get(1).cloned().unwrap_or_default(),
+    };
+    if copied["ok"] != true {
+        return false;
+    }
+    let Some(bytes) = base64::engine::general_purpose::STANDARD
+        .decode(copied["result"]["bytes"].as_str().unwrap_or(""))
+        .ok()
+        .filter(|bytes| !bytes.is_empty())
+    else {
+        return false;
+    };
+    if unsaved && state.host.batch_conditions() {
+        // The app takes its document as saved now: it has unsaved changes
+        // again, its undo steps as they were.
+        let _ = batch(still_unsaved()).await;
+    }
+    let name = app_window::clean_file_name(copied["result"]["name"].as_str().unwrap_or(""));
+    keep(
+        Resume::Copy {
+            name: if name.is_empty() {
+                "Document.docx".into()
+            } else {
+                name
+            },
+            bytes,
+            path,
+        },
+        selection,
+    );
+    true
+}
+
+/// WordCraft's document has unsaved changes again after its Save made a
+/// checkpoint: a property of the document changes (an undo step,
+/// "Properties") and is undone, unless the person's own step came on top
+/// meanwhile.
+fn still_unsaved() -> Vec<Value> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+    vec![
+        json!({"method": "engine.execute", "params": {
+            "command": "file.properties",
+            "params": {"custom": {"RAST AI checkpoint": stamp.to_string()}},
+        }}),
+        json!({"method": "engine.execute", "params": {"command": "edit.undoHistory"}}),
+        json!({
+            "method": "engine.execute",
+            "params": {"command": "edit.undo"},
+            "when": {"call": 1, "path": "undo.0", "equals": "Properties"},
+        }),
+    ]
+}
+
+/// Whether a document holds nothing yet (WordCraft's `document.inspect`:
+/// one empty paragraph).
+pub fn blank(inspected: &Value) -> bool {
+    match inspected["blocks"].as_array() {
+        Some(blocks) => {
+            blocks.iter().all(|block| {
+                block["len"].as_u64().unwrap_or(1) == 0 && block["type"] == "paragraph"
+            }) && blocks.len() <= 1
+        }
+        None => false,
+    }
+}
+
+/// After a document moved into the person's window (`place`): close
+/// WordCraft's offer of missing fonts, close an older copy of the same file
+/// it still had open (saved: its page reopened it), and put the cursor
+/// where it was (`selection`, the app's own).
+async fn settle(
+    state: &Agent,
+    user: &AuthUser,
+    app: &HostApp,
+    place: &Place,
+    selection: Option<&Value>,
+) {
+    if app.id != "wordcraft" {
+        return;
+    }
+    if let Answer::Done { result: ui, .. } =
+        ask(state, user, app, place, "ui.inspect", json!({}), CALL_WAIT).await
+    {
+        if ui["dialog"]["dialog"] == "fontDownload" {
+            let _ = ask(
+                state,
+                user,
+                app,
+                place,
+                "ui.key",
+                json!({"key": "Escape"}),
+                CALL_WAIT,
+            )
+            .await;
+        }
+        let documents = ui["documents"].as_array().cloned().unwrap_or_default();
+        if let Some(front) = documents.iter().find(|doc| doc["active"] == true) {
+            for older in documents.iter().filter(|doc| {
+                doc["active"] != true
+                    && doc["dirty"] != true
+                    && doc["path"].is_string()
+                    && doc["path"] == front["path"]
+            }) {
+                let close = json!({"command": "file.closeDocument", "params": {"id": older["id"]}});
+                let _ = ask(state, user, app, place, "engine.execute", close, CALL_WAIT).await;
+            }
+        }
+    }
+    if let Some(selection) = selection.filter(|s| s["anchor"].is_object()) {
+        let range = json!({
+            "command": "select.range",
+            "params": {"anchor": selection["anchor"], "focus": selection["focus"]},
+        });
+        if let Answer::Done { .. } =
+            ask(state, user, app, place, "engine.execute", range, CALL_WAIT).await
+        {
+            return;
+        }
+    }
+    let end = json!({"command": "caret.docEnd"});
+    let _ = ask(state, user, app, place, "engine.execute", end, CALL_WAIT).await;
 }
 
 /// The document in front of the app, as the window says: its id and title.
@@ -451,9 +813,181 @@ async fn on_server(
     }
 }
 
-/// The person's page, or the app's window in it, closed with the chat's
-/// work: it goes on with the file as last saved, in a page of theirs still
-/// open or on the server. What the model hears (the call did not run).
+/// Where the work went on after the person's window went away.
+enum Recovered {
+    /// In a page of theirs still open, the document exactly as it was.
+    InPage(String),
+    /// In the chat's window of the app on the server, the document exactly
+    /// as it was.
+    OnServer(String),
+    /// Without the document as it was (what the model hears: the call did
+    /// not run).
+    Lost(String),
+}
+
+/// The person's page, or the app's window in it, went away during a call:
+/// the document opens from the last checkpoint, in a page of theirs still
+/// open (another, or the same one loaded again) or on the server.
+///
+/// `closed`: the page is there, and the person closed the chat's document
+/// (its title) in the window.
+async fn recover(
+    state: &Agent,
+    user: &AuthUser,
+    conversation: &str,
+    app: &HostApp,
+    closed: Option<&str>,
+) -> Recovered {
+    let key = key(conversation, &app.id);
+    let place = lock(&PLACES).remove(&key).unwrap_or_default();
+    let kept = lock(&CHECKPOINTS)
+        .get(&key)
+        .filter(|checkpoint| checkpoint.done == place.done)
+        .cloned();
+    let Some(kept) = kept else {
+        lock(&CHECKPOINTS).remove(&key);
+        return Recovered::Lost(
+            went_away(state, user, conversation, app, place.path.as_deref()).await,
+        );
+    };
+    let name = &app.name;
+    let lost = if place.unkept {
+        " The person's own edits just before your step went with that page (it closed before RAST AI kept them): tell them, and look (document.inspect) before you go on."
+    } else {
+        ""
+    };
+    if page_open(state, user).await {
+        if let Some(found) = resume_in_page(state, user, conversation, app, &kept).await {
+            lock(&PLACES).insert(
+                key.clone(),
+                Place {
+                    done: place.done,
+                    ..found
+                },
+            );
+            return Recovered::InPage(match closed {
+                Some(title) => format!(
+                    "The person closed your document {title} in {name} before your step: it is open there again exactly as it was, the cursor where it was. When they closed it to stop your work, they say so in the chat: ask them when unsure.\n"
+                ),
+                None => format!(
+                    "The person's {name} window closed during your step (or their page loaded again): {name} is open on their desktop again with the document exactly as it was before the step, the cursor where it was.{lost}\n"
+                ),
+            });
+        }
+    }
+    match app_window::take_over(
+        state,
+        user,
+        conversation,
+        app,
+        &kept.resume,
+        kept.selection.as_ref(),
+    )
+    .await
+    {
+        Ok(()) => {
+            lock(&CHECKPOINTS).remove(&key);
+            watch(state, user, conversation, app);
+            Recovered::OnServer(format!(
+                "The person's browser closed during your step: the work goes on in {name}'s window on the server with the document exactly as it was before the step, the cursor where it was (it comes back into their window when they open RAST again).{lost}\n"
+            ))
+        }
+        Err(error) => Recovered::Lost(format!(
+            "This call did not run: the person's {name} window closed, and its window on the server did not start: {error}"
+        )),
+    }
+}
+
+/// Whether a page of the person's is open, or opens again within moments
+/// (they loaded it again).
+async fn page_open(state: &Agent, user: &AuthUser) -> bool {
+    let until = tokio::time::Instant::now() + RELOAD_WAIT;
+    loop {
+        if state.host.desktop_pages(user.id).await > 0 {
+            return true;
+        }
+        if tokio::time::Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Open the document a checkpoint kept in a page of the person's (anywhere
+/// the account has one), the cursor where it was: where it is then.
+async fn resume_in_page(
+    state: &Agent,
+    user: &AuthUser,
+    conversation: &str,
+    app: &HostApp,
+    kept: &Checkpoint,
+) -> Option<Place> {
+    let (method, params) = match &kept.resume {
+        Resume::Empty => ("rast.state", json!({})),
+        Resume::Blank => (
+            "rast.batch",
+            json!({
+                "calls": [
+                    {"method": "engine.execute", "params": {"command": "file.new", "params": {"template": "blank"}}},
+                    {"method": "ui.key", "params": {"key": "Escape"}},
+                ],
+                "after": {"method": "rast.state", "params": {}},
+            }),
+        ),
+        Resume::File(path) => (
+            "rast.openFile",
+            json!({"path": path, "holder": conversation}),
+        ),
+        Resume::Copy { name, bytes, path } => (
+            "rast.open",
+            json!({
+                "name": name,
+                "bytes": base64::engine::general_purpose::STANDARD.encode(bytes),
+                "path": path,
+                "unsaved": true,
+                "holder": conversation,
+            }),
+        ),
+    };
+    let Answer::Done {
+        result,
+        page,
+        window,
+    } = ask(
+        state,
+        user,
+        app,
+        &Place::default(),
+        method,
+        params,
+        OPEN_WAIT,
+    )
+    .await
+    else {
+        return None;
+    };
+    let result = if kept.resume == Resume::Blank {
+        result["after"]["result"].clone()
+    } else {
+        result
+    };
+    let place = Place {
+        page,
+        window,
+        path: result["path"].as_str().map(str::to_string),
+        front: front_of(&result),
+        ..Place::default()
+    };
+    if kept.resume != Resume::Empty {
+        settle(state, user, app, &place, kept.selection.as_ref()).await;
+    }
+    Some(place)
+}
+
+/// The person's window went away and no checkpoint has the document as it
+/// was: the work goes on with the file as last saved (or none), in a page of
+/// theirs still open or on the server. What the model hears (the call did
+/// not run).
 async fn went_away(
     state: &Agent,
     user: &AuthUser,
@@ -462,96 +996,45 @@ async fn went_away(
     path: Option<&str>,
 ) -> String {
     let key = key(conversation, &app.id);
-    lock(&PLACES).remove(&key);
-    let copy = match path {
-        Some(_) => None,
-        None => lock(&COPIES).get(&key).cloned(),
+    let name = &app.name;
+    let what = match path {
+        Some(path) => format!("{path} as last saved"),
+        None => "no document of yours (it was new and not saved)".to_string(),
     };
-    let what = match (path, &copy) {
-        (Some(path), _) => format!("{path} as last saved"),
-        (None, Some(_)) => "your new document as it was at your last step, the cursor at its end (from a copy of its text, headings and lists; pictures and set fonts may need doing again)".to_string(),
-        (None, None) => "no document of yours (it was new and not saved)".to_string(),
+    let redo = "What you did since it was last saved was only in that window: look (document.inspect) and do it again.";
+    let resume = match path {
+        Some(path) => Resume::File(path.to_string()),
+        None => Resume::Empty,
     };
-    let redo = if copy.is_some() {
-        "Look (document.inspect) and do again what is missing."
-    } else {
-        "What you did since it was last saved was only in that window: look (document.inspect) and do it again."
+    let kept = Checkpoint {
+        done: 0,
+        resume: resume.clone(),
+        selection: None,
     };
-    // A page of theirs is still open (another, or the same one loaded again).
-    if state.host.desktop_pages(user.id).await > 0 {
-        let place = Place::default();
-        let (method, params) = match (path, &copy) {
-            (Some(path), _) => (
-                "rast.openFile",
-                json!({"path": path, "holder": conversation}),
-            ),
-            (None, Some(copy)) => (
-                "rast.open",
-                json!({
-                    "name": copy.name,
-                    "bytes": base64::engine::general_purpose::STANDARD.encode(&copy.bytes),
-                    "unsaved": true,
-                    "holder": conversation,
-                }),
-            ),
-            (None, None) => ("rast.state", json!({})),
-        };
-        if let Answer::Done {
-            result,
-            page,
-            window,
-        } = ask(state, user, app, &place, method, params, OPEN_WAIT).await
-        {
-            if let Some(copy) = &copy {
-                // The document takes its own format again (the file stays
-                // out of the person's files).
-                let place = Place {
-                    page: page.clone(),
-                    window: window.clone(),
-                    ..Place::default()
-                };
-                let again = json!({
-                    "method": "engine.execute",
-                    "params": {"command": "file.saveAs", "params": {"path": copy.file}},
-                });
-                let _ = ask(state, user, app, &place, "rast.copy", again, COPY_WAIT).await;
-                if let Some((method, params)) = to_end(app) {
-                    let _ = ask(state, user, app, &place, method, params, CALL_WAIT).await;
-                }
-            }
-            lock(&PLACES).insert(
-                key,
-                Place {
-                    page,
-                    window,
-                    path: path.map(str::to_string),
-                    front: front_of(&result),
-                },
-            );
+    if page_open(state, user).await {
+        if let Some(found) = resume_in_page(state, user, conversation, app, &kept).await {
+            lock(&PLACES).insert(key, found);
             return format!(
-                "This call did not run: the person's {name} window closed (or their page loaded again). {name} is open on their desktop again with {what}. {redo}",
-                name = app.name
+                "This call did not run: the person's {name} window closed (or their page loaded again). {name} is open on their desktop again with {what}. {redo}"
             );
         }
     }
-    match app_window::take_over(state, user, conversation, app, path, copy.as_ref()).await {
+    match app_window::take_over(state, user, conversation, app, &resume, None).await {
         Ok(()) => {
             watch(state, user, conversation, app);
             format!(
-                "This call did not run: the person's {name} window closed with their page (their browser). The work goes on in {name}'s window on the server, which has {what}; it comes back to their window when they open RAST again. {redo}",
-                name = app.name
+                "This call did not run: the person's {name} window closed with their page (their browser). The work goes on in {name}'s window on the server, which has {what}; it comes back to their window when they open RAST again. {redo}"
             )
         }
         Err(error) => format!(
-            "This call did not run: the person's {} window closed with their page, and its window on the server did not start: {error}",
-            app.name
+            "This call did not run: the person's {name} window closed with their page, and its window on the server did not start: {error}"
         ),
     }
 }
 
 /// The chat's work on the server comes to the person's own window: its
-/// document opens there (unsaved, as it was) and the server's window
-/// closes. What the model hears.
+/// document opens there (unsaved, as it was, the cursor where it was) and
+/// the server's window closes. What the model hears.
 async fn come_back(
     state: &Agent,
     user: &AuthUser,
@@ -563,85 +1046,45 @@ async fn come_back(
         Some(Err(error)) => return Err(error),
         None => return Err(format!("{}'s window on the server is working", app.name)),
     };
-    let holder = conversation;
-    let (method, params, what) = match (&handover.bytes, &handover.path) {
-        (Some(bytes), _) if bytes.len() > MAX_MOVE => {
-            return Err("the document is larger than 32 MB".into())
-        }
+    if handover
+        .bytes
+        .as_ref()
+        .is_some_and(|bytes| bytes.len() > MAX_MOVE)
+    {
+        return Err("the document is larger than 32 MB".into());
+    }
+    let (resume, what) = match (&handover.bytes, &handover.path) {
         (Some(bytes), path) => (
-            "rast.open",
-            json!({
-                "name": handover.name,
-                "bytes": base64::engine::general_purpose::STANDARD.encode(bytes),
-                "path": path,
-                "unsaved": true,
-                "holder": holder,
-            }),
+            Resume::Copy {
+                name: handover.name.clone(),
+                bytes: bytes.clone(),
+                path: path.clone(),
+            },
             format!(
-                "your document as it was ({}, not saved yet{})",
-                handover.name,
-                if to_end(app).is_some() {
-                    "; the cursor at its end"
-                } else {
-                    ""
-                }
+                "your document exactly as it was ({}, not saved yet), the cursor where it was",
+                handover.name
             ),
         ),
-        (None, Some(path)) => (
-            "rast.openFile",
-            json!({"path": path, "holder": holder}),
-            format!("{path} as saved"),
-        ),
-        (None, None) => (
-            "rast.state",
-            json!({}),
-            "no document of yours yet".to_string(),
-        ),
+        (None, Some(path)) => (Resume::File(path.clone()), format!("{path} as saved")),
+        (None, None) if handover.blank => (Resume::Blank, "your new document (blank)".to_string()),
+        (None, None) => (Resume::Empty, "no document of yours yet".to_string()),
     };
-    let answer = ask(
-        state,
-        user,
-        app,
-        &Place::default(),
-        method,
-        params,
-        OPEN_WAIT,
-    )
-    .await;
-    let Answer::Done {
-        result,
-        page,
-        window,
-    } = answer
-    else {
+    let kept = Checkpoint {
+        done: 0,
+        resume,
+        selection: handover.selection.clone(),
+    };
+    let Some(place) = resume_in_page(state, user, conversation, app, &kept).await else {
         return Err(format!(
             "{}'s window on their desktop did not take it",
             app.name
         ));
     };
-    lock(&PLACES).insert(
-        key(conversation, &app.id),
-        Place {
-            page,
-            window,
-            path: handover.path.clone(),
-            front: front_of(&result),
-        },
-    );
+    let key = key(conversation, &app.id);
+    lock(&PLACES).insert(key.clone(), place);
+    // What moved is a checkpoint as it is.
+    lock(&CHECKPOINTS).insert(key, kept);
     app_window::close_app(conversation, &app.id).await;
-    lock(&COPIES).remove(&key(conversation, &app.id));
-    if handover.bytes.is_some() {
-        let place = lock(&PLACES)
-            .get(&key(conversation, &app.id))
-            .cloned()
-            .unwrap_or_default();
-        if let Some((method, params)) = to_end(app) {
-            let _ = ask(state, user, app, &place, method, params, CALL_WAIT).await;
-        }
-    }
-    if handover.path.is_none() {
-        keep_copy(state, user, app, &key(conversation, &app.id), &result).await;
-    }
     Ok(format!(
         "The work in {name} moved to the person's own {name} window on their desktop (their RAST is open again): it has {what}. It goes on there; they see each step and can edit in it too.\n",
         name = app.name
@@ -671,6 +1114,10 @@ fn watch(state: &Agent, user: &AuthUser, conversation: &str, app: &HostApp) {
             // A call runs: it brings the work back itself.
             let turn = turn(&key);
             let Ok(_turn) = turn.try_lock() else {
+                continue;
+            };
+            let desk = desk(user.id, &app.id);
+            let Ok(_desk) = desk.try_lock() else {
                 continue;
             };
             match come_back(&state, &user, &conversation, &app).await {
@@ -706,9 +1153,12 @@ pub async fn open(
     let key = key(conversation, &app.id);
     let turn = turn(&key);
     let _turn = turn.lock().await;
+    let desk = desk(user.id, &app.id);
+    let at_desk = desk.lock().await;
     let mut notes = take_note(&key);
     if page_of(&key).is_none() {
         if state.host.desktop_pages(user.id).await == 0 {
+            drop(at_desk);
             let answer = app_window::open(state, user, conversation, app, path).await;
             watch(state, user, conversation, app);
             return Some(answer.map(|text| format!("{notes}{text}")));
@@ -743,19 +1193,23 @@ pub async fn open(
                         window,
                         path: open.clone().or(path.map(str::to_string)),
                         front: front_of(&result),
+                        done: place.done,
+                        unkept: false,
                     },
                 );
+                let _ = checkpoint(state, user, app, &key, &result).await;
                 let what = match (path, open) {
                     (Some(path), _) => format!("has {path} open"),
                     (None, Some(open)) => format!("is open with {open}"),
                     (None, None) => "is open".to_string(),
                 };
                 return Some(Ok(format!(
-                    "{notes}{name} {what} in the person's own {name} window on their desktop: work in it with use_app (they see each step and can edit in it too; your next step waits until they pause). Run its save command to write the file back (Save As and exports go beside the open file, Home for a new one).",
+                    "{notes}{name} {what} in the person's own {name} window on their desktop: work in it with use_app (they see each step and can edit in it too; your next step waits until they pause). Run its save command to write the file back (Save As with a path such as /Docs/Report.docx saves there; without a folder, beside the open file, Home for a new one).",
                     name = app.name
                 )));
             }
             Answer::NoPage if !had_page => {
+                drop(at_desk);
                 let answer = app_window::open(state, user, conversation, app, path).await;
                 watch(state, user, conversation, app);
                 return Some(answer.map(|text| format!("{notes}{text}")));
@@ -768,6 +1222,7 @@ pub async fn open(
             Answer::Failed(error) => return Some(Err(format!("{notes}{}: {error}", app.name))),
         }
     }
+    drop(at_desk);
     let answer = app_window::open(state, user, conversation, app, path).await;
     watch(state, user, conversation, app);
     Some(answer.map(|text| format!("{notes}{text}")))
@@ -829,18 +1284,79 @@ mod tests {
     }
 
     #[test]
-    fn wordcraft_copies_a_new_document_as_markdown() {
-        let (params, file) = copy_method(&app("web", true), "Plan: Q3/Q4?").unwrap();
-        assert_eq!(params["method"], "engine.execute");
-        assert_eq!(params["params"]["command"], "file.saveAs");
-        assert_eq!(params["params"]["params"]["path"], "Plan Q3Q4.md");
-        assert_eq!(file, "Plan Q3Q4.docx");
-        let (params, file) = copy_method(&app("web", true), "  ").unwrap();
-        assert_eq!(params["params"]["params"]["path"], "Document.md");
-        assert_eq!(file, "Document.docx");
+    fn wordcraft_keeps_checkpoints_with_its_own_save() {
+        let method = snapshot_method(&app("web", true)).unwrap();
+        assert_eq!(method["method"], "engine.execute");
+        assert_eq!(method["params"]["command"], "file.save");
         let mut pdf = app("web", true);
         pdf.id = "pdfcraft".into();
-        assert!(copy_method(&pdf, "Scan").is_none());
+        assert!(snapshot_method(&pdf).is_none());
+    }
+
+    #[test]
+    fn a_blank_document_is_told_from_one_with_words() {
+        let blocks = |blocks: Value| json!({ "blocks": blocks });
+        assert!(blank(&blocks(
+            json!([{"index": 0, "len": 0, "type": "paragraph"}])
+        )));
+        assert!(!blank(&blocks(
+            json!([{"index": 0, "len": 9, "type": "paragraph"}])
+        )));
+        assert!(!blank(&blocks(json!([
+            {"index": 0, "len": 0, "type": "paragraph"},
+            {"index": 1, "len": 0, "type": "paragraph"},
+        ]))));
+        assert!(!blank(&blocks(
+            json!([{"index": 0, "len": 0, "type": "table"}])
+        )));
+        assert!(!blank(&json!({"selection": {}})));
+    }
+
+    #[test]
+    fn a_checkpoint_leaves_the_document_unsaved_and_its_undo_steps_as_they_were() {
+        let calls = still_unsaved();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0]["params"]["command"], "file.properties");
+        assert!(calls[0]["params"]["params"]["custom"]["RAST AI checkpoint"].is_string());
+        assert_eq!(calls[1]["params"]["command"], "edit.undoHistory");
+        assert_eq!(calls[2]["params"]["command"], "edit.undo");
+        assert_eq!(
+            calls[2]["when"],
+            json!({"call": 1, "path": "undo.0", "equals": "Properties"})
+        );
+    }
+
+    #[test]
+    fn calls_at_points_of_a_window_do_not_run_again() {
+        let step = |method: &str| (method.to_string(), json!({}));
+        assert!(replayable(&[
+            step("engine.execute"),
+            step("ui.key"),
+            step("ui.text"),
+            step("document.inspect"),
+            step("ui.screenshot"),
+        ]));
+        assert!(!replayable(&[step("engine.execute"), step("ui.click")]));
+        assert!(!replayable(&[step("ui.drag")]));
+        assert!(!replayable(&[step("ui.scroll")]));
+    }
+
+    #[test]
+    fn a_chats_own_document_comes_to_the_front() {
+        let word = app("web", true);
+        assert_eq!(
+            switch_method(&word, &json!(7)),
+            Some(json!({
+                "method": "engine.execute",
+                "params": {"command": "view.switchWindows", "params": {"id": 7}},
+            }))
+        );
+        assert_eq!(switch_method(&word, &Value::Null), None);
+        let pdf = HostApp {
+            id: "pdfcraft".into(),
+            ..app("web", true)
+        };
+        assert_eq!(switch_method(&pdf, &json!(7)), None);
     }
 
     #[test]
@@ -861,6 +1377,14 @@ mod tests {
                 ..Place::default()
             },
         );
+        lock(&CHECKPOINTS).insert(
+            key.clone(),
+            Checkpoint {
+                done: 0,
+                resume: Resume::Empty,
+                selection: None,
+            },
+        );
         assert!(placed("chat-desk-test", "wordcraft"));
         assert_eq!(
             document("chat-desk-test", "wordcraft").as_deref(),
@@ -869,5 +1393,6 @@ mod tests {
         assert!(!placed("chat-desk-test", "pdfcraft"));
         forget("chat-desk-test");
         assert!(!placed("chat-desk-test", "wordcraft"));
+        assert!(!lock(&CHECKPOINTS).contains_key(&key));
     }
 }
