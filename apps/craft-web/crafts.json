@@ -7,18 +7,6 @@
   },
   "apps": [
     {
-      "package": "photocraft",
-      "name": "PhotoCraft",
-      "version": "0.23.1",
-      "repo": "photocraft",
-      "summary": "Photo editor with layers, masks and filters.",
-      "homepage": "https://getartcraft.com/apps/photocraft",
-      "defaultSize": {
-        "w": 1280,
-        "h": 820
-      }
-    },
-    {
       "package": "pdfcraft",
       "name": "PdfCraft",
       "version": "0.23.2",
@@ -33,23 +21,6 @@
       "commands": true,
       "opens": [
         ".pdf"
-      ]
-    },
-    {
-      "package": "filmcraft",
-      "name": "FilmCraft",
-      "version": "0.21.0",
-      "repo": "filmcraft",
-      "summary": "Nonlinear video editor.",
-      "homepage": "https://getartcraft.com/apps/filmcraft",
-      "defaultSize": {
-        "w": 1280,
-        "h": 820
-      },
-      "files": true,
-      "commands": true,
-      "opens": [
-        ".fcproj"
       ]
     },
     {
@@ -73,6 +44,37 @@
         ".rtf",
         ".md",
         ".tex"
+      ]
+    }
+  ],
+  "paused": [
+    {
+      "package": "photocraft",
+      "name": "PhotoCraft",
+      "version": "0.23.1",
+      "repo": "photocraft",
+      "summary": "Photo editor with layers, masks and filters.",
+      "homepage": "https://getartcraft.com/apps/photocraft",
+      "defaultSize": {
+        "w": 1280,
+        "h": 820
+      }
+    },
+    {
+      "package": "filmcraft",
+      "name": "FilmCraft",
+      "version": "0.21.0",
+      "repo": "filmcraft",
+      "summary": "Nonlinear video editor.",
+      "homepage": "https://getartcraft.com/apps/filmcraft",
+      "defaultSize": {
+        "w": 1280,
+        "h": 820
+      },
+      "files": true,
+      "commands": true,
+      "opens": [
+        ".fcproj"
       ]
     },
     {

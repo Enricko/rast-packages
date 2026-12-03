@@ -39,11 +39,11 @@ class NewerVersion(unittest.TestCase):
 class WithVersions(unittest.TestCase):
     def test_only_the_versions_change(self):
         text = (Path(package.HERE) / "crafts.json").read_text()
-        changed = package.with_versions(text, {"filmcraft": "9.9.9"})
+        changed = package.with_versions(text, {"wordcraft": "9.9.9"})
         before, after = json.loads(text), json.loads(changed)
-        film = next(a for a in after["apps"] if a["package"] == "filmcraft")
+        film = next(a for a in after["apps"] if a["package"] == "wordcraft")
         self.assertEqual(film["version"], "9.9.9")
-        film["version"] = next(a for a in before["apps"] if a["package"] == "filmcraft")["version"]
+        film["version"] = next(a for a in before["apps"] if a["package"] == "wordcraft")["version"]
         self.assertEqual(after, before)
         self.assertEqual(len(changed.splitlines()), len(text.splitlines()), "same layout")
 

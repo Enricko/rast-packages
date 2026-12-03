@@ -7,6 +7,13 @@ Anything — publish web builds (WebAssembly) with each release. Each one is
 its own App Center package here, so an administrator installs only the ones
 they want and each updates on its own.
 
+App Center offers **PdfCraft and WordCraft** for now (since 2026-12-03, the
+owner's choice: these two first). The others wait in `crafts.json`'s
+`paused` list with their last packaged versions; their releases stay on
+GitHub. To offer one again, move it back to `apps`, put its catalog entry
+back (`package.py catalog-entries <min RAST>` prints it) and run the
+catalog workflow.
+
 RAST shows the app's `web/index.html` as a web page window: a frame sandboxed
 in an origin of its own, which reaches nothing of RAST (no session, no API)
 and keeps no storage between visits.
@@ -26,7 +33,7 @@ script answers the browser's file picker and downloads with RAST's own.
 
 | File | What it is |
 |---|---|
-| `crafts.json` | The apps: package id, name, upstream repository, the version packaged, and what its build carries (`files`, `opens`, `commands`) |
+| `crafts.json` | The apps App Center offers (`apps`) and the ones waiting (`paused`): package id, name, upstream repository, the version packaged, and what its build carries (`files`, `opens`, `commands`) |
 | `artcraft-release-signing-key.asc` | ArtCraft's release signing key, pinned (fingerprint in `crafts.json`) |
 | `artcraft-launcher-catalog.pub.pem` | The Ed25519 key ArtCraft's launcher verifies getartcraft.com's catalog with (from storytold/craft-launcher), pinned |
 | `watch.py` | Starts the craft-upstream workflow when ArtCraft publishes (run every few minutes by a timer on the maintainer's server) |
