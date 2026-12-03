@@ -566,7 +566,7 @@
     },
     "photocraft": {
       "name": "PhotoCraft",
-      "description": "Photo editor with layers, masks and filters. ArtCraft's PhotoCraft (open source, Apache-2.0), its web version in a sandboxed window: open files from your device and save them as downloads. Packaged from upstream's signed release by this repository's craft-web workflow.",
+      "description": "Photo editor with layers, masks and filters. ArtCraft's PhotoCraft (open source, Apache-2.0), its web version in a sandboxed window: its Open and Save use your RAST files. Packaged from upstream's signed release by this repository's craft-web workflow.",
       "homepage": "https://getartcraft.com/apps/photocraft",
       "license": "Apache-2.0",
       "icon": "icons/photocraft.png",
@@ -741,7 +741,7 @@
     },
     "vectorcraft": {
       "name": "VectorCraft",
-      "description": "Vector illustration and graphics. ArtCraft's VectorCraft (open source, Apache-2.0), its web version in a sandboxed window: open files from your device and save them as downloads; RAST AI can work in it. Packaged from upstream's signed release by this repository's craft-web workflow.",
+      "description": "Vector illustration and graphics. ArtCraft's VectorCraft (open source, Apache-2.0), its web version in a sandboxed window: its Open and Save use your RAST files, and RAST AI can work in it. Packaged from upstream's signed release by this repository's craft-web workflow.",
       "homepage": "https://getartcraft.com/apps/vectorcraft",
       "license": "Apache-2.0",
       "icon": "icons/vectorcraft.png",
@@ -773,7 +773,7 @@
     },
     "effectcraft": {
       "name": "EffectCraft",
-      "description": "Motion graphics and compositing. ArtCraft's EffectCraft (open source, Apache-2.0), its web version in a sandboxed window: open files from your device and save them as downloads. Packaged from upstream's signed release by this repository's craft-web workflow.",
+      "description": "Motion graphics and compositing. ArtCraft's EffectCraft (open source, Apache-2.0), its web version in a sandboxed window: its Open and Save use your RAST files. Packaged from upstream's signed release by this repository's craft-web workflow.",
       "homepage": "https://getartcraft.com/apps/effectcraft",
       "license": "Apache-2.0",
       "icon": "icons/effectcraft.png",
@@ -912,7 +912,7 @@
     },
     "designcraft": {
       "name": "DesignCraft",
-      "description": "Page and layout design. ArtCraft's DesignCraft (open source, Apache-2.0), its web version in a sandboxed window: open files from your device and save them as downloads. Packaged from upstream's signed release by this repository's craft-web workflow.",
+      "description": "Page and layout design. ArtCraft's DesignCraft (open source, Apache-2.0), its web version in a sandboxed window: its Open and Save use your RAST files. Packaged from upstream's signed release by this repository's craft-web workflow.",
       "homepage": "https://getartcraft.com/apps/designcraft",
       "license": "Apache-2.0",
       "icon": "icons/designcraft.png",
@@ -982,7 +982,7 @@
     },
     "soundcraft": {
       "name": "SoundCraft",
-      "description": "Digital audio workstation for recording and mixing. ArtCraft's SoundCraft (open source, Apache-2.0), its web version in a sandboxed window: open files from your device and save them as downloads. Packaged from upstream's signed release by this repository's craft-web workflow.",
+      "description": "Digital audio workstation for recording and mixing. ArtCraft's SoundCraft (open source, Apache-2.0), its web version in a sandboxed window: its Open and Save use your RAST files. Packaged from upstream's signed release by this repository's craft-web workflow.",
       "homepage": "https://getartcraft.com/apps/soundcraft",
       "license": "Apache-2.0",
       "icon": "icons/soundcraft.png",
@@ -1014,7 +1014,7 @@
     },
     "texturecraft": {
       "name": "TextureCraft",
-      "description": "3D texture painting. ArtCraft's TextureCraft (open source, Apache-2.0), its web version in a sandboxed window: open files from your device and save them as downloads. Packaged from upstream's signed release by this repository's craft-web workflow.",
+      "description": "3D texture painting. ArtCraft's TextureCraft (open source, Apache-2.0), its web version in a sandboxed window: its Open and Save use your RAST files. Packaged from upstream's signed release by this repository's craft-web workflow.",
       "homepage": "https://getartcraft.com/apps/texturecraft",
       "license": "Apache-2.0",
       "icon": "icons/texturecraft.png",
@@ -1046,7 +1046,7 @@
     },
     "materialcraft": {
       "name": "MaterialCraft",
-      "description": "Node-based material designer for tileable textures. ArtCraft's MaterialCraft (open source, Apache-2.0), its web version in a sandboxed window: open files from your device and save them as downloads. Packaged from upstream's signed release by this repository's craft-web workflow.",
+      "description": "Node-based material designer for tileable textures. ArtCraft's MaterialCraft (open source, Apache-2.0), its web version in a sandboxed window: its Open and Save use your RAST files. Packaged from upstream's signed release by this repository's craft-web workflow.",
       "homepage": "https://getartcraft.com/apps/materialcraft",
       "license": "Apache-2.0",
       "icon": "icons/materialcraft.png",
@@ -1078,7 +1078,7 @@
     },
     "craft-anything": {
       "name": "Craft Anything",
-      "description": "Drop a file to learn what it is, what it runs on and what made it. ArtCraft's Craft Anything (open source, Apache-2.0), its web version in a sandboxed window: open files from your device and save them as downloads. Packaged from upstream's signed release by this repository's craft-web workflow.",
+      "description": "Drop a file to learn what it is, what it runs on and what made it. ArtCraft's Craft Anything (open source, Apache-2.0), its web version in a sandboxed window: its Open and Save use your RAST files. Packaged from upstream's signed release by this repository's craft-web workflow.",
       "homepage": "https://github.com/storytold/craft-anything",
       "license": "Apache-2.0",
       "icon": "icons/craft-anything.png",

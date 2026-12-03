@@ -395,8 +395,8 @@ def what_it_does(app: dict) -> str:
     if app.get("files"):
         return "it opens and saves files in your RAST files"
     if app.get("commands"):
-        return "open files from your device and save them as downloads; RAST AI can work in it"
-    return "open files from your device and save them as downloads"
+        return "its Open and Save use your RAST files, and RAST AI can work in it"
+    return "its Open and Save use your RAST files"
 
 
 # The RAST release whose web page windows carry the bridge: an app with
@@ -490,7 +490,7 @@ def tell(config: dict, report_path: Path, run_url: str) -> None:
             f"The craft-upstream workflow held {item['name']} {item['to']} "
             f"(https://github.com/{owner}/{repo}/releases/tag/v{item['to']}) out of App Center: "
             f"{item['reason']}.\n\nApp Center keeps offering {item['from']}. The workflow tries "
-            f"again every hour, and closes this issue once a version of {item['name']} passes.\n\n"
+            f"again every few hours and with each new release, and closes this issue once a version of {item['name']} passes.\n\n"
             f"Run: {run_url}\n\n<details><summary>Smoke test</summary>\n\n```\n{log}\n```\n</details>\n"
         )
         run(["gh", "issue", "create", "--title", title, "--body", body])

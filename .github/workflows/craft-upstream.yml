@@ -1,8 +1,10 @@
 name: Craft upstream releases
 
-# ArtCraft releases its Craft apps often. Every hour this looks at each app's
-# latest stable upstream release (the repositories apps/craft-web/crafts.json
-# names; nightlies are left out). A newer one is downloaded and verified as
+# ArtCraft releases its Craft apps often. This looks at each app's latest
+# stable upstream release (the repositories apps/craft-web/crafts.json names;
+# nightlies are left out). apps/craft-web/watch.py, on a timer on the
+# maintainer's server, starts it minutes after ArtCraft publishes; the hourly
+# schedule is the fallback (GitHub runs only some of it). A newer one is downloaded and verified as
 # the craft-web workflow does (ArtCraft's signed SHA256SUMS.txt, GitHub's
 # digest), then run as RAST shows it, in headless Chrome with RAST's own page
 # scripts (apps/craft-web/smoke.mjs): it must start, and still take RAST
@@ -10,7 +12,7 @@ name: Craft upstream releases
 #
 # The versions that pass are set in crafts.json on main, released by the
 # craft-web workflow (called with that commit) and listed by the catalog
-# workflow, so App Center offers the update within the hour. A version that
+# workflow, so App Center offers the update minutes after. A version that
 # fails is held: App Center keeps the version before it, and an issue says
 # why (one per version; closed once a later run releases the app).
 
