@@ -31,6 +31,12 @@ to people is also in `ui/whats-new.ts`, shown once per version.
   they were (with RAST host API 11). A chat card's
   **Show** brings the app's window forward. With an older RAST (host API 9
   or before) the app works on the server with its live window as before.
+- **A calm chat list with many chats**: the sidebar holds the chats of the
+  last 7 days and the pinned ones; **Show older chats** at its end brings
+  older ones 50 at a time, and the search finds every chat, its words
+  included (`GET /api/ai/conversations?recentDays=7` answers `older` and
+  `since`; `?before=<ms>` pages older chats, `more`). The list reads only
+  its own chats' subagents.
 - **Several chats in one WordCraft**: chats take turns in your WordCraft
   window, one step at a time, and each writes in its own document. When
   another document is in front (another chat's, or yours), the chat's own

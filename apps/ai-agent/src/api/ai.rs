@@ -548,6 +548,13 @@ async fn my_usage(State(state): State<Agent>, user: AuthUser) -> AppResult<Json<
 struct ListQuery {
     q: Option<String>,
     limit: Option<i64>,
+    /// Only the chats with a message in this many days, and the pinned
+    /// ones (the answer counts the rest: `older`); a search finds them all.
+    #[serde(rename = "recentDays")]
+    recent_days: Option<i64>,
+    /// Older chats a page at a time: those last changed before this time
+    /// (ms), newest first, not pinned (the answer says when `more` wait).
+    before: Option<i64>,
     #[serde(rename = "userId")]
     user_id: Option<i64>,
     /// A group's space (none: the account's own chats).
@@ -555,22 +562,85 @@ struct ListQuery {
     group_id: Option<i64>,
 }
 
+/// The chats an account keeps in view: those of the last week (older ones
+/// are a search, or a page of older chats, away).
+const RECENT_DAYS_MAX: i64 = 365;
+
 /// GET /api/ai/conversations — the account's own, newest first.
 /// Searches both titles and message contents when `q` is given; returns
 /// top-level conversations with live subagent/background job summaries.
+/// `recentDays` keeps the list to the chats of those days and the pinned
+/// ones (`since`: from when, ms; `older`: how many more there are),
+/// `before` pages through the older ones (`more`: another page waits).
 async fn list_conversations(
     State(state): State<Agent>,
     user: AuthUser,
     Query(query): Query<ListQuery>,
 ) -> AppResult<Json<Value>> {
-    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+    let recent_days = query.recent_days.map(|days| days.clamp(1, RECENT_DAYS_MAX));
+    let limit = query
+        .limit
+        .unwrap_or(if recent_days.is_some() { 500 } else { 200 })
+        .clamp(1, 500);
     // The account's own chats, or a space of one of its groups.
     let group = space_for(&state, &user, query.group_id)
         .await?
         .map_or(0, |space| space.group_id);
     let q_trimmed = query.q.as_deref().unwrap_or("").trim();
     let pattern = format!("%{q_trimmed}%");
-    let rows = if q_trimmed.is_empty() {
+    // `recentDays`: from when the list holds every chat, and how many older ones wait.
+    let mut older: Option<(i64, i64)> = None;
+    let mut more: Option<bool> = None;
+    let rows = if q_trimmed.is_empty() && query.before.is_some() {
+        let before = query.before.unwrap_or(0);
+        let mut rows = sqlx::query(
+            "SELECT c.*, (SELECT status FROM ai_messages m WHERE m.conversation_id = c.id
+                          ORDER BY m.id DESC LIMIT 1) AS last_status
+             FROM ai_conversations c
+             WHERE (CASE WHEN ? > 0 THEN c.group_id = ? ELSE c.user_id = ? AND c.group_id IS NULL END) AND c.parent_id IS NULL
+               AND c.pinned_at IS NULL AND c.updated_at < ?
+             ORDER BY c.updated_at DESC LIMIT ?",
+        )
+        .bind(group)
+        .bind(group)
+        .bind(user.id)
+        .bind(before)
+        .bind(limit + 1)
+        .fetch_all(&state.db)
+        .await?;
+        more = Some(rows.len() as i64 > limit);
+        rows.truncate(limit as usize);
+        rows
+    } else if let (true, Some(days)) = (q_trimmed.is_empty(), recent_days) {
+        let since = chrono::Utc::now().timestamp_millis() - days * 24 * 60 * 60 * 1000;
+        let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM ai_conversations c
+                 WHERE (CASE WHEN ? > 0 THEN c.group_id = ? ELSE c.user_id = ? AND c.group_id IS NULL END) AND c.parent_id IS NULL
+                   AND c.pinned_at IS NULL AND c.updated_at < ?",
+            )
+            .bind(group)
+            .bind(group)
+            .bind(user.id)
+            .bind(since)
+            .fetch_one(&state.db)
+            .await?;
+        older = Some((since, count));
+        sqlx::query(
+            "SELECT c.*, (SELECT status FROM ai_messages m WHERE m.conversation_id = c.id
+                          ORDER BY m.id DESC LIMIT 1) AS last_status
+             FROM ai_conversations c
+             WHERE (CASE WHEN ? > 0 THEN c.group_id = ? ELSE c.user_id = ? AND c.group_id IS NULL END) AND c.parent_id IS NULL
+               AND (c.updated_at >= ? OR c.pinned_at IS NOT NULL)
+             ORDER BY c.pinned_at IS NULL, c.updated_at DESC LIMIT ?",
+        )
+        .bind(group)
+        .bind(group)
+        .bind(user.id)
+        .bind(since)
+        .bind(limit)
+        .fetch_all(&state.db)
+        .await?
+    } else if q_trimmed.is_empty() {
         sqlx::query(
             "SELECT c.*, (SELECT status FROM ai_messages m WHERE m.conversation_id = c.id
                           ORDER BY m.id DESC LIMIT 1) AS last_status
@@ -616,18 +686,20 @@ async fn list_conversations(
         .await?
     };
 
-    // Fetch all direct subagents for this user so we can nest summaries in one pass.
+    // The listed chats' direct subagents, to nest their summaries in one pass.
+    let listed: Vec<String> = rows.iter().map(|row| row.get::<String, _>("id")).collect();
     let child_rows = sqlx::query(
         "SELECT c.*, (SELECT status FROM ai_messages m WHERE m.conversation_id = c.id
                       ORDER BY m.id DESC LIMIT 1) AS last_status
          FROM ai_conversations c
          WHERE (CASE WHEN ? > 0 THEN c.group_id = ? ELSE c.user_id = ? AND c.group_id IS NULL END)
-           AND c.parent_id IS NOT NULL
+           AND c.parent_id IN (SELECT value FROM json_each(?))
          ORDER BY c.created_at ASC",
     )
     .bind(group)
     .bind(group)
     .bind(user.id)
+    .bind(serde_json::to_string(&listed).unwrap_or_else(|_| "[]".into()))
     .fetch_all(&state.db)
     .await?;
 
@@ -673,7 +745,15 @@ async fn list_conversations(
         v["subagents"] = json!(sub_items);
         items.push(v);
     }
-    Ok(Json(json!({ "items": items })))
+    let mut answer = json!({ "items": items });
+    if let Some((since, count)) = older {
+        answer["since"] = json!(since);
+        answer["older"] = json!(count);
+    }
+    if let Some(more) = more {
+        answer["more"] = json!(more);
+    }
+    Ok(Json(answer))
 }
 
 #[derive(Debug, Deserialize)]

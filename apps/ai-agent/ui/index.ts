@@ -122,6 +122,10 @@ interface Params {
 
 /** The longest text another app may put in the message box. */
 const MAX_ASK = 20_000;
+/** The sidebar holds the chats of this many days (and the pinned ones); a search finds every chat. */
+const RECENT_DAYS = 7;
+/** Older chats come this many at a time. */
+const OLDER_PAGE = 50;
 
 /** A tab of the panel, as the window keeps it: an artifact (`a`), a path
  * in the person's files (`p`), a web address (`u`) or a file sent in the
@@ -218,6 +222,13 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   let disposed = false;
   let options: Options | null = null;
   let conversations: Conversation[] = [];
+  /** Older chats the person asked to see (Show older chats), oldest last. */
+  let olderChats: Conversation[] = [];
+  /** How many older chats the list keeps out of view, from when it holds every chat, and whether more wait. */
+  let olderCount = 0;
+  let olderSince = 0;
+  let olderMore = false;
+  let loadingOlder = false;
   let current: ConversationDetail | null = null;
   let loadToken = 0;
   let settings: SettingsView | null = null;
@@ -1243,14 +1254,20 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   async function loadList(q?: string): Promise<void> {
     const query = (q ?? search.value).trim();
     const params = new URLSearchParams();
+    // A search finds every chat; the list holds the last days' and the pinned ones.
     if (query) params.set("q", query);
+    else params.set("recentDays", String(RECENT_DAYS));
     if (shownSpace) params.set("groupId", String(shownSpace));
-    const url = params.toString() ? `/api/ai/conversations?${params}` : "/api/ai/conversations";
     const space = shownSpace;
     try {
-      const body = await ctx.api.get<{ items: Conversation[] }>(url);
+      const body = await ctx.api.get<{ items: Conversation[]; older?: number; since?: number }>(`/api/ai/conversations?${params}`);
       if (space !== shownSpace) return;
       conversations = body.items;
+      if (!query) {
+        olderCount = body.older ?? 0;
+        olderSince = body.since ?? 0;
+        if (!olderChats.length) olderMore = olderCount > 0;
+      }
     } catch (error) {
       // The group's space is gone (its shared workspace was turned off, or
       // the account left the group): back to the account's own chats.
@@ -1288,11 +1305,64 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   function enterSpace(id: number | null): void {
     const moved = id !== shownSpace;
     showSpace(id);
-    if (moved) conversations = [];
+    if (moved) {
+      conversations = [];
+      olderChats = [];
+      olderCount = 0;
+      olderMore = false;
+    }
     if (!current || (current.conversation.groupId ?? null) !== id) openNew();
     drawWorkspace();
     void loadList();
   }
+  /** The next page of older chats, below the last days'. */
+  async function loadOlder(): Promise<void> {
+    if (loadingOlder) return;
+    loadingOlder = true;
+    const space = shownSpace;
+    const before = olderChats.length ? Math.min(...olderChats.map((chat) => chat.updatedAt)) : olderSince || Date.now();
+    const params = new URLSearchParams({ before: String(before), limit: String(OLDER_PAGE) });
+    if (shownSpace) params.set("groupId", String(shownSpace));
+    try {
+      const body = await ctx.api.get<{ items: Conversation[]; more?: boolean }>(`/api/ai/conversations?${params}`);
+      if (space !== shownSpace) return;
+      const known = new Set(olderChats.map((chat) => chat.id));
+      olderChats = [...olderChats, ...body.items.filter((chat) => !known.has(chat.id))];
+      olderMore = body.more === true;
+    } catch (error) {
+      ctx.toast.error(errorMessage(error));
+    } finally {
+      loadingOlder = false;
+    }
+    renderList();
+  }
+
+  /** The chats the list shows: the last days' and pinned ones, then the older ones asked for. */
+  function shownChats(): Conversation[] {
+    if (search.value.trim()) return conversations;
+    const recent = new Set(conversations.map((chat) => chat.id));
+    return [...conversations, ...olderChats.filter((chat) => !recent.has(chat.id))];
+  }
+
+  /** At the list's end: the older chats, a page at a time (a search finds them too). */
+  function olderButton(): HTMLElement | null {
+    if (search.value.trim() || chatFilter !== "all" || !olderMore) return null;
+    const left = Math.max(0, olderCount - olderChats.length);
+    return h(
+      "button",
+      {
+        class: "ai-list-more",
+        type: "button",
+        disabled: loadingOlder,
+        title: `Chats older than ${RECENT_DAYS} days: search finds them too`,
+        onClick: () => void loadOlder(),
+      },
+      iconSvg("chevronDown", 12),
+      h("span", {}, olderChats.length ? "Show more" : "Show older chats"),
+      left ? h("span", { class: "ai-list-more-count" }, String(left)) : null,
+    );
+  }
+
   const searchRefresh = debounceTask(() => {
     if (sideMode === "artifacts") void artifactsHub.load(search.value);
     else void loadList(search.value);
@@ -1661,6 +1731,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     try {
       await ctx.api.del(`/api/ai/conversations/${encodeURIComponent(conversation.id)}`);
       conversations = conversations.filter((c) => c.id !== conversation.id);
+      olderChats = olderChats.filter((c) => c.id !== conversation.id);
       if (current?.conversation.id === conversation.id) openNew();
       else renderList();
     } catch (error) {
@@ -1751,7 +1822,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
 
   function renderList(): void {
     const query = search.value.trim().toLowerCase();
-    const items = conversations.filter((c) => {
+    const items = shownChats().filter((c) => {
       if (c.parentId) return false;
       if ((c.groupId ?? null) !== shownSpace) return false;
       if (!shownSpace && shownWorkspace && c.workspaceId !== shownWorkspace) return false;
@@ -1775,6 +1846,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
           { class: "ai-list-empty small muted" },
           query
             ? "No chats match."
+            : chatFilter === "all" && olderMore
+              ? `Your chats of the last ${RECENT_DAYS} days show here. Search finds every chat.`
             : chatFilter === "running"
               ? "No active chats or background agents."
               : chatFilter === "pinned"
@@ -1786,6 +1859,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
                     : "No chats yet.",
         ),
       );
+      const more = olderButton();
+      if (more) list.appendChild(more);
       return;
     }
     for (const group of groupByDay(items)) {
@@ -1917,6 +1992,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
         }
       }
     }
+    const more = olderButton();
+    if (more) list.appendChild(more);
   }
 
   function showWorkspace(id: string | null): void {
@@ -3219,6 +3296,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     realtime.on<ConversationEvent>("ai.conversation", (event) => {
       if (event.deleted) {
         conversations = conversations.filter((c) => c.id !== event.conversation.id);
+        olderChats = olderChats.filter((c) => c.id !== event.conversation.id);
         renderList();
         if (current?.conversation.id === event.conversation.id) openNew();
         return;

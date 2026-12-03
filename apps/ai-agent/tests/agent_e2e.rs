@@ -2143,6 +2143,64 @@ async fn ai_agent_files_go_with_messages() {
         )
         .await;
     assert!(body["conversation"]["pinnedAt"].is_null(), "{body}");
+
+    // The sidebar keeps a week in view: an older chat waits behind `older`,
+    // and a page of older chats has it; pinned, it stays in view.
+    let ten_days_ago = chrono::Utc::now().timestamp_millis() - 10 * 24 * 60 * 60 * 1000;
+    sqlx::query("UPDATE ai_conversations SET updated_at = ? WHERE id = ?")
+        .bind(ten_days_ago)
+        .bind(&conversation)
+        .execute(&server.agent.db)
+        .await
+        .unwrap();
+    let (_, _, list) = server
+        .request(
+            "GET",
+            "/api/ai/conversations?recentDays=7",
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(ids(&list), std::slice::from_ref(&newer));
+    assert_eq!(list["older"], 1, "{list}");
+    let since = list["since"].as_i64().unwrap();
+    assert!(since > ten_days_ago, "{list}");
+    let (_, _, page) = server
+        .request(
+            "GET",
+            &format!("/api/ai/conversations?before={since}&limit=50"),
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(ids(&page), std::slice::from_ref(&conversation));
+    assert_eq!(page["more"], false, "{page}");
+    server
+        .request(
+            "PATCH",
+            &chat_url,
+            Some(json!({"pinned": true})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    let (_, _, list) = server
+        .request(
+            "GET",
+            "/api/ai/conversations?recentDays=7",
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(ids(&list), [conversation.clone(), newer.clone()]);
+    assert_eq!(list["older"], 0, "{list}");
+    server
+        .request(
+            "PATCH",
+            &chat_url,
+            Some(json!({"pinned": false})),
+            alice.headers_with_csrf(),
+        )
+        .await;
     let (status, _, _) = server
         .request(
             "PATCH",
