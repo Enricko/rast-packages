@@ -7,6 +7,8 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-03
+
 ### Added
 - **Watch RAST AI work, live** (`src/live.rs`, `GET /api/ai/live/{id}/{app}`):
   when a chat's app window starts on the server, RAST (host API 9) puts a

@@ -11,6 +11,14 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.18.0",
+    date: "2026-12-03",
+    items: [
+      "Watch RAST AI work in WordCraft and PdfCraft, live: when it starts working in an app for your chat, a window of it opens on your desktop and shows the app as it changes, with RAST AI's pointer, clicks and typing, and a line saying what it does.",
+      "The live window stays on your desktop: close the browser while RAST AI works, open it again later, and the window is there, still moving. Stop ends the work, and once RAST AI saves, one click opens the file in your own app. The live window comes with the newest RAST.",
+    ],
+  },
+  {
     version: "1.17.4",
     date: "2026-12-02",
     items: [

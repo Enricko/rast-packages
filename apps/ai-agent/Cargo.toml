@@ -1,6 +1,6 @@
 [package]
 name = "rast-ai-agent"
-version = "1.17.4"
+version = "1.18.0"
 edition = "2021"
 rust-version = "1.94"
 description = "RAST AI: RAST's agent harness, an App Center app package"
