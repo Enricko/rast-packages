@@ -564,6 +564,50 @@
         }
       ]
     },
+    "rast-web": {
+      "name": "RAST Web",
+      "description": "RAST Web: a web browser written in Rust. Pages are drawn on your own device by the Blitz engine (WebAssembly), so scrolling and typing are instant; RAST's server fetches them (public sites only, sign-ins kept per account). It runs no JavaScript: articles, docs, news, forums and searches on Bing work; use the Browser app for sites that need JavaScript. Built and attested by this repository's rast-web workflow (apps/rast-web).",
+      "homepage": "https://github.com/Enricko/rast-packages/tree/main/apps/rast-web",
+      "license": "MIT",
+      "icon": "icons/rast-web.svg",
+      "keepPatches": 2,
+      "githubAttestations": true,
+      "releaseRepos": [
+        "Enricko/rast-packages"
+      ],
+      "minRastVersion": "0.12.0",
+      "app": {
+        "id": "rastweb",
+        "window": {
+          "entry": "ui/app.js",
+          "styles": [
+            "ui/app.css"
+          ],
+          "sdk": 1,
+          "defaultSize": {
+            "w": 1100,
+            "h": 740
+          },
+          "minSize": {
+            "w": 420,
+            "h": 320
+          }
+        },
+        "server": {
+          "executable": "bin/rast-web",
+          "hostApi": 1,
+          "apiPrefix": "/api/rastweb",
+          "eventPrefix": "rastweb."
+        }
+      },
+      "channels": [
+        {
+          "id": "stable",
+          "label": "RAST Web",
+          "status": "stable"
+        }
+      ]
+    },
     "pdfcraft": {
       "name": "PdfCraft",
       "description": "Read, annotate and edit PDF documents. ArtCraft's PdfCraft (open source, Apache-2.0), its web version in a sandboxed window: it opens and saves files in your RAST files, and RAST AI can work in it. Packaged from upstream's signed release by this repository's craft-web workflow.",
