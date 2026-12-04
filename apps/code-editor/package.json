@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "description": "Code Editor's editing parts (CodeMirror 6); the window builds with RAST's frontend (scripts/build-ui.sh).",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "dependencies": {
     "@codemirror/autocomplete": "6.20.4",
     "@codemirror/commands": "6.11.2",

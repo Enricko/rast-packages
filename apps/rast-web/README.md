@@ -82,5 +82,7 @@ App Center (package `rast-web`, RAST 0.12.0 or later).
 
 ## Licence
 
-MIT (the repository's LICENSE). Third-party software and fonts:
+AGPL-3.0-only (the repository's [LICENSE](../../LICENSE)); releases
+published before the relicense remain MIT ([legacy text](../../docs/LEGACY-MIT-LICENSE.md)).
+Third-party software and fonts:
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

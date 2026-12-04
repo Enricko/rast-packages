@@ -167,6 +167,31 @@ Manual run options: `withhold` (e.g. `go@1.26.11`) keeps a version out of the
 catalog; `force` re-verifies versions already listed. To rebuild a version,
 bump its revision in `catalog.config.json` (`"revisions": {"php@8.5.12": 2}`).
 
+## License
+
+**AGPL-3.0-only** — the GNU Affero General Public License v3.0, like
+[RAST itself](https://github.com/Enricko/rast). The full text is in
+[LICENSE](LICENSE). It covers this repository's own work: the catalog tooling
+and configuration, and the apps built here ([RAST AI](apps/ai-agent),
+[Code Editor](apps/code-editor), [RAST Web](apps/rast-web)).
+
+In plain language:
+
+- **Self-host freely.** Install and run these apps on your own RAST servers, at home or at work, for any number of users. Using them as-is places no source-sharing obligation on you.
+- **Fork freely.** Modify them, learn from them, build on them — the code is open source.
+- **Share your changes when you ship them.** If you distribute a modified version, or run a modified version as a network service that others use, you must make the source of your modifications available to those users under the AGPL-3.0.
+- **The name and logo are separate.** "RAST" and its logo are not covered by the code license — forks must use a different name and logo. See the core repository's [TRADEMARK.md](https://github.com/Enricko/rast/blob/main/TRADEMARK.md).
+- **Older releases stay MIT.** Every app release published before this change — the last ones being `ai-agent-v1.20.0` and `code-editor-v1.0.0` — remains MIT for everyone who obtained it. See [Legacy MIT license](docs/LEGACY-MIT-LICENSE.md).
+
+**Third-party software keeps its own license.** The runtimes this catalog
+lists (Python, PHP, Go, Node.js, Rust, Temurin, Bun, Deno, .NET, Clang/LLVM,
+Flutter, Composer, Zig, Kotlin, CMake, Gradle, Maven) are upstream builds under
+the license shown in each catalog entry; the ArtCraft apps
+([PdfCraft](apps/craft-web), [WordCraft](apps/craft-web) and friends) are
+Apache-2.0 upstream; the [Devicon](https://devicon.dev/) icons are MIT and the
+Simple Icons marks CC0; each app's dependencies and fonts are listed in its
+`THIRD-PARTY-NOTICES.md`. None of that changes with this repository's license.
+
 ## Keys
 
 The private key is the repository secret `CATALOG_SIGNING_KEY` (PKCS#8 PEM).
