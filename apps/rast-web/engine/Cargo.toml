@@ -1,0 +1,30 @@
+[package]
+name = "rast-web-engine"
+description = "RAST Web's page engine: Blitz (HTML and CSS in Rust) compiled to WebAssembly"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = ["woff", "svg", "floats", "text-transform-icu"] }
+blitz-html = { version = "=0.3.0-beta.6", default-features = false }
+blitz-paint = { version = "=0.3.0-beta.6", default-features = false, features = ["svg"] }
+blitz-traits = { version = "=0.3.0-beta.6", default-features = false }
+anyrender = "0.15"
+anyrender_vello_cpu = { version = "0.19", default-features = false }
+peniko = "0.6"
+parley = { version = "0.13", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "ico", "bmp"] }
+keyboard-types = "0.8"
+cursor-icon = "1"
+atomic_refcell = "0.1.13"
+url = "2.5"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.130"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
