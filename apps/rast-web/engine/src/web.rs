@@ -158,6 +158,12 @@ impl Engine {
         self.bridge.take_redraw()
     }
 
+    /// Whether the page moves by itself: scroll bars fading out, smooth
+    /// scrolling, CSS transitions and animations.
+    pub fn animating(&self) -> bool {
+        self.doc.as_ref().is_some_and(|doc| doc.is_animating())
+    }
+
     /// The page's pixels (RGBA, the viewport times the pixel ratio).
     pub fn paint(&mut self) -> Vec<u8> {
         let w = self.device_width();

@@ -3,12 +3,14 @@
 
 export type SearchId = "bing" | "duckduckgo" | "brave" | "wikipedia";
 
-/** Search engines that answer without JavaScript (RAST Web runs none). */
-export const SEARCHES: Array<{ id: SearchId; label: string; url: string }> = [
-  { id: "bing", label: "Bing", url: "https://www.bing.com/search?q=" },
-  { id: "duckduckgo", label: "DuckDuckGo", url: "https://html.duckduckgo.com/html/?q=" },
-  { id: "brave", label: "Brave Search", url: "https://search.brave.com/search?q=" },
-  { id: "wikipedia", label: "Wikipedia", url: "https://en.wikipedia.org/w/index.php?search=" },
+/** Search engines that answer without JavaScript (RAST Web runs none).
+ *  `url` takes the typed words; `action` and `param` are the start page's
+ *  search form. */
+export const SEARCHES: Array<{ id: SearchId; label: string; url: string; action: string; param: string }> = [
+  { id: "bing", label: "Bing", url: "https://www.bing.com/search?q=", action: "https://www.bing.com/search", param: "q" },
+  { id: "duckduckgo", label: "DuckDuckGo", url: "https://html.duckduckgo.com/html/?q=", action: "https://html.duckduckgo.com/html/", param: "q" },
+  { id: "brave", label: "Brave Search", url: "https://search.brave.com/search?q=", action: "https://search.brave.com/search", param: "q" },
+  { id: "wikipedia", label: "Wikipedia", url: "https://en.wikipedia.org/w/index.php?search=", action: "https://en.wikipedia.org/w/index.php", param: "search" },
 ];
 
 export function search(id: string | null | undefined): (typeof SEARCHES)[number] {

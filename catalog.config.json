@@ -566,7 +566,7 @@
     },
     "rast-web": {
       "name": "RAST Web",
-      "description": "RAST Web: a web browser written in Rust. Pages are drawn on your own device by the Blitz engine (WebAssembly), so scrolling and typing are instant; RAST's server fetches them (public sites only, sign-ins kept per account). It runs no JavaScript: articles, docs, news, forums and searches on Bing work; use the Browser app for sites that need JavaScript. Built and attested by this repository's rast-web workflow (apps/rast-web).",
+      "description": "RAST Web: a web browser written in Rust. Pages are drawn on your own device by the Blitz engine (WebAssembly), so scrolling and typing are instant; RAST's server fetches them (public sites only, sign-ins kept per account). It runs no JavaScript: articles, docs, news, forums, GitHub and searches on Bing work; sites built entirely with JavaScript (YouTube, Gmail) show little. Built and attested by this repository's rast-web workflow (apps/rast-web).",
       "homepage": "https://github.com/Enricko/rast-packages/tree/main/apps/rast-web",
       "license": "AGPL-3.0-only",
       "icon": "icons/rast-web.svg",

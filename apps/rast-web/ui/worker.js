@@ -3,9 +3,11 @@
 // Pages and their files come from the package's server program
 // (`/api/rastweb/fetch`); the engine runs no page JavaScript.
 //
-// Messages from the window: init, open, back, forward, reload, stop,
-// pointer, wheel, key, text, paste, resize, scrollBy.
-// To the window: ready, state, offer (a file to save), clipboard, failed.
+// Messages from the window: init, open, home, start (the start page's search
+// engine and colours), back, forward, reload, stop, pointer, wheel, key,
+// text, paste, resize, scrollBy, scrollTo.
+// To the window: ready, state, offer (a file to save), hint (a note about
+// the page), clipboard, failed.
 
 import init, { Engine } from "./engine/rast_web_engine.js";
 
@@ -21,7 +23,31 @@ let csrf = "";
 let api = "/api/rastweb";
 let language = "en-US";
 
-/** Back and forward: `{url, scroll}`. */
+/** Sites that work well without JavaScript, for a start page with few of
+ *  the person's own. */
+const SUGGESTED = [
+  { url: "https://en.wikipedia.org/", title: "Wikipedia" },
+  { url: "https://news.ycombinator.com/", title: "Hacker News" },
+  { url: "https://github.com/", title: "GitHub" },
+  { url: "https://www.bbc.com/news", title: "BBC News" },
+  { url: "https://lite.cnn.com/", title: "CNN Lite" },
+  { url: "https://docs.rs/", title: "Docs.rs" },
+  { url: "https://lobste.rs/", title: "Lobsters" },
+  { url: "https://www.bing.com/news", title: "Bing News" },
+];
+/** The search engines' sites, by name. */
+const SEARCH_SITES = [
+  { url: "https://www.bing.com/", title: "Bing" },
+  { url: "https://html.duckduckgo.com/", title: "DuckDuckGo" },
+  { url: "https://search.brave.com/", title: "Brave Search" },
+];
+/** Tile colours, chosen by the site's name. */
+const TILE_COLORS = ["#c2552d", "#2f6fdd", "#1f8f5f", "#8a4fd6", "#c23f74", "#0f8a9c", "#b07a12", "#5b6472"];
+
+/** The start page's search form and colours (from the window). */
+let startInfo = { action: "https://www.bing.com/search", param: "q", label: "Bing", dark: false };
+
+/** Back and forward: `{url, scroll}`; the start page is the url "". */
 const history = [];
 let at = -1;
 /** The page shown: `{url, title}`; `loading` while one is on its way. */
@@ -32,6 +58,12 @@ let error = "";
 
 const queue = [];
 let running = 0;
+/** When the person last scrolled, pointed or typed, or a page opened: the
+ *  page's own motion (fading scroll bars, transitions) is drawn for a while
+ *  after. */
+let lastInput = 0;
+const MOTION_MS = 5000;
+let motionTimer = 0;
 const cache = new Map();
 let cacheBytes = 0;
 
@@ -46,12 +78,22 @@ self.onmessage = async (event) => {
   try {
     if (m.type === "init") return await start(m);
     if (!engine) return;
+    if (m.type === "pointer" || m.type === "wheel" || m.type === "scrollBy" || m.type === "scrollTo" || m.type === "key" || m.type === "text") lastInput = performance.now();
     switch (m.type) {
       case "csrf":
         csrf = m.csrf;
         break;
       case "open":
         void open({ url: m.url, method: "GET", form: [] }, { push: true });
+        break;
+      case "home":
+        navigation += 1;
+        loading = false;
+        await showStart({ push: true });
+        break;
+      case "start":
+        startInfo = { ...startInfo, ...m.start };
+        if (!page.url && !loading) await showStart({ push: false });
         break;
       case "back":
         void travel(-1);
@@ -60,7 +102,8 @@ self.onmessage = async (event) => {
         void travel(1);
         break;
       case "reload":
-        if (history[at]) void open({ url: history[at].url, method: "GET", form: [] }, { push: false, scroll: engine.scroll_y() });
+        if (history[at] && !history[at].url) await showStart({ push: false });
+        else if (history[at]) void open({ url: history[at].url, method: "GET", form: [] }, { push: false, scroll: engine.scroll_y() });
         break;
       case "stop":
         navigation += 1;
@@ -74,6 +117,9 @@ self.onmessage = async (event) => {
         break;
       case "scrollBy":
         engine.scroll_by(m.dy);
+        break;
+      case "scrollTo":
+        engine.scroll_to(m.y);
         break;
       case "key":
         engine.key(m.down, m.key, m.code, m.mods, m.repeat, m.location, m.text ?? undefined);
@@ -101,6 +147,7 @@ async function start(m) {
   csrf = m.csrf;
   api = m.api || api;
   language = m.language || language;
+  if (m.start) startInfo = { ...startInfo, ...m.start };
   await init({ module_or_path: new URL("./engine/rast_web_engine_bg.wasm", import.meta.url) });
   engine = new Engine(m.width, m.height, m.scale);
   const fonts = await Promise.all(
@@ -112,19 +159,94 @@ async function start(m) {
   for (const font of fonts) engine.add_font(font.bytes, font.generic);
   post({ type: "ready" });
   if (m.url) await open({ url: m.url, method: "GET", form: [] }, { push: true });
-  else showStart();
+  else await showStart({ push: true });
 }
 
-function showStart() {
-  engine.load(
-    `<!doctype html><html><head><title>New page</title><style>
-      body{font-family:sans-serif;color:#5f6773;display:flex;align-items:center;justify-content:center;height:90vh;margin:0}
-      h1{font-weight:600;font-size:22px;color:#30363d;margin:0 0 8px}p{margin:0;font-size:14px}
-    </style></head><body><div style="text-align:center"><h1>RAST Web</h1><p>Type an address or a search above.</p></div></body></html>`,
-    "about:blank",
-  );
+// ------------------------------------------------------------------ start page
+
+/** The start page: a search box and shortcuts to the sites the person opens
+ *  most (kept per account by the server program), filled up with sites that
+ *  work well without JavaScript. */
+async function showStart(how) {
+  let sites = [];
+  try {
+    const response = await fetch(`${api}/start`, { credentials: "same-origin" });
+    if (response.ok) sites = (await response.json()).sites || [];
+  } catch {}
+  const hostOf = (url) => {
+    try {
+      return new URL(url).host;
+    } catch {
+      return "";
+    }
+  };
+  const known = new Map([...SUGGESTED, ...SEARCH_SITES].map((s) => [hostOf(s.url), s.title]));
+  const shown = [];
+  const seen = new Set();
+  for (const site of [...sites, ...SUGGESTED]) {
+    const host = hostOf(site.url);
+    if (!host || seen.has(host) || shown.length >= 8) continue;
+    seen.add(host);
+    shown.push({ url: site.url, name: site.title || known.get(host) || site.guess || host.replace(/^www\./, "") });
+  }
+  if (how.push) pushHistory("");
   page = { url: "", title: "" };
+  error = "";
+  engine.load(startPage(shown), "about:blank");
   dirty = true;
+  sendState();
+  ask();
+}
+
+function startPage(sites) {
+  const dark = startInfo.dark;
+  const ink = dark ? "#e6e8eb" : "#1f2328";
+  const dim = dark ? "#9aa3ad" : "#5f6773";
+  const ground = dark ? "#1d2025" : "#f6f7f9";
+  const field = dark ? "#2a2e35" : "#ffffff";
+  const line = dark ? "#3a4048" : "#d0d7de";
+  const hover = dark ? "#2a2e35" : "#eaedf1";
+  const tiles = sites
+    .map((site) => {
+      let sum = 0;
+      for (const c of site.name) sum = (sum * 31 + c.charCodeAt(0)) >>> 0;
+      const color = TILE_COLORS[sum % TILE_COLORS.length];
+      const letter = escapeHtml([...site.name.replace(/^(the|www)\b\.?\s*/i, "")][0]?.toUpperCase() || "•");
+      return `<a class="tile" href="${escapeHtml(site.url)}"><span class="badge" style="background:${color}">${letter}</span><span class="name">${escapeHtml(site.name)}</span></a>`;
+    })
+    .join("");
+  return `<!doctype html><html><head><title>New page</title><style>
+    html{background:${ground}}
+    body{margin:0;font-family:sans-serif;color:${ink}}
+    .wrap{max-width:620px;margin:0 auto;padding:13vh 24px 40px;display:flex;flex-direction:column;align-items:center}
+    .brand{display:flex;align-items:center;gap:12px;font-size:28px;font-weight:600;margin-bottom:26px}
+    form{display:flex;width:100%;gap:8px}
+    input{flex:1;height:46px;padding:0 20px;border:1px solid ${line};border-radius:23px;font-size:15px;background:${field};color:${ink}}
+    button{height:46px;padding:0 22px;border:0;border-radius:23px;background:#c2552d;color:#fff;font-size:14px;font-weight:600}
+    .tiles{display:flex;flex-wrap:wrap;justify-content:center;width:100%;margin-top:34px}
+    .tile{display:flex;flex-direction:column;align-items:center;width:25%;box-sizing:border-box;padding:14px 6px;border-radius:14px;text-decoration:none;color:${ink}}
+    .tile:hover{background:${hover}}
+    .badge{display:flex;align-items:center;justify-content:center;width:46px;height:46px;border-radius:23px;color:#fff;font-size:19px;font-weight:600;margin-bottom:9px}
+    .name{font-size:12.5px;color:${dim};max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  </style></head><body><div class="wrap">
+    <div class="brand"><svg width="36" height="36" viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="6" fill="#c2552d"/><circle cx="12" cy="12" r="6" fill="none" stroke="#fff" stroke-width="1.5"/><path d="M6 12h12M12 6c-1.9 1.7-2.8 3.7-2.8 6s.9 4.3 2.8 6c1.9-1.7 2.8-3.7 2.8-6S13.9 7.7 12 6z" fill="none" stroke="#ffe2d2" stroke-width="1.2"/></svg>RAST Web</div>
+    <form action="${escapeHtml(startInfo.action)}" method="get"><input name="${escapeHtml(startInfo.param)}" placeholder="Search with ${escapeHtml(startInfo.label)}" autofocus><button type="submit">Search</button></form>
+    <div class="tiles">${tiles}</div>
+  </div></body></html>`;
+}
+
+/** Whether a page is built by its scripts: several scripts and little text
+ *  in what the site sends. */
+function scripted(html) {
+  if ((html.match(/<script\b/gi) || []).length < 2) return false;
+  const text = html
+    .replace(/<head\b[\s\S]*?<\/head>/i, " ")
+    .replace(/<(script|style|template|svg)\b[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&[#\w]+;/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return text.length < 400;
 }
 
 // ------------------------------------------------------------------ pages
@@ -135,6 +257,12 @@ async function travel(step) {
   if (history[at]) history[at].scroll = engine.scroll_y();
   at = next;
   const entry = history[at];
+  if (!entry.url) {
+    navigation += 1;
+    loading = false;
+    await showStart({ push: false });
+    return;
+  }
   await open({ url: entry.url, method: "GET", form: [] }, { push: false, scroll: entry.scroll });
 }
 
@@ -205,6 +333,8 @@ async function openPage(nav, how) {
   else if (history[at]) history[at].url = got.url;
   page = { url: got.url, title: "" };
   engine.load(html, got.url);
+  lastInput = performance.now();
+  const hint = type === "text/html" && scripted(html);
   loading = false;
   dirty = true;
   if (how.scroll) {
@@ -218,6 +348,7 @@ async function openPage(nav, how) {
     }
   }
   sendState();
+  if (hint) post({ type: "hint", text: "This site builds its page with JavaScript, which RAST Web leaves out, so the page may look empty. Sites that send finished pages, like Wikipedia and news sites, show in full." });
 }
 
 function pushHistory(url) {
@@ -336,6 +467,14 @@ function frame() {
   sendState();
   // Files still arriving keep the frames going.
   if (running || queue.length) ask();
+  // So does the page's own motion, about 30 times a second, for a while.
+  else if (!motionTimer && performance.now() - lastInput < MOTION_MS && engine.animating()) {
+    motionTimer = setTimeout(() => {
+      motionTimer = 0;
+      dirty = true;
+      ask();
+    }, 33);
+  }
 }
 
 function draw() {
@@ -363,6 +502,8 @@ function sendState() {
     cursor: engine.cursor(),
     link: engine.hover_link() || "",
     waiting: engine.waiting() + queue.length,
+    scroll: Math.round(engine.scroll_y()),
+    height: Math.round(engine.content_height()),
   };
   const key = JSON.stringify(state);
   if (key === lastState) return;

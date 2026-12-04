@@ -1,19 +1,24 @@
 # RAST Web
 
-A web browser for RAST, written in Rust. Pages are drawn **on your own
+RAST's own web browser, written in Rust. Pages are drawn **on your own
 device** by [Blitz](https://github.com/DioxusLabs/blitz) (Rust HTML and CSS,
 compiled to WebAssembly), so scrolling, hovering and typing respond at once,
 with nothing streamed. RAST's server fetches the pages for it.
 
 RAST Web runs no JavaScript. Articles, documentation, news, forums, GitHub
-pages and searches on Bing work well. For sites built with JavaScript (Google
-search, YouTube, Gmail, web apps), use RAST's **Browser** app, which runs
-Chrome on the server. RAST Web's menu has **Open in Browser** for any page.
+pages and searches on Bing work well. Sites built entirely with JavaScript
+(Google search, YouTube, Gmail, web apps) show little or nothing; RAST Web
+says so on such a page.
 
 ## Using it
 
+- A new window opens the start page: a search box and shortcuts to the sites
+  you open most (kept for your account, so they follow you to other
+  devices), filled up with sites that work well without JavaScript. The
+  **Home** button (Alt+Home) brings it back.
 - Type an address, or words to search for, in the bar at the top. Searches go
   to Bing; **⋮ → Search with…** offers DuckDuckGo, Brave Search and Wikipedia.
+- Scroll with the wheel, touch, the keyboard or the scroll bar on the right.
 - Click links, fill in and send forms, select and copy text. Back, Forward
   and Reload are in the toolbar (also Alt+←, Alt+→, Ctrl+R; Ctrl+L goes to the
   address bar).
@@ -21,9 +26,10 @@ Chrome on the server. RAST Web's menu has **Open in Browser** for any page.
   click on a link offers to open or copy it.
 - Files that aren't pages (PDFs, archives, …) are offered for saving: **Save
   to Downloads** puts them in Home → Downloads.
-- **⋮ → Use this page as start page** sets what a new window opens.
-- **⋮ → Clear cookies and sign-ins…** forgets what sites stored for your
-  account.
+- **⋮ → Use this page as start page** sets what a new window and Home open
+  (**Use the RAST Web start page** goes back to the shortcuts).
+- **⋮ → Clear browsing data…** forgets the cookies and sign-ins sites stored
+  for your account, and the sites on your start page.
 
 ## How it works
 
@@ -50,10 +56,12 @@ your device                                   RAST server
   menus, download offers, status line.
 - **server/**: the app's server program (RAST app package, host API 1):
   `POST /api/rastweb/fetch` (a page or file), `/download` (save to
-  Downloads), `/clear` (forget cookies), `GET /status`. It refuses addresses
+  Downloads), `/clear` (forget cookies and shortcuts), `GET /start` (the
+  start page's shortcuts), `GET /status`. It refuses addresses
   on the server itself or on private networks, at every redirect and for
   every DNS answer, sends a Firefox user agent, and keeps each account's
-  cookies in `<app data>/accounts/<id>/cookies.json` (mode 0700 folder).
+  cookies and opened sites in `<app data>/accounts/<id>/` (`cookies.json`,
+  `sites.json`; mode 0700 folder).
 - **fonts/**: Liberation Sans, Serif and Mono (SIL OFL 1.1), used where a page
   names fonts the device lacks.
 

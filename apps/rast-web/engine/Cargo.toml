@@ -10,9 +10,9 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = ["woff", "svg", "floats", "text-transform-icu"] }
+blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = ["woff", "svg", "floats", "text-transform-icu", "scrollbars", "autofocus"] }
 blitz-html = { version = "=0.3.0-beta.6", default-features = false }
-blitz-paint = { version = "=0.3.0-beta.6", default-features = false, features = ["svg"] }
+blitz-paint = { version = "=0.3.0-beta.6", default-features = false, features = ["svg", "scrollbars"] }
 blitz-traits = { version = "=0.3.0-beta.6", default-features = false }
 anyrender = "0.15"
 anyrender_vello_cpu = { version = "0.19", default-features = false }

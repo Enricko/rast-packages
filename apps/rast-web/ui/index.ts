@@ -2,8 +2,8 @@
 // device by Blitz (HTML and CSS in Rust, compiled to WebAssembly) in a
 // worker (worker.js), so scrolling and typing need no round trip to the
 // server. The package's server program fetches pages (public addresses
-// only, the account's own cookies). Pages run no JavaScript: sites that
-// need it open in the Browser app (Chrome on the server) from the menu.
+// only, the account's own cookies and start-page shortcuts). Pages run no
+// JavaScript; a page built by its scripts gets a note saying so.
 
 import type { AppContext, AppInstance } from "../../core/app";
 import { h } from "../../core/dom";
@@ -37,6 +37,9 @@ interface PageState {
   cursor: string;
   link: string;
   waiting: number;
+  /** The page's scroll position and height (CSS pixels). */
+  scroll: number;
+  height: number;
 }
 
 interface Offer {
@@ -50,7 +53,7 @@ interface Offer {
 export function mountWeb(ctx: AppContext): AppInstance {
   const mac = /Mac|iPhone|iPad/.test(navigator.platform);
   const params = (ctx.params ?? {}) as { url?: string };
-  let state: PageState = { url: "", title: "", loading: false, error: "", back: false, forward: false, cursor: "default", link: "", waiting: 0 };
+  let state: PageState = { url: "", title: "", loading: false, error: "", back: false, forward: false, cursor: "default", link: "", waiting: 0, scroll: 0, height: 0 };
   let engineName = (localStorage.getItem(SEARCH_KEY) as SearchId | null) ?? "bing";
   let disposed = false;
 
@@ -60,6 +63,7 @@ export function mountWeb(ctx: AppContext): AppInstance {
   const backButton = button("chevron-left", "Back", () => send({ type: "back" }));
   const forwardButton = button("chevron-right", "Forward", () => send({ type: "forward" }));
   const reloadButton = button("refresh", "Reload", () => send({ type: state.loading ? "stop" : "reload" }));
+  const homeButton = button("home", "Home", () => goHome());
   const secure = h("span", { class: "rweb-secure" }, iconEl("search", 14));
   const address = h("input", {
     class: "rweb-address",
@@ -71,7 +75,7 @@ export function mountWeb(ctx: AppContext): AppInstance {
   }) as HTMLInputElement;
   const addressBox = h("div", { class: "rweb-address-box" }, secure, address);
   const menuButton = button("more", "More", () => openMenu());
-  const toolbar = h("div", { class: "rweb-toolbar" }, backButton, forwardButton, reloadButton, addressBox, menuButton);
+  const toolbar = h("div", { class: "rweb-toolbar" }, backButton, forwardButton, reloadButton, homeButton, addressBox, menuButton);
   const bar = h("div", { class: "rweb-progress", hidden: true });
 
   const canvas = h("canvas", { class: "rweb-canvas", ariaLabel: "Web page" }) as HTMLCanvasElement;
@@ -80,7 +84,9 @@ export function mountWeb(ctx: AppContext): AppInstance {
   keys.setAttribute("autocorrect", "off");
   const status = h("div", { class: "rweb-status", hidden: true });
   const notice = h("div", { class: "rweb-notice", hidden: true });
-  const page = h("div", { class: "rweb-page" }, canvas, keys, status, notice);
+  const thumb = h("div", { class: "rweb-thumb" });
+  const scrollbar = h("div", { class: "rweb-scrollbar", hidden: true, ariaHidden: true }, thumb);
+  const page = h("div", { class: "rweb-page" }, canvas, keys, scrollbar, status, notice);
   const root = h("div", { class: "app-rweb" }, toolbar, bar, page);
   ctx.root.replaceChildren(root);
   ctx.root.dataset.sync = "off";
@@ -104,6 +110,7 @@ export function mountWeb(ctx: AppContext): AppInstance {
       language: navigator.languages?.join(",") || navigator.language,
       fonts: FONTS,
       url: params.url || localStorage.getItem(HOME) || "",
+      start: startInfo(),
     },
     [offscreen],
   );
@@ -115,11 +122,26 @@ export function mountWeb(ctx: AppContext): AppInstance {
       for (const done of stateWaiters.splice(0)) done();
     }
     else if (m.type === "offer") offer(m as unknown as Offer);
+    else if (m.type === "hint") showNotice(String(m.text));
     else if (m.type === "clipboard") void navigator.clipboard?.writeText(String(m.text)).catch(() => undefined);
     else if (m.type === "failed") showNotice(String(m.message));
   };
   // The CSRF token changes after signing in again.
   const csrfTimer = window.setInterval(() => send({ type: "csrf", csrf: ctx.api.getCsrfToken() }), 60_000);
+
+  // ------------------------------------------------------------- start page
+  /** The start page's search form and colours (the desktop's light or dark look). */
+  function startInfo(): Record<string, unknown> {
+    const engine = search(engineName);
+    return { action: engine.action, param: engine.param, label: engine.label, dark: document.documentElement.dataset.theme === "dark" };
+  }
+  const themeWatch = new MutationObserver(() => send({ type: "start", start: startInfo() }));
+  themeWatch.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  function goHome(): void {
+    notice.hidden = true;
+    const home = localStorage.getItem(HOME);
+    send(home ? { type: "open", url: home } : { type: "home" });
+  }
 
   // ------------------------------------------------------------- state
   function render(next: PageState): void {
@@ -136,6 +158,7 @@ export function mountWeb(ctx: AppContext): AppInstance {
     if (moved || (!next.error && !next.loading && document.activeElement !== address)) address.value = next.url;
     secure.replaceChildren(iconEl(next.url.startsWith("https://") ? "lock" : "search", 14));
     canvas.style.cursor = next.cursor || "default";
+    placeThumb();
     status.hidden = !next.link;
     status.textContent = next.link;
     if (next.error) showNotice(next.error);
@@ -181,10 +204,11 @@ export function mountWeb(ctx: AppContext): AppInstance {
   function openMenu(): void {
     const rect = menuButton.getBoundingClientRect();
     contextMenu(rect.right, rect.bottom, [
-      { label: "Open in Browser", icon: "browser", hint: "Chrome on the server, for sites that need JavaScript", disabled: !state.url, onClick: () => ctx.openApp("browser", { url: state.url }) },
       { label: "New window", icon: "plus", onClick: () => ctx.openApp("rastweb", {}) },
       { label: "Copy address", icon: "copy", disabled: !state.url, onClick: () => void navigator.clipboard?.writeText(state.url) },
-      { label: "Use this page as start page", icon: "home", disabled: !state.url, onClick: () => localStorage.setItem(HOME, state.url) },
+      localStorage.getItem(HOME)
+        ? { label: "Use the RAST Web start page", icon: "home", onClick: () => localStorage.removeItem(HOME) }
+        : { label: "Use this page as start page", icon: "home", disabled: !state.url, onClick: () => state.url && localStorage.setItem(HOME, state.url) },
       "separator",
       ...SEARCHES.map((s) => ({
         label: `Search with ${s.label}`,
@@ -193,17 +217,18 @@ export function mountWeb(ctx: AppContext): AppInstance {
           engineName = s.id;
           localStorage.setItem(SEARCH_KEY, s.id);
           address.placeholder = `Search with ${s.label} or type an address`;
+          send({ type: "start", start: startInfo() });
         },
       })),
       "separator",
       {
-        label: "Clear cookies and sign-ins…",
+        label: "Clear browsing data…",
         icon: "trash",
         danger: true,
         onClick: async () => {
           const ok = await confirmDialog({
-            title: "Clear cookies and sign-ins?",
-            message: "RAST Web forgets the cookies it keeps for your account on the server, so every site signs you out.",
+            title: "Clear browsing data?",
+            message: "RAST Web forgets the cookies and sign-ins it keeps for your account, and the sites on your start page. Every site signs you out.",
             confirmLabel: "Clear",
             danger: true,
             within: ctx.root,
@@ -211,7 +236,8 @@ export function mountWeb(ctx: AppContext): AppInstance {
           if (!ok) return;
           try {
             await ctx.api.post(`${API}/clear`, {});
-            showNotice("Cookies and sign-ins are cleared.");
+            send({ type: "start", start: startInfo() });
+            showNotice("Browsing data is cleared.");
           } catch (error) {
             showNotice(errorMessage(error));
           }
@@ -327,10 +353,58 @@ export function mountWeb(ctx: AppContext): AppInstance {
     if (!link) return;
     contextMenu(clientX, clientY, [
       { label: "Open link in new window", icon: "plus", onClick: () => ctx.openApp("rastweb", { url: link }) },
-      { label: "Open link in Browser", icon: "browser", onClick: () => ctx.openApp("browser", { url: link }) },
       { label: "Copy link address", icon: "copy", onClick: () => void navigator.clipboard?.writeText(link) },
     ]);
   }
+
+  // ------------------------------------------------------------- scroll bar
+  /** The thumb's height and travel, in CSS pixels. */
+  const thumbGeometry = () => {
+    const view = page.clientHeight;
+    const height = Math.max(state.height, view);
+    const size = Math.max(28, Math.round((view * view) / height));
+    return { view, height, size, travel: Math.max(1, view - size - 4) };
+  };
+  function placeThumb(): void {
+    const { view, height, size, travel } = thumbGeometry();
+    scrollbar.hidden = height <= view + 1;
+    if (scrollbar.hidden) return;
+    const range = Math.max(1, height - view);
+    thumb.style.height = `${size}px`;
+    thumb.style.transform = `translateY(${2 + Math.round((Math.min(state.scroll, range) / range) * travel)}px)`;
+  }
+  let drag: { y: number; scroll: number } | null = null;
+  let dragTo: number | null = null;
+  thumb.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    thumb.setPointerCapture(event.pointerId);
+    drag = { y: event.clientY, scroll: state.scroll };
+    scrollbar.classList.add("is-dragging");
+  });
+  thumb.addEventListener("pointermove", (event) => {
+    if (!drag) return;
+    const { view, height, travel } = thumbGeometry();
+    dragTo = Math.max(0, Math.min(height - view, drag.scroll + ((event.clientY - drag.y) * (height - view)) / travel));
+    requestAnimationFrame(() => {
+      if (dragTo === null) return;
+      send({ type: "scrollTo", y: dragTo });
+      dragTo = null;
+    });
+  });
+  const endDrag = () => {
+    drag = null;
+    scrollbar.classList.remove("is-dragging");
+  };
+  thumb.addEventListener("pointerup", endDrag);
+  thumb.addEventListener("pointercancel", endDrag);
+  // A click above or below the thumb moves a page up or down.
+  scrollbar.addEventListener("pointerdown", (event) => {
+    if (event.target !== scrollbar) return;
+    event.preventDefault();
+    const above = event.clientY < thumb.getBoundingClientRect().top;
+    send({ type: "scrollBy", dy: (above ? -1 : 1) * page.clientHeight * 0.9 });
+  });
 
   // ------------------------------------------------------------- keys
   const key = (down: boolean, event: KeyboardEvent) =>
@@ -357,6 +431,11 @@ export function mountWeb(ctx: AppContext): AppInstance {
     if (event.altKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
       event.preventDefault();
       send({ type: event.key === "ArrowLeft" ? "back" : "forward" });
+      return;
+    }
+    if (event.altKey && event.key === "Home") {
+      event.preventDefault();
+      goHome();
       return;
     }
     if (command && letter === "r") {
@@ -394,6 +473,7 @@ export function mountWeb(ctx: AppContext): AppInstance {
   const observer = new ResizeObserver(() => {
     window.clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(() => send({ type: "resize", ...size() }), 60);
+    placeThumb();
   });
   observer.observe(page);
 
@@ -412,6 +492,7 @@ export function mountWeb(ctx: AppContext): AppInstance {
     destroy() {
       disposed = true;
       observer.disconnect();
+      themeWatch.disconnect();
       window.clearInterval(csrfTimer);
       worker.terminate();
     },

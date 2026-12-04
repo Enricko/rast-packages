@@ -7,6 +7,7 @@
 
 mod host;
 mod net;
+mod sites;
 
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt as _;
@@ -40,7 +41,9 @@ const DOWNLOADS: &str = "/Downloads";
 struct Account {
     client: reqwest::Client,
     cookies: Arc<CookieStoreMutex>,
-    /// Saves of this account's cookies take turns (they share a temporary file).
+    /// The sites it opens, for the start page.
+    sites: std::sync::Mutex<sites::Sites>,
+    /// Saves of this account's files take turns (they share temporary files).
     saving: std::sync::Mutex<()>,
 }
 
@@ -107,6 +110,7 @@ async fn run() -> Result<(), String> {
 fn router(app: Shared) -> Router {
     Router::new()
         .route("/api/rastweb/status", get(status))
+        .route("/api/rastweb/start", get(start))
         .route("/api/rastweb/fetch", post(fetch))
         .route("/api/rastweb/download", post(download))
         .route("/api/rastweb/clear", post(clear))
@@ -160,11 +164,8 @@ async fn status() -> Json<Value> {
 }
 
 impl App {
-    fn cookie_file(&self, user: i64) -> PathBuf {
-        self.data
-            .join("accounts")
-            .join(user.to_string())
-            .join("cookies.json")
+    fn account_file(&self, user: i64, name: &str) -> PathBuf {
+        self.data.join("accounts").join(user.to_string()).join(name)
     }
 
     async fn account(&self, user: i64) -> Arc<Account> {
@@ -172,14 +173,19 @@ impl App {
         if let Some(account) = accounts.get(&user) {
             return account.clone();
         }
-        let store = std::fs::File::open(self.cookie_file(user))
+        let store = std::fs::File::open(self.account_file(user, "cookies.json"))
             .ok()
             .and_then(|f| cookie_store::serde::json::load_all(std::io::BufReader::new(f)).ok())
             .unwrap_or_default();
         let cookies = Arc::new(CookieStoreMutex::new(store));
+        let sites = std::fs::read(self.account_file(user, "sites.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
         let account = Arc::new(Account {
             client: net::client(cookies.clone()),
             cookies,
+            sites: std::sync::Mutex::new(sites),
             saving: std::sync::Mutex::new(()),
         });
         accounts.insert(user, account.clone());
@@ -188,25 +194,60 @@ impl App {
 
     /// Keeps the account's cookies (sign-ins) across restarts.
     fn save_cookies(&self, user: i64, account: &Account) {
-        let file = self.cookie_file(user);
+        self.save(user, account, "cookies.json", |out| {
+            let store = account.cookies.lock().unwrap_or_else(|e| e.into_inner());
+            cookie_store::serde::json::save_incl_expired_and_nonpersistent(&store, out)
+                .map_err(std::io::Error::other)
+        });
+    }
+
+    /// Keeps the sites the account opens (the start page's shortcuts).
+    fn save_sites(&self, user: i64, account: &Account) {
+        self.save(user, account, "sites.json", |out| {
+            let sites = account.sites.lock().unwrap_or_else(|e| e.into_inner());
+            serde_json::to_writer(out, &*sites).map_err(std::io::Error::other)
+        });
+    }
+
+    /// Writes one of the account's files whole (a temporary file, then a
+    /// rename) in its own folder (mode 0700).
+    fn save(
+        &self,
+        user: i64,
+        account: &Account,
+        name: &str,
+        write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    ) {
+        let file = self.account_file(user, name);
         let Some(folder) = file.parent() else { return };
         let _turn = account.saving.lock().unwrap_or_else(|e| e.into_inner());
         let saved = std::fs::create_dir_all(folder).and_then(|_| {
             std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
-            let temporary = folder.join("cookies.json.tmp");
+            let temporary = folder.join(format!("{name}.tmp"));
             let mut out = std::fs::File::create(&temporary)?;
-            {
-                let store = account.cookies.lock().unwrap_or_else(|e| e.into_inner());
-                cookie_store::serde::json::save_incl_expired_and_nonpersistent(&store, &mut out)
-                    .map_err(std::io::Error::other)?;
-            }
+            write(&mut out)?;
             out.sync_all()?;
             std::fs::rename(&temporary, &file)
         });
         if let Err(error) = saved {
-            tracing::warn!(user, "cookies were not saved: {error}");
+            tracing::warn!(user, "{name} was not saved: {error}");
         }
     }
+}
+
+/// GET /api/rastweb/start — the start page's shortcuts: the sites the
+/// account opens most.
+async fn start(
+    State(app): State<Shared>,
+    axum::Extension(User(user)): axum::Extension<User>,
+) -> Json<Value> {
+    let account = app.account(user).await;
+    let top = account
+        .sites
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .top();
+    Json(json!({ "sites": top }))
 }
 
 #[derive(Deserialize)]
@@ -240,6 +281,27 @@ async fn fetch(
         Ok(fetched) => {
             if asked.main {
                 app.save_cookies(user, &account);
+                let page = (200..300).contains(&fetched.status)
+                    && asked
+                        .method
+                        .as_deref()
+                        .is_none_or(|m| m.eq_ignore_ascii_case("GET"))
+                    && fetched
+                        .content_type
+                        .to_ascii_lowercase()
+                        .starts_with("text/html");
+                if page && let Ok(url) = Url::parse(&fetched.url) {
+                    let title = sites::title_of(&fetched.bytes);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as i64);
+                    account
+                        .sites
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .visit(&url, title, now);
+                    app.save_sites(user, &account);
+                }
             }
             let mut headers = HeaderMap::new();
             let mut put = |name: &'static str, value: &str| {

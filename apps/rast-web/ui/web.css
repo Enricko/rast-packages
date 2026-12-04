@@ -120,6 +120,32 @@
   resize: none;
   pointer-events: none;
 }
+/* The page's scroll bar: thin, wider while pointed at or dragged. */
+.rweb-scrollbar {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 14px;
+  z-index: 2;
+}
+.rweb-scrollbar[hidden] {
+  display: none;
+}
+.rweb-thumb {
+  position: absolute;
+  top: 0;
+  right: 3px;
+  width: 6px;
+  border-radius: 6px;
+  background: rgba(60, 64, 72, 0.38);
+  transition: width 0.12s ease, background-color 0.12s ease;
+}
+.rweb-scrollbar:hover .rweb-thumb,
+.rweb-scrollbar.is-dragging .rweb-thumb {
+  width: 9px;
+  background: rgba(60, 64, 72, 0.6);
+}
 .rweb-status {
   position: absolute;
   left: 0;
