@@ -3,7 +3,7 @@
 
 export type SearchId = "bing" | "duckduckgo" | "brave" | "wikipedia";
 
-/** Search engines that answer without JavaScript (RAST Web runs none).
+/** Search engines whose results pages work well in RAST Web.
  *  `url` takes the typed words; `action` and `param` are the start page's
  *  search form. */
 export const SEARCHES: Array<{ id: SearchId; label: string; url: string; action: string; param: string }> = [

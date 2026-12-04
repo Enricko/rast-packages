@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Build RAST Web's window files into ui-build/ (the package's ui/ folder):
 #   ui-build/app.js, app.css   the window (RAST's build-app.mjs)
-#   ui-build/worker.js          the worker that runs the engine
-#   ui-build/engine/            the engine (Blitz, WebAssembly) and its glue
+#   ui-build/worker.js          the window's worker (hosts the page workers)
+#   ui-build/page.js            a page's worker: the engine's glue and the
+#                               page runtime (ui/page/, bundled)
+#   ui-build/engine/            the engine (Blitz, WebAssembly)
 #   ui-build/fonts/             the fonts pages fall back to
 #
 # Usage: scripts/build.sh <RAST checkout> [out dir] [--check]
@@ -59,13 +61,30 @@ if [[ "$want" != "$have" ]]; then
 fi
 (cd "$here" && RUSTFLAGS="-C target-feature=+simd128" cargo build -p rast-web-engine --release --locked --target wasm32-unknown-unknown)
 rm -rf "$out/engine"
-"$bindgen" --target web --no-typescript --out-dir "$out/engine" --out-name rast_web_engine \
+"$bindgen" --target no-modules --no-typescript --out-dir "$work/engine" --out-name rast_web_engine \
   "${CARGO_TARGET_DIR:-$here/target}/wasm32-unknown-unknown/release/rast_web_engine.wasm"
+mkdir -p "$out/engine"
+cp "$work/engine/rast_web_engine_bg.wasm" "$out/engine/"
 
-# --- the worker and the fonts
+# --- a page's worker: the glue and the runtime in one function, so the
+# page's scripts see neither
+"$rast/frontend/node_modules/.bin/esbuild" "$here/ui/page/main.js" --bundle --format=iife --target=es2022 \
+  --minify --keep-names --legal-comments=none --log-level=warning --outfile="$work/runtime.js"
+{
+  # es-module-lexer (MIT) is bundled into the runtime: its notice comes first.
+  printf '/*! es-module-lexer 1.7.0 (ui/page/vendor/es-module-lexer.js)\n'
+  sed 's/\*\//* \//g' "$here/ui/page/vendor/es-module-lexer.LICENSE"
+  printf '*/\n(function () {\n"use strict";\n'
+  cat "$work/engine/rast_web_engine.js"
+  printf '\n'
+  cat "$work/runtime.js"
+  printf '\n})();\n//# sourceURL=rast-web-page.js\n'
+} > "$out/page.js"
+
+# --- the window's worker and the fonts
 cp "$here/ui/worker.js" "$out/worker.js"
 rm -rf "$out/fonts"
 mkdir -p "$out/fonts"
 cp "$here"/fonts/*.ttf "$here/fonts/LICENSE" "$out/fonts/"
-for f in app.js app.css worker.js engine/rast_web_engine.js engine/rast_web_engine_bg.wasm; do test -s "$out/$f"; done
+for f in app.js app.css worker.js page.js engine/rast_web_engine_bg.wasm; do test -s "$out/$f"; done
 du -sh "$out" | awk '{print "built " $2 " (" $1 ")"}'

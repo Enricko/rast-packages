@@ -34,8 +34,8 @@ struct Font {
 
 #[wasm_bindgen]
 pub struct Engine {
-    doc: Option<HtmlDocument>,
-    bridge: Bridge,
+    pub(crate) doc: Option<HtmlDocument>,
+    pub(crate) bridge: Bridge,
     fonts: Vec<Font>,
     /// CSS pixels and the device's pixel ratio.
     width: u32,
@@ -43,6 +43,13 @@ pub struct Engine {
     scale: f64,
     buttons: MouseEventButtons,
     pointer: (f32, f32),
+    /// The page runs its scripts: events are recorded for them.
+    scripted: bool,
+    pub(crate) events: Vec<crate::dom::Recorded>,
+    /// A script changed the page since layout last ran (layout reads run it).
+    pub(crate) stale: bool,
+    /// The last frame's time, in seconds (for animations).
+    pub(crate) now: f64,
 }
 
 #[wasm_bindgen]
@@ -59,6 +66,10 @@ impl Engine {
             scale: scale.clamp(0.5, 4.0),
             buttons: MouseEventButtons::None,
             pointer: (0.0, 0.0),
+            scripted: false,
+            events: Vec::new(),
+            stale: false,
+            now: 0.0,
         }
     }
 
@@ -73,9 +84,13 @@ impl Engine {
         self.fonts.push(Font { bytes, generic });
     }
 
-    /// Shows a page: its HTML and the address it came from.
-    pub fn load(&mut self, html: &str, url: &str) {
+    /// Shows a page: its HTML and the address it came from. `scripted`:
+    /// the page's scripts run (its events are recorded for them, and
+    /// `innerHTML` parses).
+    pub fn load(&mut self, html: &str, url: &str, scripted: bool) {
         self.bridge.reset();
+        self.events.clear();
+        self.scripted = scripted;
         let bridge = Arc::new(self.bridge.clone());
         self.doc = Some(HtmlDocument::from_html(
             html,
@@ -84,6 +99,7 @@ impl Engine {
                 net_provider: Some(bridge.clone() as _),
                 navigation_provider: Some(bridge.clone() as _),
                 shell_provider: Some(bridge as _),
+                html_parser_provider: Some(Arc::new(blitz_html::HtmlProvider) as _),
                 viewport: Some(self.viewport()),
                 font_ctx: Some(self.font_context()),
                 ..Default::default()
@@ -150,11 +166,30 @@ impl Engine {
     /// Runs what events and arrived files started (styles, layout); true when
     /// the page should be painted again.
     pub fn update(&mut self, now_ms: f64) -> bool {
+        self.now = now_ms / 1000.0;
+        self.stale = false;
         let Some(doc) = &mut self.doc else {
             return false;
         };
-        doc.poll(None);
-        doc.resolve_and_settle(now_ms / 1000.0, None);
+        if !self.scripted {
+            doc.poll(None);
+            doc.resolve_and_settle(now_ms / 1000.0, None);
+            return self.bridge.take_redraw();
+        }
+        // Blitz's own settling, with the events it queues recorded for the
+        // page's listeners.
+        let events = &mut self.events;
+        for _ in 0..4 {
+            let mut inner = doc.inner_mut();
+            if inner.has_pending_events() {
+                blitz_dom::EventDriver::new(&mut *inner, crate::dom::Recorder(events))
+                    .flush_pending_events();
+            }
+            inner.resolve(now_ms / 1000.0);
+            if !inner.has_pending_events() {
+                break;
+            }
+        }
         self.bridge.take_redraw()
     }
 
@@ -279,8 +314,10 @@ impl Engine {
             },
             text: text.map(SmolStr::from),
         };
-        // Enter sends the focused field's form with its default button.
+        // Enter sends the focused field's form with its default button
+        // (with scripts, after the page's listeners: `implicit_submit`).
         if down
+            && !self.scripted
             && !repeat
             && event.key == Key::Named(NamedKey::Enter)
             && mods & 0b0111 == 0
@@ -444,14 +481,20 @@ impl Engine {
 
     fn send(&mut self, event: UiEvent) {
         if let Some(doc) = &mut self.doc {
-            doc.handle_ui_event(event);
+            if self.scripted {
+                let mut inner = doc.inner_mut();
+                blitz_dom::EventDriver::new(&mut *inner, crate::dom::Recorder(&mut self.events))
+                    .handle_ui_event(event);
+            } else {
+                doc.handle_ui_event(event);
+            }
         }
         self.bridge.request_redraw_now();
     }
 }
 
 impl Bridge {
-    fn request_redraw_now(&self) {
+    pub(crate) fn request_redraw_now(&self) {
         use blitz_traits::shell::ShellProvider as _;
         self.request_redraw();
     }

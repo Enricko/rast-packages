@@ -10,8 +10,8 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::Url;
 
 /// The browser name pages see: an ordinary Firefox on Linux, so sites send
-/// their regular pages (RAST Web runs no JavaScript, like a browser with it
-/// turned off).
+/// their regular pages (pages' scripts see the same name in
+/// `navigator.userAgent`).
 pub const USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
 
@@ -125,9 +125,9 @@ impl Resolve for PublicOnly {
 
 impl std::error::Error for Refused {}
 
-/// An account's client: its cookies, public addresses only, redirects
-/// checked hop by hop.
-pub fn client(cookies: Arc<reqwest_cookie_store::CookieStoreMutex>) -> reqwest::Client {
+/// An account's client: its cookies (none: a client for requests that
+/// carry no cookies), public addresses only, redirects checked hop by hop.
+pub fn client(cookies: Option<Arc<reqwest_cookie_store::CookieStoreMutex>>) -> reqwest::Client {
     let redirects = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error(Refused("That page redirects too many times.".into()));
@@ -137,9 +137,11 @@ pub fn client(cookies: Arc<reqwest_cookie_store::CookieStoreMutex>) -> reqwest::
             Err(refused) => attempt.error(refused),
         }
     });
-    reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .cookie_provider(cookies)
+    let mut builder = reqwest::Client::builder().user_agent(USER_AGENT);
+    if let Some(cookies) = cookies {
+        builder = builder.cookie_provider(cookies);
+    }
+    builder
         .dns_resolver(Arc::new(PublicOnly))
         .redirect(redirects)
         .no_proxy()
@@ -156,6 +158,10 @@ pub struct Fetched {
     pub status: u16,
     pub content_type: String,
     pub disposition: String,
+    /// The response's headers, without `Set-Cookie` (pages never read it).
+    pub headers: Vec<(String, String)>,
+    /// Whether the response set cookies.
+    pub set_cookie: bool,
     pub bytes: Vec<u8>,
 }
 
@@ -173,6 +179,18 @@ pub async fn read(response: reqwest::Response, max: usize) -> Result<Fetched, Re
     };
     let content_type = header(reqwest::header::CONTENT_TYPE);
     let disposition = header(reqwest::header::CONTENT_DISPOSITION);
+    let set_cookie = response.headers().contains_key(reqwest::header::SET_COOKIE);
+    let headers = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "set-cookie" | "set-cookie2"))
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
     if response.content_length().is_some_and(|n| n as usize > max) {
         return Err(Refused(too_big(max)));
     }
@@ -190,6 +208,8 @@ pub async fn read(response: reqwest::Response, max: usize) -> Result<Fetched, Re
         status,
         content_type,
         disposition,
+        headers,
+        set_cookie,
         bytes,
     })
 }
@@ -237,6 +257,102 @@ pub fn form_body(form: &[(String, String)]) -> String {
     url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(form.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .finish()
+}
+
+/// Methods a page may use (never CONNECT, TRACE or TRACK).
+pub fn method(name: &str) -> Option<reqwest::Method> {
+    let upper = name.to_ascii_uppercase();
+    match upper.as_str() {
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" => {
+            reqwest::Method::from_bytes(upper.as_bytes()).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Whether a page may set this request header itself: the ones browsers
+/// keep for themselves (cookies, origin, host, lengths, `Sec-`, `Proxy-`)
+/// are set by RAST Web or not at all.
+pub fn header_allowed(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let forbidden = [
+        "accept-charset",
+        "accept-encoding",
+        "access-control-request-headers",
+        "access-control-request-method",
+        "connection",
+        "content-length",
+        "cookie",
+        "cookie2",
+        "date",
+        "dnt",
+        "expect",
+        "host",
+        "keep-alive",
+        "origin",
+        "referer",
+        "set-cookie",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "user-agent",
+        "via",
+        "x-http-method",
+        "x-http-method-override",
+        "x-method-override",
+    ];
+    !name.is_empty()
+        && name.len() <= 256
+        && name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+        && !forbidden.contains(&name.as_str())
+        && !name.starts_with("sec-")
+        && !name.starts_with("proxy-")
+}
+
+/// Standard base64 (with or without padding), for request bodies.
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0;
+    for byte in text.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// JSON with every character outside printable ASCII escaped, so it fits
+/// in an HTTP header.
+pub fn header_json(value: &serde_json::Value) -> String {
+    let text = value.to_string();
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if (' '..='~').contains(&c) {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
 }
 
 /// A file name for a download: the server's, the address's, or "download".
@@ -293,6 +409,42 @@ pub fn clean_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_set_only_their_own_headers_and_methods() {
+        assert!(header_allowed("Content-Type"));
+        assert!(header_allowed("X-Requested-With"));
+        assert!(header_allowed("Authorization"));
+        for name in [
+            "Cookie",
+            "Host",
+            "Origin",
+            "Referer",
+            "Sec-Fetch-Site",
+            "Proxy-Authorization",
+            "Content-Length",
+            "X-HTTP-Method-Override",
+            "bad:name",
+            "",
+        ] {
+            assert!(!header_allowed(name), "{name}");
+        }
+        assert_eq!(method("delete"), Some(reqwest::Method::DELETE));
+        assert_eq!(method("CONNECT"), None);
+        assert_eq!(method("TRACE"), None);
+    }
+
+    #[test]
+    fn bodies_decode_and_headers_stay_ascii() {
+        assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(base64_decode("aGVsbG8").unwrap(), b"hello");
+        assert_eq!(base64_decode("").unwrap(), b"");
+        assert!(base64_decode("not*base64").is_none());
+        let json = header_json(&serde_json::json!([["x-name", "caf\u{e9} \u{1f600}"]]));
+        assert!(json.is_ascii());
+        let back: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(back[0][1], "caf\u{e9} \u{1f600}");
+    }
 
     #[test]
     fn private_and_reserved_addresses_are_refused() {

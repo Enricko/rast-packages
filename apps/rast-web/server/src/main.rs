@@ -1,13 +1,16 @@
 //! RAST Web's server program. RAST starts it next to itself (App Center
 //! package `rast-web`) and forwards `/api/rastweb/*` to it after its own
 //! sign-in, CSRF and access checks. It fetches the pages and files the
-//! window's engine draws: public addresses only, with each account's own
-//! cookies (kept in the app's folder), and saves downloads into the
-//! account's Home → Downloads.
+//! window's engine draws and its pages' scripts ask for: public addresses
+//! only, with each account's own cookies (kept in the app's folder) or none,
+//! as the window's worker says. It keeps the sites' storage
+//! (`localStorage`) per account and saves downloads into the account's
+//! Home → Downloads.
 
 mod host;
 mod net;
 mod sites;
+mod storage;
 
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt as _;
@@ -34,6 +37,9 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The engine the window runs (engine/Cargo.toml).
 const ENGINE: &str = "blitz 0.3.0-beta.6";
 
+/// A page's request body: at most this much.
+const MAX_SENT: usize = 16 * 1024 * 1024;
+
 /// Downloads go through RAST's file API, which takes at most this much.
 const MAX_DOWNLOAD: usize = 64 * 1024 * 1024;
 const DOWNLOADS: &str = "/Downloads";
@@ -52,6 +58,8 @@ struct App {
     host: Host,
     data: PathBuf,
     accounts: Mutex<HashMap<i64, Arc<Account>>>,
+    /// For requests that carry no cookies (a page's requests to other sites).
+    anonymous: reqwest::Client,
 }
 
 type Shared = Arc<App>;
@@ -97,6 +105,7 @@ async fn run() -> Result<(), String> {
         host,
         data,
         accounts: Mutex::new(HashMap::new()),
+        anonymous: net::client(None),
     });
     let _ = std::fs::remove_file(&socket);
     let listener = tokio::net::UnixListener::bind(&socket)
@@ -111,7 +120,14 @@ fn router(app: Shared) -> Router {
     Router::new()
         .route("/api/rastweb/status", get(status))
         .route("/api/rastweb/start", get(start))
-        .route("/api/rastweb/fetch", post(fetch))
+        .route(
+            "/api/rastweb/fetch",
+            post(fetch).layer(axum::extract::DefaultBodyLimit::max(
+                MAX_SENT * 4 / 3 + 64 * 1024,
+            )),
+        )
+        .route("/api/rastweb/cookie", post(cookie))
+        .route("/api/rastweb/storage", get(storage_get).put(storage_put))
         .route("/api/rastweb/download", post(download))
         .route("/api/rastweb/clear", post(clear))
         .layer(middleware::from_fn_with_state(app.clone(), from_rast))
@@ -160,7 +176,7 @@ fn refuse(status: StatusCode, code: &str, message: &str) -> Response {
 }
 
 async fn status() -> Json<Value> {
-    Json(json!({"version": VERSION, "engine": ENGINE}))
+    Json(json!({"version": VERSION, "engine": ENGINE, "userAgent": net::USER_AGENT}))
 }
 
 impl App {
@@ -183,7 +199,7 @@ impl App {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         let account = Arc::new(Account {
-            client: net::client(cookies.clone()),
+            client: net::client(Some(cookies.clone())),
             cookies,
             sites: std::sync::Mutex::new(sites),
             saving: std::sync::Mutex::new(()),
@@ -265,22 +281,78 @@ struct FetchRequest {
     referer: Option<String>,
     #[serde(default)]
     language: Option<String>,
+    /// Whether the account's cookies go with it (a page's request to another
+    /// site goes without). Defaults to yes.
+    #[serde(default)]
+    credentials: Option<bool>,
+    /// Headers a page's script set (those browsers keep for themselves are
+    /// dropped).
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+    /// A page's request body, base64 (in place of `form`).
+    #[serde(default)]
+    body: Option<String>,
+    /// The page's origin, for requests a page's script makes.
+    #[serde(default)]
+    origin: Option<String>,
+    /// A page whose `document.cookie` to send back (`X-Web-Cookie`); a page
+    /// the person opens (`main`) always gets its own.
+    #[serde(default)]
+    cookie_for: Option<String>,
+    /// A CORS preflight (`OPTIONS`) for this method and these headers.
+    #[serde(default)]
+    preflight: Option<Preflight>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preflight {
+    method: String,
+    #[serde(default)]
+    headers: String,
+}
+
+impl FetchRequest {
+    fn page(url: String, method: Option<String>, form: Vec<(String, String)>) -> Self {
+        FetchRequest {
+            url,
+            method,
+            form,
+            main: true,
+            referer: None,
+            language: None,
+            credentials: None,
+            headers: Vec::new(),
+            body: None,
+            origin: None,
+            cookie_for: None,
+            preflight: None,
+        }
+    }
+
+    fn credentials(&self) -> bool {
+        self.credentials.unwrap_or(true)
+    }
 }
 
 /// POST /api/rastweb/fetch — one page or file. The answer's body is its
 /// bytes; `X-Web-Url` (where it ended up), `X-Web-Status`, `X-Web-Type` and
-/// `X-Web-Disposition` describe it. 422 with a message when it could not be
-/// had.
+/// `X-Web-Disposition` describe it, `X-Web-Headers` holds its headers
+/// (JSON `[[name, value], …]`, no `Set-Cookie`) and `X-Web-Cookie` the
+/// asked page's `document.cookie` (JSON string). 422 with a message when it
+/// could not be had.
 async fn fetch(
     State(app): State<Shared>,
     axum::Extension(User(user)): axum::Extension<User>,
     Json(asked): Json<FetchRequest>,
 ) -> Response {
     let account = app.account(user).await;
-    match fetch_one(&account, &asked, net::MAX_BYTES).await {
+    match fetch_one(&app, &account, &asked, net::MAX_BYTES).await {
         Ok(fetched) => {
-            if asked.main {
+            if asked.credentials() && (asked.main || fetched.set_cookie) {
                 app.save_cookies(user, &account);
+            }
+            if asked.main {
                 let page = (200..300).contains(&fetched.status)
                     && asked
                         .method
@@ -313,6 +385,27 @@ async fn fetch(
             put("x-web-status", &fetched.status.to_string());
             put("x-web-type", &fetched.content_type);
             put("x-web-disposition", &fetched.disposition);
+            put(
+                "x-web-headers",
+                &net::header_json(&json!(
+                    fetched
+                        .headers
+                        .iter()
+                        .map(|(n, v)| [n.as_str(), v.as_str()])
+                        .collect::<Vec<_>>()
+                )),
+            );
+            let cookie_page = if asked.main {
+                Some(fetched.url.as_str())
+            } else {
+                asked.cookie_for.as_deref()
+            };
+            if let Some(page) = cookie_page.and_then(|u| Url::parse(u).ok()) {
+                put(
+                    "x-web-cookie",
+                    &net::header_json(&json!(document_cookie(&account, &page))),
+                );
+            }
             put("content-type", "application/octet-stream");
             put("cache-control", "no-store");
             (StatusCode::OK, headers, Body::from(fetched.bytes)).into_response()
@@ -322,6 +415,7 @@ async fn fetch(
 }
 
 async fn fetch_one(
+    app: &App,
     account: &Account,
     asked: &FetchRequest,
     max: usize,
@@ -329,34 +423,85 @@ async fn fetch_one(
     let url = Url::parse(asked.url.trim())
         .map_err(|_| Refused("Type a web address, such as example.com.".into()))?;
     net::check_url(&url)?;
-    let post = asked
+    let client = if asked.credentials() {
+        &account.client
+    } else {
+        &app.anonymous
+    };
+    let method = match asked
         .method
         .as_deref()
-        .is_some_and(|m| m.eq_ignore_ascii_case("POST"));
-    let request = if post {
-        account
-            .client
+        .filter(|_| asked.preflight.is_none())
+    {
+        Some(name) => net::method(name)
+            .ok_or_else(|| Refused(format!("RAST Web sends no {name} requests.")))?,
+        None if asked.preflight.is_some() => reqwest::Method::OPTIONS,
+        None => reqwest::Method::GET,
+    };
+    let mut request = if let Some(body) = &asked.body {
+        let bytes = net::base64_decode(body)
+            .filter(|b| b.len() <= MAX_SENT)
+            .ok_or_else(|| Refused("That request's body is unreadable or too large.".into()))?;
+        client.request(method, url).body(bytes)
+    } else if method == reqwest::Method::POST {
+        client
             .post(url)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(net::form_body(&asked.form))
     } else if asked.form.is_empty() {
-        account.client.get(url)
+        client.request(method, url)
     } else {
-        account.client.get(net::with_query(url, &asked.form))
+        client.request(method, net::with_query(url, &asked.form))
     };
     let accept = if asked.main {
         "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
     } else {
         "*/*"
     };
-    let mut request = request.header("accept", accept).header(
-        "accept-language",
+    let set_by_page = |name: &str| {
         asked
-            .language
-            .as_deref()
-            .filter(|l| l.len() < 100)
-            .unwrap_or("en-US,en;q=0.9"),
-    );
+            .headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case(name))
+    };
+    if !set_by_page("accept") {
+        request = request.header("accept", accept);
+    }
+    if !set_by_page("accept-language") {
+        request = request.header(
+            "accept-language",
+            asked
+                .language
+                .as_deref()
+                .filter(|l| l.len() < 100)
+                .unwrap_or("en-US,en;q=0.9"),
+        );
+    }
+    for (name, value) in asked.headers.iter().take(64) {
+        if net::header_allowed(name) && value.len() <= 8192 {
+            request = request.header(name.as_str(), value.as_str());
+        }
+    }
+    if let Some(preflight) = &asked.preflight {
+        let wanted = net::method(&preflight.method)
+            .ok_or_else(|| Refused(format!("RAST Web sends no {} requests.", preflight.method)))?;
+        request = request.header("access-control-request-method", wanted.as_str());
+        let names: Vec<String> = preflight
+            .headers
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| net::header_allowed(h))
+            .take(64)
+            .collect();
+        if !names.is_empty() {
+            request = request.header("access-control-request-headers", names.join(","));
+        }
+    }
+    if let Some(origin) = asked.origin.as_deref().and_then(|o| Url::parse(o).ok())
+        && matches!(origin.scheme(), "http" | "https")
+    {
+        request = request.header("origin", origin.origin().ascii_serialization());
+    }
     if let Some(referer) = asked.referer.as_deref().and_then(|r| Url::parse(r).ok()) {
         // Only the site's own address, as browsers send by default.
         request = request.header("referer", referer.origin().ascii_serialization() + "/");
@@ -366,6 +511,125 @@ async fn fetch_one(
         .await
         .map_err(|e| Refused(net::describe(&e)))?;
     net::read(response, max).await
+}
+
+/// The page's `document.cookie`: the account's cookies for it, without the
+/// ones its scripts may not read (`HttpOnly`).
+fn document_cookie(account: &Account, page: &Url) -> String {
+    let store = account.cookies.lock().unwrap_or_else(|e| e.into_inner());
+    store
+        .matches(page)
+        .into_iter()
+        .filter(|c| c.http_only() != Some(true))
+        .map(|c| format!("{}={}", c.name(), c.value()))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CookieRequest {
+    url: String,
+    /// `document.cookie = …`
+    #[serde(default)]
+    set: Option<String>,
+}
+
+/// POST /api/rastweb/cookie — a page's `document.cookie`, after setting one
+/// when `set` is given (cookies marked `HttpOnly` are ignored there, as
+/// browsers do) → `{cookie}`.
+async fn cookie(
+    State(app): State<Shared>,
+    axum::Extension(User(user)): axum::Extension<User>,
+    Json(asked): Json<CookieRequest>,
+) -> Response {
+    let Ok(page) = Url::parse(&asked.url) else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "bad_url",
+            "That is not a web address.",
+        );
+    };
+    if !matches!(page.scheme(), "http" | "https") {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "bad_url",
+            "That is not a web address.",
+        );
+    }
+    let account = app.account(user).await;
+    if let Some(set) = asked.set.as_deref().filter(|s| s.len() <= 4096) {
+        let stored = match cookie_store::RawCookie::parse(set) {
+            Ok(raw) if raw.http_only() != Some(true) => {
+                let mut store = account.cookies.lock().unwrap_or_else(|e| e.into_inner());
+                store.insert_raw(&raw, &page).is_ok()
+            }
+            _ => false,
+        };
+        if stored {
+            app.save_cookies(user, &account);
+        }
+    }
+    Json(json!({ "cookie": document_cookie(&account, &page) })).into_response()
+}
+
+#[derive(Deserialize)]
+struct StorageQuery {
+    origin: String,
+}
+
+/// GET /api/rastweb/storage?origin=… — a site's `localStorage` → `{items}`.
+async fn storage_get(
+    State(app): State<Shared>,
+    axum::Extension(User(user)): axum::Extension<User>,
+    axum::extract::Query(asked): axum::extract::Query<StorageQuery>,
+) -> Response {
+    match storage::origin(&asked.origin) {
+        Some(origin) => {
+            let folder = app.account_file(user, "storage");
+            Json(json!({ "items": storage::load(&folder, &origin) })).into_response()
+        }
+        None => refuse(StatusCode::BAD_REQUEST, "bad_origin", "That is not a site."),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageWrite {
+    origin: String,
+    items: HashMap<String, String>,
+}
+
+/// PUT /api/rastweb/storage — keeps a site's `localStorage` (whole).
+async fn storage_put(
+    State(app): State<Shared>,
+    axum::Extension(User(user)): axum::Extension<User>,
+    Json(asked): Json<StorageWrite>,
+) -> Response {
+    let Some(origin) = storage::origin(&asked.origin) else {
+        return refuse(StatusCode::BAD_REQUEST, "bad_origin", "That is not a site.");
+    };
+    if storage::size(&asked.items) > storage::MAX_BYTES {
+        return refuse(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "A site keeps at most 5 MiB.",
+        );
+    }
+    let account = app.account(user).await;
+    let folder = app.account_file(user, "storage");
+    let _turn = account.saving.lock().unwrap_or_else(|e| e.into_inner());
+    match storage::save(&folder, &origin, &asked.items) {
+        Ok(()) => Json(json!({ "saved": true })).into_response(),
+        Err(error) => {
+            tracing::warn!(user, "storage was not saved: {error}");
+            refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "not_saved",
+                "The site's storage was not kept.",
+            )
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -386,15 +650,8 @@ async fn download(
     Json(asked): Json<DownloadRequest>,
 ) -> Response {
     let account = app.account(user).await;
-    let request = FetchRequest {
-        url: asked.url,
-        method: asked.method,
-        form: asked.form,
-        main: true,
-        referer: None,
-        language: None,
-    };
-    let fetched = match fetch_one(&account, &request, MAX_DOWNLOAD).await {
+    let request = FetchRequest::page(asked.url, asked.method, asked.form);
+    let fetched = match fetch_one(&app, &account, &request, MAX_DOWNLOAD).await {
         Ok(fetched) => fetched,
         Err(Refused(message)) => {
             return refuse(StatusCode::UNPROCESSABLE_ENTITY, "unavailable", &message);
@@ -484,7 +741,8 @@ fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
         .unwrap_or_else(|| format!("{stem} ({}){ext}", std::process::id()))
 }
 
-/// POST /api/rastweb/clear — forgets the account's cookies (sign-ins).
+/// POST /api/rastweb/clear — forgets the account's cookies (sign-ins), the
+/// sites' storage and the start page's sites.
 async fn clear(
     State(app): State<Shared>,
     axum::Extension(User(user)): axum::Extension<User>,

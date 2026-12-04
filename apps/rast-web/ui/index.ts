@@ -1,9 +1,12 @@
 // RAST Web: a browser written in Rust. Pages are drawn on the person's own
-// device by Blitz (HTML and CSS in Rust, compiled to WebAssembly) in a
-// worker (worker.js), so scrolling and typing need no round trip to the
-// server. The package's server program fetches pages (public addresses
-// only, the account's own cookies and start-page shortcuts). Pages run no
-// JavaScript; a page built by its scripts gets a note saying so.
+// device by Blitz (HTML and CSS in Rust, compiled to WebAssembly), so
+// scrolling and typing need no round trip to the server. Each page runs in a
+// worker of its own with an opaque origin (page/main.js): its JavaScript
+// runs there against Blitz's document. The window's worker (worker.js) hosts
+// those page workers, draws their frames and applies a browser's rules to
+// what they fetch. The package's server program fetches pages (public
+// addresses only) and keeps the account's cookies, site storage and
+// start-page shortcuts.
 
 import type { AppContext, AppInstance } from "../../core/app";
 import { h } from "../../core/dom";
@@ -122,7 +125,8 @@ export function mountWeb(ctx: AppContext): AppInstance {
       for (const done of stateWaiters.splice(0)) done();
     }
     else if (m.type === "offer") offer(m as unknown as Offer);
-    else if (m.type === "hint") showNotice(String(m.text));
+    else if (m.type === "hint" || m.type === "notice") showNotice(String(m.text));
+    else if (m.type === "open" && typeof m.url === "string") ctx.openApp("rastweb", { url: m.url });
     else if (m.type === "clipboard") void navigator.clipboard?.writeText(String(m.text)).catch(() => undefined);
     else if (m.type === "failed") showNotice(String(m.message));
   };
@@ -236,6 +240,7 @@ export function mountWeb(ctx: AppContext): AppInstance {
           if (!ok) return;
           try {
             await ctx.api.post(`${API}/clear`, {});
+            send({ type: "cleared" });
             send({ type: "start", start: startInfo() });
             showNotice("Browsing data is cleared.");
           } catch (error) {

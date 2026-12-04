@@ -1,30 +1,43 @@
-// RAST Web's worker: runs the page engine (Blitz, WebAssembly) off the
-// desktop's thread and draws into the window's canvas (an OffscreenCanvas).
-// Pages and their files come from the package's server program
-// (`/api/rastweb/fetch`); the engine runs no page JavaScript.
+// RAST Web's host worker: it keeps the window's back and forward, the
+// files pages use, their cookies and storage, and draws the window's canvas
+// (an OffscreenCanvas). Each page runs in a worker of its own (page.js,
+// started from a `data:` address, so it has an opaque origin and reaches
+// nothing of RAST's): the engine (Blitz, WebAssembly) and the page's
+// scripts run there and send their frames here.
 //
-// Messages from the window: init, open, home, start (the start page's search
-// engine and colours), back, forward, reload, stop, pointer, wheel, key,
-// text, paste, resize, scrollBy, scrollTo.
-// To the window: ready, state, offer (a file to save), hint (a note about
-// the page), clipboard, failed.
+// Everything a page asks for goes through here, with a browser's rules:
+// the account's cookies go only to the page's own site (third-party cookies
+// stay out), and cross-origin reads need the site's CORS consent. Pages and
+// files come from the package's server program (`/api/rastweb/fetch`),
+// which reaches public addresses only.
+//
+// Messages from the window: init, csrf, open, home, start, back, forward,
+// reload, stop, pointer, wheel, key, text, paste, resize, scrollBy,
+// scrollTo, cleared.
+// To the window: ready, state, offer (a file to save), hint and notice
+// (notes about the page), clipboard, open (a new window), failed.
 
-import init, { Engine } from "./engine/rast_web_engine.js";
-
-/** Files fetched at once for a page. */
-const PARALLEL = 8;
 /** Files kept for pages that use them again (logos, styles, fonts). */
 const CACHE_BYTES = 96 * 1024 * 1024;
+/** The most a page may send in one request. */
+const MAX_SENT = 16 * 1024 * 1024;
+/** A click or key press lets a page open a window or copy text this long. */
+const ACTIVATION_MS = 5000;
 
-let engine = null;
 let canvas = null;
 let paint2d = null;
 let csrf = "";
 let api = "/api/rastweb";
 let language = "en-US";
+let userAgent = "";
+let size = { width: 800, height: 600, scale: 1 };
+/** The engine, compiled once, and the fonts, for every page's worker. */
+let wasmModule = null;
+let fonts = [];
+/** page.js as a `data:` address. */
+let pageAddress = "";
 
-/** Sites that work well without JavaScript, for a start page with few of
- *  the person's own. */
+/** Well-known sites, for a start page with few of the person's own. */
 const SUGGESTED = [
   { url: "https://en.wikipedia.org/", title: "Wikipedia" },
   { url: "https://news.ycombinator.com/", title: "Hacker News" },
@@ -44,32 +57,36 @@ const SEARCH_SITES = [
 /** Tile colours, chosen by the site's name. */
 const TILE_COLORS = ["#c2552d", "#2f6fdd", "#1f8f5f", "#8a4fd6", "#c23f74", "#0f8a9c", "#b07a12", "#5b6472"];
 
+
 /** The start page's search form and colours (from the window). */
 let startInfo = { action: "https://www.bing.com/search", param: "q", label: "Bing", dark: false };
 
-/** Back and forward: `{url, scroll}`; the start page is the url "". */
+/** Back and forward: `{url, scroll, doc, state}`; the start page is the
+ *  url "". Entries a page made with `pushState` share its `doc`. */
 const history = [];
 let at = -1;
-/** The page shown: `{url, title}`; `loading` while one is on its way. */
-let page = { url: "", title: "" };
+
+/** The page shown (`doc`) and the one on its way (`next`): `{id, worker,
+ *  url, origin, title, scripted, notices}`. */
+let doc = null;
+let next = null;
+let docIds = 0;
 let loading = false;
 let navigation = 0;
 let error = "";
+/** When the person last clicked, typed or scrolled. */
+let lastInput = -1e9;
+let lastState = "";
+let pageState = { title: "", cursor: "default", link: "", waiting: 0, scroll: 0, height: 0 };
 
-const queue = [];
-let running = 0;
-/** When the person last scrolled, pointed or typed, or a page opened: the
- *  page's own motion (fading scroll bars, transitions) is drawn for a while
- *  after. */
-let lastInput = 0;
-const MOTION_MS = 5000;
-let motionTimer = 0;
+/** `localStorage` by origin (kept by the server) and `sessionStorage` by
+ *  origin (this window only). */
+const localStore = new Map();
+const localTimers = new Map();
+const sessionStore = new Map();
+
 const cache = new Map();
 let cacheBytes = 0;
-
-let frameAsked = false;
-let dirty = true;
-let lastState = "";
 
 const post = (message, transfer) => self.postMessage(message, transfer || []);
 
@@ -77,8 +94,12 @@ self.onmessage = async (event) => {
   const m = event.data;
   try {
     if (m.type === "init") return await start(m);
-    if (!engine) return;
-    if (m.type === "pointer" || m.type === "wheel" || m.type === "scrollBy" || m.type === "scrollTo" || m.type === "key" || m.type === "text") lastInput = performance.now();
+    if (!wasmModule) return;
+    if (m.type === "pointer" || m.type === "wheel" || m.type === "scrollBy" || m.type === "scrollTo" || m.type === "key" || m.type === "text" || m.type === "paste") {
+      if (m.type !== "pointer" || m.kind === 1 || m.kind === 2 || m.type === "key") lastInput = performance.now();
+      if (doc) doc.worker.postMessage(m);
+      return;
+    }
     switch (m.type) {
       case "csrf":
         csrf = m.csrf;
@@ -93,52 +114,41 @@ self.onmessage = async (event) => {
         break;
       case "start":
         startInfo = { ...startInfo, ...m.start };
-        if (!page.url && !loading) await showStart({ push: false });
+        if (doc && !doc.url && !loading) await showStart({ push: false });
         break;
       case "back":
-        void travel(-1);
+        void traverse(-1);
         break;
       case "forward":
-        void travel(1);
+        void traverse(1);
         break;
       case "reload":
         if (history[at] && !history[at].url) await showStart({ push: false });
-        else if (history[at]) void open({ url: history[at].url, method: "GET", form: [] }, { push: false, scroll: engine.scroll_y() });
+        else if (history[at]) void open({ url: history[at].url, method: "GET", form: [] }, { push: false, scroll: pageState.scroll });
         break;
       case "stop":
         navigation += 1;
         loading = false;
-        break;
-      case "pointer":
-        engine.pointer(m.kind, m.x, m.y, m.button, m.mods);
-        break;
-      case "wheel":
-        engine.wheel(m.dx, m.dy, m.mods);
-        break;
-      case "scrollBy":
-        engine.scroll_by(m.dy);
-        break;
-      case "scrollTo":
-        engine.scroll_to(m.y);
-        break;
-      case "key":
-        engine.key(m.down, m.key, m.code, m.mods, m.repeat, m.location, m.text ?? undefined);
-        break;
-      case "text":
-        engine.commit_text(m.text);
-        break;
-      case "paste":
-        engine.paste(m.text);
+        if (next) {
+          next.worker.terminate();
+          next = null;
+        }
+        sendState();
         break;
       case "resize":
-        engine.resize(m.width, m.height, m.scale);
-        dirty = true;
+        size = { width: m.width, height: m.height, scale: m.scale };
+        for (const d of [doc, next]) if (d) d.worker.postMessage({ type: "resize", ...size });
+        break;
+      case "cleared":
+        localStore.clear();
+        sessionStore.clear();
+        cache.clear();
+        cacheBytes = 0;
         break;
     }
   } catch (e) {
     post({ type: "failed", message: String(e && e.message ? e.message : e) });
   }
-  ask();
 };
 
 async function start(m) {
@@ -147,55 +157,237 @@ async function start(m) {
   csrf = m.csrf;
   api = m.api || api;
   language = m.language || language;
+  size = { width: m.width, height: m.height, scale: m.scale };
   if (m.start) startInfo = { ...startInfo, ...m.start };
-  await init({ module_or_path: new URL("./engine/rast_web_engine_bg.wasm", import.meta.url) });
-  engine = new Engine(m.width, m.height, m.scale);
-  const fonts = await Promise.all(
-    m.fonts.map(async (font) => {
-      const response = await fetch(new URL(font.file, import.meta.url), { credentials: "same-origin" });
-      return { bytes: new Uint8Array(await response.arrayBuffer()), generic: font.generic };
+  const here = (file) => new URL(file, self.location.href);
+  const [compiled, page, loaded, status] = await Promise.all([
+    WebAssembly.compileStreaming(fetch(here("./engine/rast_web_engine_bg.wasm"), { credentials: "same-origin" })),
+    fetch(here("./page.js"), { credentials: "same-origin" }).then((r) => {
+      if (!r.ok) throw new Error(`page.js (${r.status})`);
+      return r.text();
     }),
-  );
-  for (const font of fonts) engine.add_font(font.bytes, font.generic);
+    Promise.all(
+      m.fonts.map(async (font) => {
+        const response = await fetch(here(font.file), { credentials: "same-origin" });
+        return { bytes: await response.arrayBuffer(), generic: font.generic };
+      }),
+    ),
+    fetch(`${api}/status`, { credentials: "same-origin" })
+      .then((r) => (r.ok ? r.json() : {}))
+      .catch(() => ({})),
+  ]);
+  wasmModule = compiled;
+  pageAddress = `data:text/javascript;charset=utf-8,${encodeURIComponent(page)}`;
+  fonts = loaded;
+  userAgent = status.userAgent || "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
   post({ type: "ready" });
   if (m.url) await open({ url: m.url, method: "GET", form: [] }, { push: true });
   else await showStart({ push: true });
 }
 
+// ------------------------------------------------------------------ page workers
+
+/** Starts a page's worker; it replaces the page shown at its first frame. */
+async function startDocument({ url, html, scripted, referrer = "", scroll = 0, state = null, cookie = null }) {
+  const origin = originOf(url);
+  const live = scripted && origin !== "null";
+  const [local, pageCookie] = await Promise.all([live ? loadLocal(origin) : {}, !live ? "" : typeof cookie === "string" ? cookie : documentCookie(url)]);
+  if (next) next.worker.terminate();
+  const worker = new Worker(pageAddress, { name: "RAST Web page" });
+  const d = { id: ++docIds, worker, url, origin, title: "", scripted, notices: 0, lastNotice: 0, html, referrer };
+  next = d;
+  worker.onmessage = (event) => {
+    try {
+      fromPage(d, event.data);
+    } catch (e) {
+      console.error("RAST Web: a page's message failed", e);
+    }
+  };
+  worker.onerror = (event) => {
+    event.preventDefault();
+    console.error(`RAST Web: a page's worker stopped: ${event.message} (${event.filename}:${event.lineno})`);
+    if (d === next || d === doc) {
+      loading = false;
+      error = `The page stopped: ${event.message || "its engine failed"}.`;
+      sendState();
+    }
+  };
+  worker.postMessage({
+    type: "boot",
+    module: wasmModule,
+    fonts,
+    url,
+    html,
+    scripted,
+    referrer,
+    scroll,
+    width: size.width,
+    height: size.height,
+    scale: size.scale,
+    dark: startInfo.dark,
+    language,
+    userAgent,
+    cookie: pageCookie,
+    local,
+    session: sessionStore.get(origin) || {},
+    historyLength: history.length,
+    historyState: state,
+  });
+  return d;
+}
+
+/** The page's first frame: it becomes the page shown. */
+function swapIn(d) {
+  if (doc && doc !== d) doc.worker.terminate();
+  doc = d;
+  next = null;
+  loading = false;
+  pageState = { title: "", cursor: "default", link: "", waiting: 0, scroll: 0, height: 0 };
+  sendState();
+}
+
+const PAGE_MESSAGES = new Set(["frame", "state", "navigate", "history", "traverse", "fetch", "local", "session", "cookie", "clipboard", "open", "notice", "console", "failed", "broken"]);
+
+/** A message from a page's worker. The page is untrusted: everything is
+ *  checked here. */
+function fromPage(d, m) {
+  if (!m || typeof m !== "object" || !PAGE_MESSAGES.has(m.type)) return;
+  if (d !== doc && d !== next) return;
+  switch (m.type) {
+    case "frame":
+      if (d === next) swapIn(d);
+      draw(m);
+      d.worker.postMessage({ type: "drawn" });
+      break;
+    case "state":
+      if (d !== doc) return;
+      pageState = {
+        title: String(m.title || "").slice(0, 300),
+        cursor: typeof m.cursor === "string" ? m.cursor.slice(0, 40) : "default",
+        link: typeof m.link === "string" ? m.link.slice(0, 2048) : "",
+        waiting: Number(m.waiting) || 0,
+        scroll: Number(m.scroll) || 0,
+        height: Number(m.height) || 0,
+      };
+      if (d.url) d.title = pageState.title;
+      sendState();
+      break;
+    case "navigate": {
+      if (d !== doc) return;
+      const url = webAddress(m.url);
+      if (!url) return;
+      const method = m.method === "POST" ? "POST" : "GET";
+      const form = Array.isArray(m.form) ? m.form.filter((p) => Array.isArray(p) && p.length === 2).map(([k, v]) => [String(k), String(v)]).slice(0, 2000) : [];
+      void open({ url, method, form }, { push: !m.replace, referrer: d.url });
+      break;
+    }
+    case "history":
+      if (d !== doc) return;
+      pageHistory(d, m);
+      break;
+    case "traverse":
+      if (d !== doc) return;
+      void traverse(Math.trunc(Number(m.delta) || 0));
+      break;
+    case "fetch":
+      void pageFetch(d, m);
+      break;
+    case "local":
+      if (d.origin !== "null" && m.items && typeof m.items === "object") saveLocal(d.origin, m.items);
+      break;
+    case "session":
+      if (d.origin !== "null" && m.items && typeof m.items === "object") sessionStore.set(d.origin, copyItems(m.items));
+      break;
+    case "cookie":
+      if (d.origin !== "null" && typeof m.text === "string") void setCookie(d, m.text.slice(0, 4096));
+      break;
+    case "clipboard":
+      if (d === doc && typeof m.text === "string" && activated()) post({ type: "clipboard", text: m.text.slice(0, 1 << 20) });
+      break;
+    case "open": {
+      const url = webAddress(m.url);
+      if (d === doc && url && activated()) {
+        lastInput = -1e9;
+        post({ type: "open", url });
+      }
+      break;
+    }
+    case "notice": {
+      const now = performance.now();
+      if (d !== doc || d.notices >= 20 || now - d.lastNotice < 1000) return;
+      d.notices += 1;
+      d.lastNotice = now;
+      post({ type: "notice", text: `${hostName(d.url)} says: ${String(m.text).slice(0, 500)}` });
+      break;
+    }
+    case "console":
+      d.logged = (d.logged || 0) + 1;
+      if (d.logged <= 50) console.warn(`[page ${hostName(d.url)}]`, String(m.text).slice(0, 4000));
+      break;
+    case "broken":
+      // The engine stopped inside this page's scripts: the page again,
+      // drawn from its HTML alone.
+      if (d.scripted && !d.reopened) {
+        d.reopened = true;
+        const scroll = d === doc ? pageState.scroll : 0;
+        void startDocument({ url: d.url, html: d.html, scripted: false, referrer: d.referrer, scroll });
+        post({ type: "notice", text: "RAST Web shows this page without its scripts: they stopped its engine." });
+      }
+      break;
+    case "failed":
+      if (d === next) {
+        next.worker.terminate();
+        next = null;
+        loading = false;
+      }
+      error = `The page stopped: ${String(m.message).slice(0, 300)}`;
+      sendState();
+      break;
+  }
+}
+
+function activated() {
+  return performance.now() - lastInput < ACTIVATION_MS;
+}
+
+function draw(m) {
+  const width = m.width >>> 0;
+  const height = m.height >>> 0;
+  if (!(m.pixels instanceof ArrayBuffer) || !width || !height || width > 16384 || height > 16384 || m.pixels.byteLength !== width * height * 4) return;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  paint2d.putImageData(new ImageData(new Uint8ClampedArray(m.pixels), width, height), 0, 0);
+}
+
 // ------------------------------------------------------------------ start page
 
 /** The start page: a search box and shortcuts to the sites the person opens
- *  most (kept per account by the server program), filled up with sites that
- *  work well without JavaScript. */
+ *  most (kept per account by the server program), filled up with well-known
+ *  sites. */
 async function showStart(how) {
   let sites = [];
   try {
     const response = await fetch(`${api}/start`, { credentials: "same-origin" });
     if (response.ok) sites = (await response.json()).sites || [];
   } catch {}
-  const hostOf = (url) => {
-    try {
-      return new URL(url).host;
-    } catch {
-      return "";
-    }
-  };
-  const known = new Map([...SUGGESTED, ...SEARCH_SITES].map((s) => [hostOf(s.url), s.title]));
+  const known = new Map([...SUGGESTED, ...SEARCH_SITES].map((s) => [hostName(s.url), s.title]));
   const shown = [];
   const seen = new Set();
   for (const site of [...sites, ...SUGGESTED]) {
-    const host = hostOf(site.url);
+    const host = hostName(site.url);
     if (!host || seen.has(host) || shown.length >= 8) continue;
     seen.add(host);
     shown.push({ url: site.url, name: site.title || known.get(host) || site.guess || host.replace(/^www\./, "") });
   }
-  if (how.push) pushHistory("");
-  page = { url: "", title: "" };
+  const mine = ++navigation;
+  if (how.push) pushHistory({ url: "", doc: 0 });
   error = "";
-  engine.load(startPage(shown), "about:blank");
-  dirty = true;
-  sendState();
-  ask();
+  const d = await startDocument({ url: "about:blank", html: startPage(shown), scripted: false });
+  if (mine !== navigation) return;
+  d.start = true;
+  history[at].doc = d.id;
 }
 
 function startPage(sites) {
@@ -235,75 +427,59 @@ function startPage(sites) {
   </div></body></html>`;
 }
 
-/** Whether a page is built by its scripts: several scripts and little text
- *  in what the site sends. */
-function scripted(html) {
-  if ((html.match(/<script\b/gi) || []).length < 2) return false;
-  const text = html
-    .replace(/<head\b[\s\S]*?<\/head>/i, " ")
-    .replace(/<(script|style|template|svg)\b[\s\S]*?<\/\1>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&[#\w]+;/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  return text.length < 400;
-}
 
 // ------------------------------------------------------------------ pages
 
-async function travel(step) {
-  const next = at + step;
-  if (!history[next]) return;
-  if (history[at]) history[at].scroll = engine.scroll_y();
-  at = next;
+async function traverse(step) {
+  const target = at + step;
+  if (!history[target] || step === 0) return;
+  if (history[at]) history[at].scroll = pageState.scroll;
+  const from = history[at];
+  at = target;
   const entry = history[at];
+  if (doc && entry.doc === doc.id && from && from.doc === doc.id) {
+    // The same page: its own `popstate`.
+    doc.url = entry.url;
+    doc.worker.postMessage({ type: "popstate", url: entry.url, state: entry.state ?? null });
+    sendState();
+    return;
+  }
   if (!entry.url) {
     navigation += 1;
     loading = false;
     await showStart({ push: false });
     return;
   }
-  await open({ url: entry.url, method: "GET", form: [] }, { push: false, scroll: entry.scroll });
+  await open({ url: entry.url, method: "GET", form: [] }, { push: false, scroll: entry.scroll, state: entry.state });
 }
 
-function sameDocument(a, b) {
+function pageHistory(d, m) {
+  const url = m.url === undefined ? d.url : webAddress(m.url);
+  if (!url || originOf(url) !== d.origin) return;
+  let state = null;
   try {
-    const x = new URL(a);
-    const y = new URL(b);
-    x.hash = "";
-    y.hash = "";
-    return x.href === y.href;
-  } catch {
-    return false;
+    state = m.state === undefined ? null : structuredClone(m.state);
+  } catch {}
+  d.url = url;
+  if (m.op === "push") {
+    if (history[at]) history[at].scroll = pageState.scroll;
+    pushHistory({ url, doc: d.id, state });
+  } else if (history[at]) {
+    history[at].url = url;
+    history[at].state = state;
   }
+  sendState();
 }
 
 /** Opens a page: a link, a form, the address bar, Back or Forward. */
 async function open(nav, how) {
-  try {
-    await openPage(nav, how);
-  } finally {
-    ask();
-  }
-}
-
-async function openPage(nav, how) {
-  // A link to a place on the same page only scrolls.
-  if (nav.method === "GET" && !nav.form.length && page.url && sameDocument(nav.url, page.url) && new URL(nav.url).hash) {
-    if (how.push) pushHistory(nav.url);
-    page.url = nav.url;
-    engine.go_to_fragment(decodeURIComponent(new URL(nav.url).hash.slice(1)));
-    dirty = true;
-    sendState();
-    return;
-  }
   const mine = ++navigation;
   loading = true;
   error = "";
   sendState();
   let got;
   try {
-    got = await ask_server({ url: nav.url, method: nav.method, form: nav.form, main: true, referer: page.url || undefined, language });
+    got = await askServer({ url: nav.url, method: nav.method, form: nav.form, main: true, referer: how.referrer || (doc && doc.url) || undefined, language });
   } catch (e) {
     if (mine !== navigation) return;
     loading = false;
@@ -315,11 +491,13 @@ async function openPage(nav, how) {
   const type = got.type.split(";")[0].trim().toLowerCase();
   const attachment = /^\s*attachment/i.test(got.disposition);
   let html;
+  let scripted = false;
   if (!attachment && (type === "text/html" || type === "application/xhtml+xml" || type === "")) {
     html = decode(got.bytes, got.type);
+    scripted = true;
   } else if (!attachment && type.startsWith("image/")) {
     html = `<!doctype html><html><head><title>${escapeHtml(fileName(got.url))}</title></head><body style="margin:0;background:#1c1f24;min-height:100vh;display:flex;align-items:center;justify-content:center"><img src="${escapeHtml(got.url)}" style="max-width:100%;max-height:100vh"></body></html>`;
-    cachePut(got.url, got);
+    cachePut(cacheKey(got.url, true), { url: got.url, status: got.status, headers: got.headers, bytes: got.bytes });
   } else if (!attachment && (type.startsWith("text/") || type === "application/json")) {
     html = `<!doctype html><html><head><title>${escapeHtml(fileName(got.url))}</title></head><body style="margin:0"><pre style="white-space:pre-wrap;font-family:monospace;font-size:13px;padding:12px;margin:0">${escapeHtml(decode(got.bytes, got.type))}</pre></body></html>`;
   } else {
@@ -329,32 +507,21 @@ async function openPage(nav, how) {
     sendState();
     return;
   }
-  if (how.push) pushHistory(got.url);
+  if (how.push) pushHistory({ url: got.url, doc: 0, state: null });
   else if (history[at]) history[at].url = got.url;
-  page = { url: got.url, title: "" };
-  engine.load(html, got.url);
-  lastInput = performance.now();
-  const hint = type === "text/html" && scripted(html);
-  loading = false;
-  dirty = true;
-  if (how.scroll) {
-    engine.update(performance.now());
-    engine.scroll_to(how.scroll);
-  } else {
-    const hash = new URL(got.url).hash;
-    if (hash) {
-      engine.update(performance.now());
-      engine.go_to_fragment(decodeURIComponent(hash.slice(1)));
-    }
+  const d = await startDocument({ url: got.url, html, scripted, referrer: how.referrer || (doc && doc.url) || "", scroll: how.scroll || 0, state: how.state ?? null, cookie: got.cookie });
+  if (mine !== navigation) {
+    d.worker.terminate();
+    if (next === d) next = null;
+    return;
   }
-  sendState();
-  if (hint) post({ type: "hint", text: "This site builds its page with JavaScript, which RAST Web leaves out, so the page may look empty. Sites that send finished pages, like Wikipedia and news sites, show in full." });
+  if (history[at]) history[at].doc = d.id;
 }
 
-function pushHistory(url) {
-  if (history[at]) history[at].scroll = engine.scroll_y();
+function pushHistory(entry) {
+  if (history[at]) history[at].scroll = pageState.scroll;
   history.splice(at + 1);
-  history.push({ url, scroll: 0 });
+  history.push({ scroll: 0, state: null, ...entry });
   at = history.length - 1;
   if (history.length > 200) {
     history.shift();
@@ -362,10 +529,10 @@ function pushHistory(url) {
   }
 }
 
-// ------------------------------------------------------------------ network
+// ------------------------------------------------------------------ the page's requests
 
 /** One page or file from the server program. */
-async function ask_server(body) {
+async function askServer(body) {
   const response = await fetch(`${api}/fetch`, {
     method: "POST",
     credentials: "same-origin",
@@ -374,136 +541,274 @@ async function ask_server(body) {
   });
   if (!response.ok) {
     let message = `That page failed to load (${response.status}).`;
+    const text = await response.text().catch(() => "");
     try {
-      const answer = await response.json();
-      if (answer && answer.message) message = answer.message;
-    } catch {}
+      const answer = JSON.parse(text);
+      if (answer && typeof answer.message === "string") message = answer.message;
+      else if (answer && answer.error && typeof answer.error.message === "string") message = answer.error.message;
+    } catch {
+      if (response.status === 422 && text) console.warn("RAST Web: the server refused a request:", text.slice(0, 300));
+    }
     if (response.status === 401) message = "You are signed out. Sign in again to go on.";
     throw new Error(message);
   }
+  let headers = [];
+  try {
+    headers = JSON.parse(response.headers.get("x-web-headers") || "[]");
+  } catch {}
+  let cookie = null;
+  try {
+    const raw = response.headers.get("x-web-cookie");
+    if (raw !== null) cookie = JSON.parse(raw);
+  } catch {}
   return {
     url: response.headers.get("x-web-url") || body.url,
     status: Number(response.headers.get("x-web-status") || 0),
     type: response.headers.get("x-web-type") || "",
     disposition: response.headers.get("x-web-disposition") || "",
+    headers,
+    cookie,
     bytes: new Uint8Array(await response.arrayBuffer()),
   };
 }
 
-/** A file a page uses: from the cache, `data:` here, else the server. */
-async function file(url) {
-  const kept = cache.get(url);
-  if (kept) {
-    cache.delete(url);
-    cache.set(url, kept);
-    return kept;
+/** A site: its registrable part, roughly (`news.example.co.uk` →
+ *  `example.co.uk`). */
+function siteOf(origin) {
+  let host;
+  try {
+    host = new URL(origin).hostname;
+  } catch {
+    return origin;
   }
-  if (url.startsWith("data:")) {
-    const response = await fetch(url);
-    return { url, bytes: new Uint8Array(await response.arrayBuffer()), status: 200 };
-  }
-  const got = await ask_server({ url, method: "GET", main: false, referer: page.url || undefined, language });
-  if (got.status >= 200 && got.status < 300) cachePut(url, got);
-  return got;
+  if (/^[\d.]+$/.test(host) || host.includes(":")) return host;
+  const parts = host.split(".");
+  if (parts.length <= 2) return host;
+  const second = parts[parts.length - 2];
+  const short = parts[parts.length - 1].length === 2 && /^(co|com|net|org|gov|edu|ac|or|ne|go|gob|nic|mil|ltd|plc|sch)$/.test(second);
+  return parts.slice(short ? -3 : -2).join(".");
 }
 
-function cachePut(url, got) {
-  if (got.bytes.length > 16 * 1024 * 1024) return;
-  if (cache.has(url)) return;
-  cache.set(url, got);
-  cacheBytes += got.bytes.length;
-  for (const [key, value] of cache) {
+const SAFE_HEADERS = new Set(["accept", "accept-language", "content-language", "content-type"]);
+const SAFE_TYPES = new Set(["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"]);
+const EXPOSED = new Set(["cache-control", "content-language", "content-length", "content-type", "expires", "last-modified", "pragma"]);
+
+function header(headers, name) {
+  const found = headers.find(([n]) => n.toLowerCase() === name);
+  return found ? found[1] : null;
+}
+
+/** Whether a site lets `origin` read its answer (CORS). */
+function corsAllows(headers, origin, credentialed) {
+  const allow = header(headers, "access-control-allow-origin");
+  if (allow === null) return false;
+  if (allow.trim() === "*") return !credentialed;
+  if (allow.trim() !== origin) return false;
+  return !credentialed || (header(headers, "access-control-allow-credentials") || "").trim() === "true";
+}
+
+function base64(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) out += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(out);
+}
+
+function cacheKey(url, credentialed) {
+  return `${credentialed ? "c" : "a"} ${url}`;
+}
+
+/** A request from a page's scripts or its engine. */
+async function pageFetch(d, m) {
+  const id = Number(m.id);
+  const reply = (answer, transfer) => {
+    if (d === doc || d === next) d.worker.postMessage({ type: "fetched", id, ...answer }, transfer || []);
+  };
+  try {
+    const url = webAddress(m.url);
+    if (!url) throw new Error("Failed to fetch");
+    const kind = ["fetch", "resource", "script", "module", "image"].includes(m.kind) ? m.kind : "fetch";
+    const method = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"].includes(String(m.method).toUpperCase()) ? String(m.method).toUpperCase() : "GET";
+    const target = originOf(url);
+    const sameOrigin = d.origin !== "null" && target === d.origin;
+    const sameSite = d.origin !== "null" && siteOf(target) === siteOf(d.origin);
+    const mode = kind === "fetch" ? (["cors", "no-cors", "same-origin"].includes(m.mode) ? m.mode : "cors") : kind === "module" ? "cors" : "no-cors";
+    if (mode === "same-origin" && !sameOrigin) throw new Error("Failed to fetch");
+    let credentialed;
+    if (kind === "fetch") credentialed = m.credentials === "include" ? sameSite : m.credentials === "omit" ? false : sameOrigin;
+    else if (kind === "module") credentialed = sameOrigin;
+    else credentialed = sameSite;
+    const headers = Array.isArray(m.headers)
+      ? m.headers
+          .filter((h) => Array.isArray(h) && h.length === 2)
+          .map(([n, v]) => [String(n).toLowerCase().slice(0, 256), String(v).slice(0, 8192)])
+          .slice(0, 64)
+      : [];
+    let body = null;
+    if (m.body instanceof ArrayBuffer && method !== "GET" && method !== "HEAD") {
+      if (m.body.byteLength > MAX_SENT) throw new Error("Failed to fetch: the request is larger than 16 MiB.");
+      body = base64(new Uint8Array(m.body));
+    }
+    const cors = mode === "cors" && !sameOrigin;
+    const cacheable = kind !== "fetch" && method === "GET";
+    if (cacheable) {
+      const kept = cache.get(cacheKey(url, credentialed));
+      if (kept) {
+        cache.delete(cacheKey(url, credentialed));
+        cache.set(cacheKey(url, credentialed), kept);
+        const bytes = kept.bytes.slice().buffer;
+        return reply({ ok: true, status: kept.status, statusText: "", url: kept.url, headers: kept.headers, body: bytes, responseType: "basic", redirected: kept.url !== url }, [bytes]);
+      }
+    }
+    if (cors) {
+      const contentType = (header(headers, "content-type") || "").split(";")[0].trim().toLowerCase();
+      const unsafe = headers.filter(([n]) => !SAFE_HEADERS.has(n) || (n === "content-type" && !SAFE_TYPES.has(contentType))).map(([n]) => n);
+      if (!["GET", "HEAD", "POST"].includes(method) || unsafe.length) {
+        const pre = await askServer({ url, preflight: { method, headers: unsafe.join(",") }, origin: d.origin, credentials: false, language });
+        const allowed = (header(pre.headers, "access-control-allow-methods") || "").split(",").map((s) => s.trim().toUpperCase());
+        const allowedHeaders = (header(pre.headers, "access-control-allow-headers") || "").split(",").map((s) => s.trim().toLowerCase());
+        const wildcard = !credentialed;
+        if (
+          pre.status < 200 ||
+          pre.status > 299 ||
+          !corsAllows(pre.headers, d.origin, credentialed) ||
+          (!["GET", "HEAD", "POST"].includes(method) && !allowed.includes(method) && !(wildcard && allowed.includes("*"))) ||
+          unsafe.some((n) => !allowedHeaders.includes(n) && !(wildcard && allowedHeaders.includes("*")))
+        ) {
+          throw new Error("Failed to fetch: the site gave no CORS consent.");
+        }
+      }
+    }
+    const sendOrigin = cors || (method !== "GET" && method !== "HEAD");
+    const got = await askServer({
+      url,
+      method,
+      headers,
+      body: body ?? undefined,
+      origin: sendOrigin && d.origin !== "null" ? d.origin : undefined,
+      credentials: credentialed,
+      referer: d.url && d.url.startsWith("http") ? d.url : undefined,
+      cookieFor: credentialed && d.url.startsWith("http") ? d.url : undefined,
+      language,
+    });
+    if (got.cookie !== null && credentialed) d.worker.postMessage({ type: "cookie", cookie: got.cookie });
+    let type = "basic";
+    let shownHeaders = got.headers;
+    if (cors) {
+      if (!corsAllows(got.headers, d.origin, credentialed)) throw new Error("Failed to fetch: the site gave no CORS consent.");
+      type = "cors";
+      const expose = (header(got.headers, "access-control-expose-headers") || "").split(",").map((s) => s.trim().toLowerCase());
+      shownHeaders = got.headers.filter(([n]) => EXPOSED.has(n.toLowerCase()) || expose.includes(n.toLowerCase()) || (!credentialed && expose.includes("*")));
+    } else if (mode === "no-cors" && kind === "fetch" && !sameOrigin) {
+      return reply({ ok: true, status: 0, statusText: "", url: "", headers: [], body: null, responseType: "opaque", redirected: false });
+    }
+    if (cacheable && got.status >= 200 && got.status < 300) cachePut(cacheKey(url, credentialed), { url: got.url, status: got.status, headers: shownHeaders, bytes: got.bytes });
+    const bytes = got.bytes.buffer;
+    reply({ ok: true, status: got.status, statusText: "", url: got.url, headers: shownHeaders, body: bytes, responseType: type, redirected: got.url !== url }, [bytes]);
+  } catch (e) {
+    reply({ ok: false, error: String(e && e.message ? e.message : e) });
+  }
+}
+
+function cachePut(key, entry) {
+  if (entry.bytes.length > 16 * 1024 * 1024 || cache.has(key)) return;
+  cache.set(key, { ...entry, bytes: entry.bytes.slice() });
+  cacheBytes += entry.bytes.length;
+  for (const [k, value] of cache) {
     if (cacheBytes <= CACHE_BYTES) break;
-    cache.delete(key);
+    cache.delete(k);
     cacheBytes -= value.bytes.length;
   }
 }
 
-function pump() {
-  for (const wanted of engine.requests()) queue.push({ id: wanted[0], url: wanted[1], navigation });
-  while (running < PARALLEL && queue.length) {
-    const job = queue.shift();
-    if (job.navigation !== navigation) continue;
-    running += 1;
-    file(job.url)
-      .then((got) => {
-        if (job.navigation === navigation) engine.provide(job.id, got.url || job.url, got.bytes);
-      })
-      .catch((e) => {
-        if (job.navigation === navigation) engine.fail(job.id, job.url, String(e.message || e));
-      })
-      .finally(() => {
-        running -= 1;
-        ask();
-      });
+// ------------------------------------------------------------------ cookies and storage
+
+async function documentCookie(url) {
+  try {
+    const response = await fetch(`${api}/cookie`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-csrf-token": csrf },
+      body: JSON.stringify({ url }),
+    });
+    return response.ok ? (await response.json()).cookie || "" : "";
+  } catch {
+    return "";
   }
 }
 
-// ------------------------------------------------------------------ frames
-
-function ask() {
-  if (frameAsked) return;
-  frameAsked = true;
-  const run = () => {
-    frameAsked = false;
-    frame();
-  };
-  if (typeof self.requestAnimationFrame === "function") self.requestAnimationFrame(run);
-  else setTimeout(run, 16);
+async function setCookie(d, text) {
+  if (!d.url.startsWith("http")) return;
+  try {
+    const response = await fetch(`${api}/cookie`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-csrf-token": csrf },
+      body: JSON.stringify({ url: d.url, set: text }),
+    });
+    if (response.ok && (d === doc || d === next)) d.worker.postMessage({ type: "cookie", cookie: (await response.json()).cookie || "" });
+  } catch {}
 }
 
-function frame() {
-  if (!engine) return;
-  const changed = engine.update(performance.now());
-  pump();
-  const nav = engine.navigation();
-  if (nav) void open(nav, { push: true });
-  if (changed || dirty) {
-    dirty = false;
-    draw();
+function copyItems(items) {
+  const out = {};
+  let bytes = 0;
+  for (const [k, v] of Object.entries(items)) {
+    const key = String(k);
+    const value = String(v);
+    bytes += (key.length + value.length) * 2;
+    if (bytes > 5 * 1024 * 1024) break;
+    out[key] = value;
   }
-  const copied = engine.clipboard();
-  if (copied) post({ type: "clipboard", text: copied });
-  sendState();
-  // Files still arriving keep the frames going.
-  if (running || queue.length) ask();
-  // So does the page's own motion, about 30 times a second, for a while.
-  else if (!motionTimer && performance.now() - lastInput < MOTION_MS && engine.animating()) {
-    motionTimer = setTimeout(() => {
-      motionTimer = 0;
-      dirty = true;
-      ask();
-    }, 33);
+  return out;
+}
+
+async function loadLocal(origin) {
+  if (localStore.has(origin)) return localStore.get(origin);
+  try {
+    const response = await fetch(`${api}/storage?origin=${encodeURIComponent(origin)}`, { credentials: "same-origin" });
+    const items = response.ok ? (await response.json()).items || {} : {};
+    localStore.set(origin, items);
+    return items;
+  } catch {
+    return {};
   }
 }
 
-function draw() {
-  const width = engine.device_width();
-  const height = engine.device_height();
-  if (canvas.width !== width || canvas.height !== height) {
-    canvas.width = width;
-    canvas.height = height;
-  }
-  const pixels = engine.paint();
-  paint2d.putImageData(new ImageData(new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, pixels.byteLength), width, height), 0, 0);
+function saveLocal(origin, items) {
+  const kept = copyItems(items);
+  localStore.set(origin, kept);
+  clearTimeout(localTimers.get(origin));
+  localTimers.set(
+    origin,
+    setTimeout(() => {
+      localTimers.delete(origin);
+      void fetch(`${api}/storage`, {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json", "x-csrf-token": csrf },
+        body: JSON.stringify({ origin, items: localStore.get(origin) || {} }),
+      }).catch(() => {});
+    }, 400),
+  );
 }
+
+// ------------------------------------------------------------------ state
 
 function sendState() {
-  const title = page.url ? engine.title() : "";
-  if (title) page.title = title;
+  const url = doc && !doc.start ? doc.url : "";
   const state = {
     type: "state",
-    url: page.url,
-    title: page.title,
+    url,
+    title: url ? pageState.title || (doc && doc.title) || "" : "",
     loading,
     error,
     back: at > 0,
     forward: at < history.length - 1,
-    cursor: engine.cursor(),
-    link: engine.hover_link() || "",
-    waiting: engine.waiting() + queue.length,
-    scroll: Math.round(engine.scroll_y()),
-    height: Math.round(engine.content_height()),
+    cursor: pageState.cursor,
+    link: pageState.link,
+    waiting: pageState.waiting,
+    scroll: pageState.scroll,
+    height: pageState.height,
   };
   const key = JSON.stringify(state);
   if (key === lastState) return;
@@ -511,7 +816,33 @@ function sendState() {
   post(state);
 }
 
-// ------------------------------------------------------------------ text
+// ------------------------------------------------------------------ addresses and text
+
+function webAddress(text) {
+  try {
+    const u = new URL(String(text));
+    return u.protocol === "http:" || u.protocol === "https:" ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function originOf(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.origin : "null";
+  } catch {
+    return "null";
+  }
+}
+
+function hostName(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return "";
+  }
+}
 
 function decode(bytes, contentType) {
   let label = /charset=([^;\s]+)/i.exec(contentType || "")?.[1];
@@ -546,3 +877,4 @@ function fileName(url, disposition = "") {
     return "download";
   }
 }
+

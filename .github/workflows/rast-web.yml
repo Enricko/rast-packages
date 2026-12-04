@@ -215,7 +215,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${{ needs.prepare.outputs.version }}"
-          for f in app.js app.css worker.js engine/rast_web_engine.js engine/rast_web_engine_bg.wasm fonts/LICENSE; do
+          for f in app.js app.css worker.js page.js engine/rast_web_engine_bg.wasm fonts/LICENSE; do
             test -s "rast-web/ui/$f"
           done
           mkdir -p rast-web/bin

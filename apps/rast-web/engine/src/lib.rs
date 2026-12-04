@@ -1,6 +1,7 @@
 //! RAST Web's page engine: Blitz (HTML and CSS in Rust) draws web pages in
-//! the person's own browser, compiled to WebAssembly and run in a worker
-//! (`ui/worker.js`). Pages run no JavaScript.
+//! the person's own browser, compiled to WebAssembly and run in each page's
+//! own worker (`ui/page/`). The page's scripts run there too, on the
+//! device's JavaScript engine, against Blitz's DOM (`dom.rs`).
 //!
 //! The engine never reaches the network: every file a page needs is handed
 //! to the worker ([`Bridge`]), which asks the package's server program
@@ -248,6 +249,8 @@ pub fn implicit_submission(
     None
 }
 
+#[cfg(target_arch = "wasm32")]
+mod dom;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
