@@ -126,6 +126,10 @@ fn router(app: Shared) -> Router {
                 MAX_SENT * 4 / 3 + 64 * 1024,
             )),
         )
+        .route(
+            "/api/rastweb/report",
+            post(report).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/rastweb/cookie", post(cookie))
         .route("/api/rastweb/storage", get(storage_get).put(storage_put))
         .route("/api/rastweb/download", post(download))
@@ -173,6 +177,89 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 
 fn refuse(status: StatusCode, code: &str, message: &str) -> Response {
     (status, Json(json!({"error": code, "message": message}))).into_response()
+}
+
+/// What a window saw while a page opened (previews only, to find why a page
+/// stays empty on one computer): logged without addresses.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageReport {
+    #[serde(default)]
+    window: String,
+    #[serde(default)]
+    browser: String,
+    #[serde(default)]
+    frames: u64,
+    #[serde(default)]
+    height: f64,
+    #[serde(default)]
+    scripted: bool,
+    #[serde(default)]
+    failed_requests: u64,
+    #[serde(default)]
+    problems: Vec<String>,
+}
+
+/// POST /api/rastweb/report — see [`PageReport`].
+async fn report(Json(seen): Json<PageReport>) -> StatusCode {
+    let problems = seen
+        .problems
+        .iter()
+        .take(8)
+        .map(|p| without_addresses(p))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    tracing::info!(
+        window = %plain(&seen.window, 40),
+        browser = %plain(&seen.browser, 60),
+        frames = seen.frames,
+        height = seen.height as i64,
+        scripted = seen.scripted,
+        failed_requests = seen.failed_requests,
+        "RAST Web page report: {}",
+        if problems.is_empty() { "no script errors" } else { problems.as_str() }
+    );
+    StatusCode::NO_CONTENT
+}
+
+/// `text` as printable ASCII, at most `max` characters.
+fn plain(text: &str, max: usize) -> String {
+    text.chars()
+        .map(|c| if (' '..='~').contains(&c) { c } else { '?' })
+        .take(max)
+        .collect()
+}
+
+/// A problem's text with every address (`https://…`, `blob:…`, `data:…`)
+/// replaced, at most 400 characters.
+fn without_addresses(text: &str) -> String {
+    const SCHEMES: [&str; 6] = ["http://", "https://", "blob:", "data:", "file:", "about:"];
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut at = 0;
+    while at < text.len() {
+        let Some(start) = SCHEMES
+            .iter()
+            .filter_map(|s| lower[at..].find(s))
+            .min()
+            .map(|p| at + p)
+        else {
+            out.push_str(&text[at..]);
+            break;
+        };
+        out.push_str(&text[at..start]);
+        let end = text[start..]
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace() || "\"'<>".contains(*c))
+            .map_or(text.len(), |(i, _)| start + i);
+        out.push_str("<address>");
+        // A stack line's address ends inside its brackets.
+        if text[start..end].ends_with(')') {
+            out.push(')');
+        }
+        at = end;
+    }
+    plain(&out, 400)
 }
 
 #[derive(Deserialize)]
@@ -321,6 +408,11 @@ struct FetchRequest {
     /// A CORS preflight (`OPTIONS`) for this method and these headers.
     #[serde(default)]
     preflight: Option<Preflight>,
+    /// The answer's description goes in its body (see [`framed`]), not in
+    /// headers: proxies in front of RAST (nginx's 4 KiB header buffer)
+    /// refuse a site's long header lists.
+    #[serde(default)]
+    framed: bool,
 }
 
 #[derive(Deserialize)]
@@ -346,6 +438,7 @@ impl FetchRequest {
             origin: None,
             cookie_for: None,
             preflight: None,
+            framed: false,
         }
     }
 
@@ -354,12 +447,14 @@ impl FetchRequest {
     }
 }
 
-/// POST /api/rastweb/fetch — one page or file. The answer's body is its
-/// bytes; `X-Web-Url` (where it ended up), `X-Web-Status`, `X-Web-Type` and
-/// `X-Web-Disposition` describe it, `X-Web-Headers` holds its headers
-/// (JSON `[[name, value], …]`, no `Set-Cookie`) and `X-Web-Cookie` the
-/// asked page's `document.cookie` (JSON string). 422 with a message when it
-/// could not be had.
+/// POST /api/rastweb/fetch — one page or file. With `framed` (what the
+/// window sends), the answer's body is [`framed`]: its description
+/// `{url, status, type, disposition, headers, cookie?}` then its bytes.
+/// Without it (a window loaded before 0.1.0-preview.5), the body is its
+/// bytes and `X-Web-Url` (where it ended up), `X-Web-Status`, `X-Web-Type`,
+/// `X-Web-Disposition`, `X-Web-Headers` (JSON `[[name, value], …]`, no
+/// `Set-Cookie`) and `X-Web-Cookie` (the asked page's `document.cookie`,
+/// JSON string) describe it. 422 with a message when it could not be had.
 async fn fetch(
     State(app): State<Shared>,
     axum::Extension(User(user)): axum::Extension<User>,
@@ -394,12 +489,40 @@ async fn fetch(
                     app.save_sites(user, &account);
                 }
             }
+            let cookie_page = if asked.main {
+                Some(fetched.url.as_str())
+            } else {
+                asked.cookie_for.as_deref()
+            };
+            let cookie = cookie_page
+                .and_then(|u| Url::parse(u).ok())
+                .map(|page| document_cookie(&account, &page));
             let mut headers = HeaderMap::new();
             let mut put = |name: &'static str, value: &str| {
                 if let Ok(value) = HeaderValue::from_str(value) {
                     headers.insert(name, value);
                 }
             };
+            put("content-type", "application/octet-stream");
+            put("cache-control", "no-store");
+            if asked.framed {
+                let mut about = json!({
+                    "url": fetched.url,
+                    "status": fetched.status,
+                    "type": fetched.content_type,
+                    "disposition": fetched.disposition,
+                    "headers": fetched.headers.iter().map(|(n, v)| [n.as_str(), v.as_str()]).collect::<Vec<_>>(),
+                });
+                if let Some(cookie) = cookie {
+                    about["cookie"] = json!(cookie);
+                }
+                return (
+                    StatusCode::OK,
+                    headers,
+                    Body::from(framed(&about, fetched.bytes)),
+                )
+                    .into_response();
+            }
             put("x-web-url", &fetched.url);
             put("x-web-status", &fetched.status.to_string());
             put("x-web-type", &fetched.content_type);
@@ -414,23 +537,25 @@ async fn fetch(
                         .collect::<Vec<_>>()
                 )),
             );
-            let cookie_page = if asked.main {
-                Some(fetched.url.as_str())
-            } else {
-                asked.cookie_for.as_deref()
-            };
-            if let Some(page) = cookie_page.and_then(|u| Url::parse(u).ok()) {
-                put(
-                    "x-web-cookie",
-                    &net::header_json(&json!(document_cookie(&account, &page))),
-                );
+            if let Some(cookie) = cookie {
+                put("x-web-cookie", &net::header_json(&json!(cookie)));
             }
-            put("content-type", "application/octet-stream");
-            put("cache-control", "no-store");
             (StatusCode::OK, headers, Body::from(fetched.bytes)).into_response()
         }
         Err(Refused(message)) => refuse(StatusCode::UNPROCESSABLE_ENTITY, "unavailable", &message),
     }
+}
+
+/// A framed answer: the description's length (4 bytes, big-endian), the
+/// description (JSON, UTF-8), then the bytes.
+fn framed(about: &Value, bytes: impl AsRef<[u8]>) -> Vec<u8> {
+    let about = about.to_string().into_bytes();
+    let bytes = bytes.as_ref();
+    let mut out = Vec::with_capacity(4 + about.len() + bytes.len());
+    out.extend_from_slice(&(about.len() as u32).to_be_bytes());
+    out.extend_from_slice(&about);
+    out.extend_from_slice(bytes);
+    out
 }
 
 async fn fetch_one(
@@ -787,6 +912,32 @@ async fn remove_folder(folder: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn framed_answers_hold_their_description_then_bytes() {
+        let about = json!({"url": "https://example.com/", "status": 200, "headers": [["x-long", "a".repeat(9000)]]});
+        let out = framed(&about, b"<html>");
+        let n = u32::from_be_bytes(out[..4].try_into().unwrap()) as usize;
+        let back: Value = serde_json::from_slice(&out[4..4 + n]).unwrap();
+        assert_eq!(back, about);
+        assert_eq!(&out[4 + n..], b"<html>");
+    }
+
+    #[test]
+    fn page_reports_lose_their_addresses() {
+        assert_eq!(
+            without_addresses(
+                "TypeError: Failed to fetch dynamically imported module: blob:null/4f2c-11 (https://lufria.tech/assets/index.js:3:10)"
+            ),
+            "TypeError: Failed to fetch dynamically imported module: <address> (<address>)"
+        );
+        assert_eq!(
+            without_addresses("at f (data:text/javascript,abc)\nnext"),
+            "at f (<address>)\nnext".replace('\n', "?")
+        );
+        assert_eq!(plain("caf\u{e9}\u{1b}[0m", 40), "caf??[0m");
+        assert_eq!(without_addresses(&"x".repeat(900)).len(), 400);
+    }
 
     #[test]
     fn downloads_get_a_free_name() {

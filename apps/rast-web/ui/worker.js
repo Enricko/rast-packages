@@ -194,8 +194,9 @@ async function startDocument({ url, html, scripted, referrer = "", scroll = 0, s
   const [local, pageCookie] = await Promise.all([live ? loadLocal(origin) : {}, !live ? "" : typeof cookie === "string" ? cookie : documentCookie(url)]);
   if (next) next.worker.terminate();
   const worker = new Worker(pageAddress, { name: "RAST Web page" });
-  const d = { id: ++docIds, worker, url, origin, title: "", scripted, notices: 0, lastNotice: 0, html, referrer };
+  const d = { id: ++docIds, worker, url, origin, title: "", scripted, notices: 0, lastNotice: 0, html, referrer, frames: 0, problems: [], failedRequests: 0, stats: null };
   next = d;
+  if (scripted && /^https?:/.test(url)) setTimeout(() => reportPage(d), 12_000);
   worker.onmessage = (event) => {
     try {
       fromPage(d, event.data);
@@ -205,6 +206,7 @@ async function startDocument({ url, html, scripted, referrer = "", scroll = 0, s
   };
   worker.onerror = (event) => {
     event.preventDefault();
+    problem(d, `the page's worker stopped: ${event.message}`);
     console.error(`RAST Web: a page's worker stopped: ${event.message} (${event.filename}:${event.lineno})`);
     if (d === next || d === doc) {
       loading = false;
@@ -246,7 +248,35 @@ function swapIn(d) {
   sendState();
 }
 
-const PAGE_MESSAGES = new Set(["frame", "state", "navigate", "history", "traverse", "fetch", "local", "session", "cookie", "clipboard", "open", "notice", "console", "failed", "broken"]);
+const PAGE_MESSAGES = new Set(["frame", "state", "navigate", "history", "traverse", "fetch", "local", "session", "cookie", "clipboard", "open", "notice", "console", "failed", "broken", "stats"]);
+
+/** Preview diagnostics: what went wrong in a page, for its report. */
+function problem(d, text) {
+  if (d.problems.length < 8) d.problems.push(String(text).slice(0, 600));
+}
+
+/** Preview diagnostics: 12 s after a web page starts, the window tells the
+ *  server program (its log, without addresses) how the page went — to find
+ *  why a page stays empty on one computer and opens on another. */
+function reportPage(d) {
+  const version = /\/appfiles\/rastweb\/([^/]+)\//.exec(self.location.href)?.[1] || "";
+  const browser = `${(/(Chrome|Firefox|Edg)\/[\d.]+|Version\/[\d.]+ Safari/.exec(navigator.userAgent) || [""])[0]} ${navigator.platform || ""} cores=${navigator.hardwareConcurrency || 0} memory=${navigator.deviceMemory || 0}`;
+  const stats = d.stats ? `scripts: classic ${d.stats.classic}, modules ${d.stats.modules} (ran ${d.stats.modulesRun}, failed ${d.stats.modulesFailed}), blob import ${d.stats.blobImport || "untested"}` : "scripts: no stats";
+  void fetch(`${api}/report`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json", "x-csrf-token": csrf },
+    body: JSON.stringify({
+      window: decodeURIComponent(version),
+      browser,
+      frames: d.frames,
+      height: d === doc ? pageState.height : 0,
+      scripted: d.scripted,
+      failedRequests: d.failedRequests,
+      problems: [stats, ...d.problems],
+    }),
+  }).catch(() => {});
+}
 
 /** A message from a page's worker. The page is untrusted: everything is
  *  checked here. */
@@ -255,6 +285,7 @@ function fromPage(d, m) {
   if (d !== doc && d !== next) return;
   switch (m.type) {
     case "frame":
+      d.frames += 1;
       if (d === next) swapIn(d);
       draw(m);
       d.worker.postMessage({ type: "drawn" });
@@ -320,11 +351,22 @@ function fromPage(d, m) {
       post({ type: "notice", text: `${hostName(d.url)} says: ${String(m.text).slice(0, 500)}` });
       break;
     }
+    case "stats":
+      d.stats = {
+        classic: Number(m.classic) || 0,
+        modules: Number(m.modules) || 0,
+        modulesRun: Number(m.modulesRun) || 0,
+        modulesFailed: Number(m.modulesFailed) || 0,
+        blobImport: String(m.blobImport || "").slice(0, 300),
+      };
+      break;
     case "console":
+      if (m.level === "error") problem(d, m.text);
       d.logged = (d.logged || 0) + 1;
       if (d.logged <= 50) console.warn(`[page ${hostName(d.url)}]`, String(m.text).slice(0, 4000));
       break;
     case "broken":
+      problem(d, "the engine stopped inside the page's scripts");
       // The engine stopped inside this page's scripts: the page again,
       // drawn from its HTML alone.
       if (d.scripted && !d.reopened) {
@@ -335,6 +377,7 @@ function fromPage(d, m) {
       }
       break;
     case "failed":
+      problem(d, `the page failed to start: ${m.message}`);
       if (d === next) {
         next.worker.terminate();
         next = null;
@@ -537,7 +580,9 @@ async function askServer(body) {
     method: "POST",
     credentials: "same-origin",
     headers: { "content-type": "application/json", "x-csrf-token": csrf },
-    body: JSON.stringify(body),
+    // The answer describes itself in its body: proxies in front of RAST
+    // refuse a site's long header lists.
+    body: JSON.stringify({ ...body, framed: true }),
   });
   if (!response.ok) {
     let message = `That page failed to load (${response.status}).`;
@@ -552,23 +597,19 @@ async function askServer(body) {
     if (response.status === 401) message = "You are signed out. Sign in again to go on.";
     throw new Error(message);
   }
-  let headers = [];
-  try {
-    headers = JSON.parse(response.headers.get("x-web-headers") || "[]");
-  } catch {}
-  let cookie = null;
-  try {
-    const raw = response.headers.get("x-web-cookie");
-    if (raw !== null) cookie = JSON.parse(raw);
-  } catch {}
+  // The description's length (4 bytes), the description (JSON), the bytes.
+  const all = new Uint8Array(await response.arrayBuffer());
+  const length = all.length >= 4 ? new DataView(all.buffer, all.byteOffset, 4).getUint32(0) : -1;
+  if (length < 0 || 4 + length > all.length) throw new Error("That page failed to load (RAST Web's server answered in a form this window does not read). Reload this browser tab.");
+  const about = JSON.parse(new TextDecoder().decode(all.subarray(4, 4 + length)));
   return {
-    url: response.headers.get("x-web-url") || body.url,
-    status: Number(response.headers.get("x-web-status") || 0),
-    type: response.headers.get("x-web-type") || "",
-    disposition: response.headers.get("x-web-disposition") || "",
-    headers,
-    cookie,
-    bytes: new Uint8Array(await response.arrayBuffer()),
+    url: typeof about.url === "string" && about.url ? about.url : body.url,
+    status: Number(about.status) || 0,
+    type: typeof about.type === "string" ? about.type : "",
+    disposition: typeof about.disposition === "string" ? about.disposition : "",
+    headers: Array.isArray(about.headers) ? about.headers.filter((h) => Array.isArray(h) && h.length === 2).map(([n, v]) => [String(n), String(v)]) : [],
+    cookie: typeof about.cookie === "string" ? about.cookie : null,
+    bytes: all.slice(4 + length),
   };
 }
 
@@ -705,6 +746,8 @@ async function pageFetch(d, m) {
     const bytes = got.bytes.buffer;
     reply({ ok: true, status: got.status, statusText: "", url: got.url, headers: shownHeaders, body: bytes, responseType: type, redirected: got.url !== url }, [bytes]);
   } catch (e) {
+    d.failedRequests += 1;
+    if (m.kind === "script" || m.kind === "module") problem(d, `a ${m.kind} request failed: ${e && e.message ? e.message : e}`);
     reply({ ok: false, error: String(e && e.message ? e.message : e) });
   }
 }

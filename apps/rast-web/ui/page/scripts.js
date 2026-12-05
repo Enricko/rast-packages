@@ -49,6 +49,7 @@ export function runClassic(code, url, element) {
   const file = native.createObjectURL(blob);
   const previous = S.currentScript;
   S.currentScript = element || null;
+  stats.classic += 1;
   try {
     native.importScripts(file);
   } catch (error) {
@@ -310,21 +311,48 @@ Object.defineProperty(self, "__rastImport", {
   },
 });
 
+/** How the page's scripts went (preview diagnostics; see the window's
+ *  `reportPage`). */
+const stats = { classic: 0, modules: 0, modulesRun: 0, modulesFailed: 0, blobImport: "" };
+function sendStats() {
+  toHost({ type: "stats", ...stats });
+}
+/** Whether this browser imports a module from a `blob:` address in a page's
+ *  worker (preview diagnostics). */
+export async function probeBlobImport() {
+  const file = native.createObjectURL(new native.Blob(["export default 7;"], { type: "text/javascript" }));
+  try {
+    stats.blobImport = (await import(file)).default === 7 ? "ok" : "wrong value";
+  } catch (error) {
+    stats.blobImport = `${error && error.name}: ${error && error.message}`;
+  } finally {
+    native.revokeObjectURL(file);
+  }
+  sendStats();
+}
+
 async function runModule(blobPromise, element) {
+  stats.modules += 1;
+  sendStats();
   let blob;
   try {
     blob = await blobPromise;
   } catch (error) {
+    stats.modulesFailed += 1;
+    sendStats();
     reportError(error);
     if (element) fire(element, "error");
     return;
   }
   try {
     await import(blob);
+    stats.modulesRun += 1;
     if (element && element.hasAttribute("src")) fire(element, "load");
   } catch (error) {
+    stats.modulesFailed += 1;
     reportError(error);
   }
+  sendStats();
   touch();
 }
 

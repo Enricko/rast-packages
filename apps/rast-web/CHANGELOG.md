@@ -33,3 +33,6 @@
   visit are not.
 - A RAST tab opened before an update offers a reload to use the new RAST
   Web.
+- Pages with long header lists (Bing's search results) open behind a proxy
+  in front of RAST, such as nginx: the server program describes each answer
+  in its body, not in headers.

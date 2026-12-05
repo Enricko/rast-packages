@@ -37,7 +37,7 @@ import * as elements from "./elements.js";
 import * as win from "./window.js";
 import * as net from "./net.js";
 import * as anim from "./animations.js";
-import { fileArrived, onFilesWaiting, reportError, runPage } from "./scripts.js";
+import { fileArrived, onFilesWaiting, reportError, runPage, probeBlobImport } from "./scripts.js";
 
 const { ID, wrap, document: _unused, onCookie, startDocument, documentBase } = dom;
 void _unused;
@@ -112,6 +112,7 @@ async function boot(m) {
     else if (m.url.includes("#")) win.scrollToFragment(new URL(m.url).hash);
   };
   if (S.scripted) {
+    void probeBlobImport();
     runPage(() => {
       E.update(performance.now());
       place();
