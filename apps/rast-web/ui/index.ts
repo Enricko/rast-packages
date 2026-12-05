@@ -166,10 +166,29 @@ export function mountWeb(ctx: AppContext): AppInstance {
     status.hidden = !next.link;
     status.textContent = next.link;
     if (next.error) showNotice(next.error);
+    else if (moved && updateOffer) showUpdateOffer();
     else if (moved) notice.hidden = true;
     const name = pageName(next.title, next.url);
     ctx.setTitle(name ? `${name} – RAST Web` : "RAST Web");
     if (moved && next.url) ctx.saveState({ url: next.url });
+  }
+
+  /** A newer RAST Web installed while this tab ran: offered until answered. */
+  let updateOffer = "";
+  function showUpdateOffer(): void {
+    notice.replaceChildren(
+      h("span", {}, `RAST Web ${updateOffer} is installed. Reload this browser tab to use it.`),
+      h("button", { class: "rweb-text-btn is-primary", type: "button", onClick: () => location.reload() }, "Reload"),
+      h("button", {
+        class: "rweb-text-btn",
+        type: "button",
+        onClick: () => {
+          updateOffer = "";
+          notice.hidden = true;
+        },
+      }, "Later"),
+    );
+    notice.hidden = false;
   }
 
   function showNotice(text: string): void {
@@ -232,7 +251,7 @@ export function mountWeb(ctx: AppContext): AppInstance {
         onClick: async () => {
           const ok = await confirmDialog({
             title: "Clear browsing data?",
-            message: "RAST Web forgets the cookies and sign-ins it keeps for your account, and the sites on your start page. Every site signs you out.",
+            message: "RAST Web forgets the cookies, sign-ins and site storage it keeps for your account, and the sites on your start page. Every site signs you out.",
             confirmLabel: "Clear",
             danger: true,
             within: ctx.root,
@@ -492,6 +511,21 @@ export function mountWeb(ctx: AppContext): AppInstance {
   });
 
   if (!params.url && !localStorage.getItem(HOME)) setTimeout(() => !disposed && address.focus(), 0);
+
+  // A RAST tab keeps the RAST Web it loaded. After an update, the new
+  // version is offered with a reload.
+  void (async () => {
+    const own = /\/appfiles\/rastweb\/([^/]+)\//.exec(import.meta.url)?.[1];
+    if (!own) return;
+    try {
+      const status = await ctx.api.get<{ installed?: string }>(`${API}/status`, { window: decodeURIComponent(own) });
+      if (disposed || !status.installed || status.installed === decodeURIComponent(own)) return;
+      updateOffer = status.installed;
+      showUpdateOffer();
+    } catch {
+      // The check is a courtesy; the window works as loaded.
+    }
+  })();
 
   return {
     destroy() {

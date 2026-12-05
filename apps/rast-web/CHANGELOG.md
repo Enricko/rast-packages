@@ -31,3 +31,5 @@
   network are refused, also after a redirect.
 - Downloads and clearing are recorded in RAST's activity log; the pages you
   visit are not.
+- A RAST tab opened before an update offers a reload to use the new RAST
+  Web.

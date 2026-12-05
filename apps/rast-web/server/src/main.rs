@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -175,8 +175,27 @@ fn refuse(status: StatusCode, code: &str, message: &str) -> Response {
     (status, Json(json!({"error": code, "message": message}))).into_response()
 }
 
-async fn status() -> Json<Value> {
-    Json(json!({"version": VERSION, "engine": ENGINE, "userAgent": net::USER_AGENT}))
+#[derive(Deserialize)]
+struct StatusQuery {
+    window: Option<String>,
+}
+
+/// GET /api/rastweb/status (`?window=<version>` from a window) — the program's version, the package version
+/// installed (RAST names it; a window loaded before an update compares it
+/// with its own), the engine and the user agent pages see.
+async fn status(Query(query): Query<StatusQuery>) -> Json<Value> {
+    // A window says which version it runs (only the version is logged).
+    if let Some(window) = query.window.filter(|v| {
+        v.len() <= 40
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c))
+    }) {
+        tracing::info!(window = %window, "RAST Web window opened");
+    }
+    let installed = std::env::var("RAST_APP_VERSION").unwrap_or_else(|_| VERSION.to_string());
+    Json(
+        json!({"version": VERSION, "installed": installed, "engine": ENGINE, "userAgent": net::USER_AGENT}),
+    )
 }
 
 impl App {
