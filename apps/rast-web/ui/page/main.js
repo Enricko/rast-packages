@@ -37,7 +37,7 @@ import * as elements from "./elements.js";
 import * as win from "./window.js";
 import * as net from "./net.js";
 import * as anim from "./animations.js";
-import { fileArrived, onFilesWaiting, reportError, runPage, probeBlobImport } from "./scripts.js";
+import { fileArrived, onFilesWaiting, reportError, runPage, reportWays } from "./scripts.js";
 
 const { ID, wrap, document: _unused, onCookie, startDocument, documentBase } = dom;
 void _unused;
@@ -106,13 +106,14 @@ async function boot(m) {
   startDocument();
   onBase(documentBase);
   installGlobals(m);
+  net.keepPageBlobs();
   lastInput = performance.now();
   const place = () => {
     if (m.scroll) E.scroll_page(0, m.scroll);
     else if (m.url.includes("#")) win.scrollToFragment(new URL(m.url).hash);
   };
   if (S.scripted) {
-    void probeBlobImport();
+    void reportWays();
     runPage(() => {
       E.update(performance.now());
       place();

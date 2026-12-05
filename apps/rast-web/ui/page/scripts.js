@@ -15,6 +15,7 @@ import { imageFailed, imageLoaded } from "./elements.js";
 import { customInserted, customRemoved } from "./window.js";
 import { fileFetch } from "./net.js";
 import { parse as lexModule } from "./vendor/es-module-lexer.js";
+import { ownModules } from "./ownmodules.js";
 
 /** Scripts made with `createElement` (they run when put in the page;
  *  scripts from `innerHTML` stay inert, as in browsers). */
@@ -42,21 +43,81 @@ function scriptKind(element) {
 
 // ------------------------------------------------------------------ running code
 
+// How scripts run here. A page's worker has no origin of its own; most
+// browsers load `blob:` scripts in it, but some (Chrome 157 on a Mac) load
+// none. There classic scripts run from `data:` addresses (or by `eval`,
+// for one too long for an address), and modules through RAST Web's own
+// loader (ownmodules.js). Test builds may force a way (RAST_FORCE_SCRIPTS).
+const FORCED = typeof RAST_FORCE_SCRIPTS === "string" ? RAST_FORCE_SCRIPTS : "";
+let classicWay = "";
+
+function classicLoads(kind) {
+  const code = "self.__rastScriptProbe = 1;";
+  const file = kind === "blob" ? native.createObjectURL(new native.Blob([code], { type: "text/javascript" })) : `data:text/javascript,${encodeURIComponent(code)}`;
+  try {
+    native.importScripts(file);
+  } catch {
+    // Refused: the next way.
+  } finally {
+    if (kind === "blob") native.revokeObjectURL(file);
+  }
+  const loads = self.__rastScriptProbe === 1;
+  delete self.__rastScriptProbe;
+  return loads;
+}
+
+/** `blob`, `data` or `eval`. */
+function classicMode() {
+  if (!classicWay) classicWay = FORCED || (classicLoads("blob") ? "blob" : classicLoads("data") ? "data" : "eval");
+  return classicWay;
+}
+
+let moduleWay = null;
+/** `blob` or `own`. */
+function moduleMode() {
+  if (!moduleWay) {
+    moduleWay = FORCED
+      ? Promise.resolve("own")
+      : (async () => {
+          const file = native.createObjectURL(new native.Blob(["export default 7;"], { type: "text/javascript" }));
+          try {
+            return (await import(file)).default === 7 ? "blob" : "own";
+          } catch {
+            return "own";
+          } finally {
+            native.revokeObjectURL(file);
+          }
+        })();
+  }
+  return moduleWay;
+}
+
 /** Runs classic script text in the page's global scope. */
 export function runClassic(code, url, element) {
   const name = String(url || S.url).replace(/[\s\n\r]/g, "");
-  const blob = new native.Blob([`${code}\n//# sourceURL=${name}`], { type: "text/javascript" });
-  const file = native.createObjectURL(blob);
+  const text = `${code}\n//# sourceURL=${name}`;
+  const way = classicMode();
   const previous = S.currentScript;
   S.currentScript = element || null;
   stats.classic += 1;
   try {
-    native.importScripts(file);
+    if (way === "blob") {
+      const file = native.createObjectURL(new native.Blob([text], { type: "text/javascript" }));
+      try {
+        native.importScripts(file);
+      } finally {
+        native.revokeObjectURL(file);
+      }
+    } else {
+      const address = way === "data" ? `data:text/javascript;charset=utf-8,${encodeURIComponent(text)}` : "";
+      // Chrome takes addresses up to 2 MiB.
+      if (address && address.length < 2_000_000) native.importScripts(address);
+      else native.eval(text);
+    }
   } catch (error) {
     reportError(error, name);
   } finally {
     S.currentScript = previous;
-    native.revokeObjectURL(file);
     touch();
   }
 }
@@ -174,17 +235,24 @@ function moduleEntry(url) {
   return entry;
 }
 
-/** Loads a module and what it imports; its `blob:` address. */
+/** Loads a module and what it imports: its `blob:` address, or, where
+ *  `blob:` scripts don't load, its record in RAST Web's own loader. */
 function loadModule(url) {
-  return moduleEntry(url).ready;
+  return moduleMode().then((way) => (way === "blob" ? moduleEntry(url).ready : own.load(url)));
 }
 
 /** Inline module text (a `<script type="module">` in the page). */
 function inlineModule(code, base) {
-  const entry = { url: base, blob: null, ready: null, exports: null, waitsOn: new Set(), shell: null };
-  entry.ready = compileModule(entry, code, base);
-  return entry.ready;
+  return moduleMode().then((way) => {
+    if (way !== "blob") return own.inline(code, base);
+    const entry = { url: base, blob: null, ready: null, exports: null, waitsOn: new Set(), shell: null };
+    entry.ready = compileModule(entry, code, base);
+    return entry.ready;
+  });
 }
+
+/** RAST Web's own module loader (where `blob:` scripts don't load). */
+const own = ownModules({ source: (url) => moduleSource(url), resolve: (specifier, base) => resolveModule(specifier, base), lex: (code) => lexModule(code) });
 
 /** Whether `from` waits (through others) for `to`. */
 function reaches(from, to, seen = new Set()) {
@@ -306,6 +374,7 @@ Object.defineProperty(self, "__rastMeta", {
 Object.defineProperty(self, "__rastImport", {
   value: async (base, specifier) => {
     const url = resolveModule(String(specifier), base);
+    if ((await moduleMode()) !== "blob") return own.namespace(url);
     const blob = await loadModule(url);
     return import(blob);
   },
@@ -313,21 +382,13 @@ Object.defineProperty(self, "__rastImport", {
 
 /** How the page's scripts went (preview diagnostics; see the window's
  *  `reportPage`). */
-const stats = { classic: 0, modules: 0, modulesRun: 0, modulesFailed: 0, blobImport: "" };
+const stats = { classic: 0, modules: 0, modulesRun: 0, modulesFailed: 0, ways: "" };
 function sendStats() {
   toHost({ type: "stats", ...stats });
 }
-/** Whether this browser imports a module from a `blob:` address in a page's
- *  worker (preview diagnostics). */
-export async function probeBlobImport() {
-  const file = native.createObjectURL(new native.Blob(["export default 7;"], { type: "text/javascript" }));
-  try {
-    stats.blobImport = (await import(file)).default === 7 ? "ok" : "wrong value";
-  } catch (error) {
-    stats.blobImport = `${error && error.name}: ${error && error.message}`;
-  } finally {
-    native.revokeObjectURL(file);
-  }
+/** The ways scripts run here (preview diagnostics). */
+export async function reportWays() {
+  stats.ways = `classic ${classicMode()}, modules ${await moduleMode()}`;
   sendStats();
 }
 
@@ -345,7 +406,8 @@ async function runModule(blobPromise, element) {
     return;
   }
   try {
-    await import(blob);
+    if (typeof blob === "string") await import(blob);
+    else await own.run(blob);
     stats.modulesRun += 1;
     if (element && element.hasAttribute("src")) fire(element, "load");
   } catch (error) {

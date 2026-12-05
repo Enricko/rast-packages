@@ -28,10 +28,37 @@ export function fetched(m) {
   else waiting.reject(new TypeError(m.error || "Failed to fetch"));
 }
 
+/** Blobs the page made addresses for (`URL.createObjectURL`). They are read
+ *  from here: some browsers (Chrome 157 on a Mac) load no `blob:` address
+ *  in a worker of no origin. */
+const pageBlobs = new Map();
+export function keepPageBlobs() {
+  const create = URL.createObjectURL;
+  const revoke = URL.revokeObjectURL;
+  URL.createObjectURL = function createObjectURL(object) {
+    const url = create.call(URL, object);
+    if (object instanceof native.Blob) pageBlobs.set(url, object);
+    return url;
+  };
+  URL.revokeObjectURL = function revokeObjectURL(url) {
+    pageBlobs.delete(String(url));
+    return revoke.call(URL, url);
+  };
+}
+
+/** A `data:` or `blob:` address, read here. */
+function readLocal(url, init) {
+  const blob = pageBlobs.get(url.split("#")[0]);
+  if (blob && (!init || !init.method || /^get$/i.test(init.method))) {
+    return Promise.resolve(new Response(blob, { status: 200, headers: { "content-type": blob.type || "", "content-length": String(blob.size) } }));
+  }
+  return native.fetch(url, init);
+}
+
 /** A file for the engine or a preloaded image: `{ok, status, url, bytes}`. */
 export async function fileFetch(url, kind = "resource") {
   if (/^(data|blob):/i.test(url)) {
-    const response = await native.fetch(url);
+    const response = await readLocal(url);
     return { ok: response.ok, status: response.status, url, bytes: new Uint8Array(await response.arrayBuffer()) };
   }
   const got = await hostFetch({ kind, url, method: "GET" });
@@ -108,7 +135,7 @@ export async function fetch(input, init = {}) {
   const target = resolveURL(url);
   if (!target) throw new TypeError(`Failed to execute 'fetch': Invalid URL '${url}'.`);
   if (signal && signal.aborted) throw signal.reason ?? domException("The operation was aborted.", "AbortError");
-  if (/^(data|blob):/i.test(target)) return native.fetch(target, { method, headers, body });
+  if (/^(data|blob):/i.test(target)) return readLocal(target, { method, headers, body });
   if (!/^https?:/i.test(target)) throw new TypeError("Failed to fetch");
   if ((method === "GET" || method === "HEAD") && body != null) throw new TypeError("Request with GET/HEAD method cannot have body.");
   const encoded = await bodyBytes(body);

@@ -22,6 +22,9 @@ export const native = {
   createObjectURL: URL.createObjectURL.bind(URL),
   revokeObjectURL: URL.revokeObjectURL.bind(URL),
   WebAssembly: self.WebAssembly,
+  /** Indirect `eval` (global scope), for browsers that load no `blob:`
+   *  script in a page's worker. */
+  eval: self.eval,
 };
 
 export const S = {

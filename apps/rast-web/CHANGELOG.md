@@ -10,7 +10,9 @@
   `localStorage` and `sessionStorage` (kept per account), `document.cookie`,
   `fetch` and `XMLHttpRequest` with CORS, timers and animation frames,
   observers, custom elements, Web Animations, classic and module scripts
-  with import maps. React, Vue and Vite-built sites and GitHub work.
+  with import maps. React, Vue and Vite-built sites and GitHub work, also in
+  browsers that load no `blob:` script in a page's worker (Chrome 157 on a
+  Mac): there RAST Web runs a page's modules with its own module loader.
 - A start page with a search box and shortcuts to the sites you open most
   (kept per account), filled up with well-known sites; a Home button
   (Alt+Home).

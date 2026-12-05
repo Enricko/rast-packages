@@ -261,7 +261,7 @@ function problem(d, text) {
 function reportPage(d) {
   const version = /\/appfiles\/rastweb\/([^/]+)\//.exec(self.location.href)?.[1] || "";
   const browser = `${(/(Chrome|Firefox|Edg)\/[\d.]+|Version\/[\d.]+ Safari/.exec(navigator.userAgent) || [""])[0]} ${navigator.platform || ""} cores=${navigator.hardwareConcurrency || 0} memory=${navigator.deviceMemory || 0}`;
-  const stats = d.stats ? `scripts: classic ${d.stats.classic}, modules ${d.stats.modules} (ran ${d.stats.modulesRun}, failed ${d.stats.modulesFailed}), blob import ${d.stats.blobImport || "untested"}` : "scripts: no stats";
+  const stats = d.stats ? `scripts: classic ${d.stats.classic}, modules ${d.stats.modules} (ran ${d.stats.modulesRun}, failed ${d.stats.modulesFailed}), ways ${d.stats.ways || "untested"}` : "scripts: no stats";
   void fetch(`${api}/report`, {
     method: "POST",
     credentials: "same-origin",
@@ -357,7 +357,7 @@ function fromPage(d, m) {
         modules: Number(m.modules) || 0,
         modulesRun: Number(m.modulesRun) || 0,
         modulesFailed: Number(m.modulesFailed) || 0,
-        blobImport: String(m.blobImport || "").slice(0, 300),
+        ways: String(m.ways || "").slice(0, 300),
       };
       break;
     case "console":

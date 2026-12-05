@@ -61,8 +61,12 @@ your device                                        RAST server
   `fetch` and `XMLHttpRequest`, timers and animation frames, the mutation,
   intersection and resize observers, custom elements, Web Animations, and
   classic and module scripts (import maps, dynamic `import()`, modules that
-  import each other). Blitz handles input first and the page's listeners
-  hear the events it raised; cancelling one cancels the default action.
+  import each other). Scripts run from `blob:` addresses; where a browser
+  loads none in a worker of no origin (Chrome 157 on a Mac), classic
+  scripts run from `data:` addresses and modules through RAST Web's own
+  loader (`ownmodules.js`, acorn finds their `import`/`export` statements).
+  Blitz handles input first and the page's listeners hear the events it
+  raised; cancelling one cancels the default action.
 - **ui/worker.js**: the window's worker. It compiles the engine once, starts
   a page worker per document and swaps it in at its first frame, keeps the
   history, and carries out every request a page makes, under a browser's

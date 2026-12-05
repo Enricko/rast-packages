@@ -46,6 +46,8 @@ cp "$here"/ui/*.ts "$here"/ui/*.css "$work/frontend/src/apps/rastweb/"
 find "$work/frontend/tests" -maxdepth 1 -name '*.test.ts' -delete
 cp "$here"/ui-tests/*.test.ts "$work/frontend/tests/"
 (cd "$work/frontend" && npx tsc --noEmit -p . && node tests/run.mjs)
+# The page runtime's own module loader (plain JavaScript, Node's runner).
+node --test "$here/ui-tests/ownmodules.test.mjs" >/dev/null || node --test "$here/ui-tests/ownmodules.test.mjs"
 if [[ "$check" == 1 ]]; then
   exit 0
 fi
@@ -68,12 +70,22 @@ cp "$work/engine/rast_web_engine_bg.wasm" "$out/engine/"
 
 # --- a page's worker: the glue and the runtime in one function, so the
 # page's scripts see neither
+# RAST_WEB_FORCE_SCRIPTS=data|eval (test builds only) runs page scripts the
+# way browsers that load no `blob:` script in a page's worker do.
+force=()
+if [ -n "${RAST_WEB_FORCE_SCRIPTS:-}" ]; then
+  force=("--define:RAST_FORCE_SCRIPTS=\"$RAST_WEB_FORCE_SCRIPTS\"")
+  echo "test build: page scripts run as with no blob: addresses ($RAST_WEB_FORCE_SCRIPTS)" >&2
+fi
 "$rast/frontend/node_modules/.bin/esbuild" "$here/ui/page/main.js" --bundle --format=iife --target=es2022 \
-  --minify --keep-names --legal-comments=none --log-level=warning --outfile="$work/runtime.js"
+  --minify --keep-names --legal-comments=none --log-level=warning "${force[@]}" --outfile="$work/runtime.js"
 {
-  # es-module-lexer (MIT) is bundled into the runtime: its notice comes first.
+  # es-module-lexer and acorn (MIT) are bundled into the runtime: their
+  # notices come first.
   printf '/*! es-module-lexer 1.7.0 (ui/page/vendor/es-module-lexer.js)\n'
   sed 's/\*\//* \//g' "$here/ui/page/vendor/es-module-lexer.LICENSE"
+  printf '*/\n/*! acorn 8.19.0 (ui/page/vendor/acorn.mjs)\n'
+  sed 's/\*\//* \//g' "$here/ui/page/vendor/acorn.LICENSE"
   printf '*/\n(function () {\n"use strict";\n'
   cat "$work/engine/rast_web_engine.js"
   printf '\n'
