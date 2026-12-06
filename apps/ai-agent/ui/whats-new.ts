@@ -11,6 +11,13 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.21.0",
+    date: "2026-12-06",
+    items: [
+      "RAST AI runs under its own user on servers that support it, so it keeps to its own folder and RAST's data stays out of its reach.",
+    ],
+  },
+  {
     version: "1.20.0",
     date: "2026-12-03",
     items: [
