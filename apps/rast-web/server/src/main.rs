@@ -68,6 +68,29 @@ type Shared = Arc<App>;
 #[derive(Clone, Copy)]
 struct User(i64);
 
+/// The unit's credential RAST hands over (`LoadCredential`).
+const TOKEN_CREDENTIAL: &str = "rast-app-token";
+
+/// The app token: the credential file first, then `RAST_APP_TOKEN` (older
+/// RASTs). The token is never logged.
+fn app_token() -> Result<String, String> {
+    let folder = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+    token_from(folder.as_deref(), std::env::var("RAST_APP_TOKEN").ok())
+}
+
+fn token_from(credentials: Option<&Path>, env_token: Option<String>) -> Result<String, String> {
+    let from_file = credentials
+        .and_then(|folder| std::fs::read_to_string(folder.join(TOKEN_CREDENTIAL)).ok())
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    if let Some(token) = from_file {
+        return Ok(token);
+    }
+    env_token
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "RAST_APP_TOKEN is not set (RAST starts this program)".to_string())
+}
+
 fn env(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("{name} is not set (RAST starts this program)"))
 }
@@ -92,16 +115,14 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let socket = PathBuf::from(env("RAST_APP_SOCKET")?);
-    let host = Host::new(
-        PathBuf::from(env("RAST_HOST_SOCKET")?),
-        env("RAST_APP_TOKEN")?,
-    );
+    let token = app_token()?;
+    let host = Host::new(PathBuf::from(env("RAST_HOST_SOCKET")?), token.clone());
     let data = PathBuf::from(env("RAST_APP_DATA")?);
     std::fs::create_dir_all(data.join("accounts"))
         .and_then(|_| std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)))
         .map_err(|e| format!("the data folder {} is not usable: {e}", data.display()))?;
     let app = Arc::new(App {
-        token: env("RAST_APP_TOKEN")?,
+        token,
         host,
         data,
         accounts: Mutex::new(HashMap::new()),
@@ -912,6 +933,28 @@ async fn remove_folder(folder: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_from_the_credential_first() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(TOKEN_CREDENTIAL), "from-file\n").unwrap();
+        let env = Some("from-env".to_string());
+        assert_eq!(
+            token_from(Some(dir.path()), env.clone()).unwrap(),
+            "from-file"
+        );
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            token_from(Some(empty.path()), env.clone()).unwrap(),
+            "from-env"
+        );
+        assert_eq!(token_from(None, env).unwrap(), "from-env");
+        assert!(
+            token_from(None, None)
+                .unwrap_err()
+                .contains("RAST_APP_TOKEN")
+        );
+    }
 
     #[test]
     fn framed_answers_hold_their_description_then_bytes() {

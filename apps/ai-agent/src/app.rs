@@ -41,7 +41,7 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// RAST AI's own version: its App Center package (`ai-agent`), released by
 /// tagging `ai-agent-v<VERSION>` (.github/workflows/ai-agent.yml checks it).
-pub const VERSION: &str = "1.20.0";
+pub const VERSION: &str = "1.21.0";
 
 /// Set once the RAST AI data RAST kept was taken (Unix ms, or `none`).
 const TAKEN_OVER: &str = "agent.takenOverAt";
@@ -53,6 +53,43 @@ fn env(name: &str) -> Result<String, String> {
         .ok()
         .filter(|v| !v.is_empty())
         .ok_or_else(|| format!("{name} is not set (RAST starts this program)"))
+}
+
+/// The unit's credential RAST hands over (`LoadCredential`), a file in
+/// `$CREDENTIALS_DIRECTORY`.
+const TOKEN_CREDENTIAL: &str = "rast-app-token";
+
+/// The app token: the credential file first, then `RAST_APP_TOKEN` (older
+/// RASTs). The token is never logged.
+fn app_token() -> Result<String, String> {
+    let folder = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+    token_from(folder.as_deref(), std::env::var("RAST_APP_TOKEN").ok())
+}
+
+fn token_from(credentials: Option<&Path>, env_token: Option<String>) -> Result<String, String> {
+    if let Some(folder) = credentials {
+        if let Ok(text) = std::fs::read_to_string(folder.join(TOKEN_CREDENTIAL)) {
+            let text = text.trim();
+            if !text.is_empty() {
+                return Ok(text.to_string());
+            }
+        }
+    }
+    env_token
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "RAST_APP_TOKEN is not set (RAST starts this program)".to_string())
+}
+
+/// Listen on the app socket. A stale file from a restart is removed first;
+/// mode 0660 lets RAST, in the package's group, connect when it runs as
+/// another user (it checks the peer's uid itself).
+fn bind_app_socket(path: &Path) -> Result<UnixListener, String> {
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path)
+        .map_err(|e| format!("cannot listen on {}: {e}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
+        .map_err(|e| e.to_string())?;
+    Ok(listener)
 }
 
 /// The program's `main`.
@@ -92,7 +129,7 @@ pub fn main() -> ExitCode {
 async fn run() -> Result<(), String> {
     let app_socket = PathBuf::from(env("RAST_APP_SOCKET")?);
     let host_socket = PathBuf::from(env("RAST_HOST_SOCKET")?);
-    let token = env("RAST_APP_TOKEN")?;
+    let token = app_token()?;
     let data_dir = PathBuf::from(env("RAST_APP_DATA")?);
     std::fs::create_dir_all(&data_dir)
         .and_then(|_| std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)))
@@ -136,11 +173,7 @@ async fn run() -> Result<(), String> {
     let router = crate::api::ai::routes()
         .with_state(agent)
         .layer(middleware::from_fn_with_state(Arc::new(token), identify));
-    let _ = std::fs::remove_file(&app_socket);
-    let listener = UnixListener::bind(&app_socket)
-        .map_err(|e| format!("cannot listen on {}: {e}", app_socket.display()))?;
-    std::fs::set_permissions(&app_socket, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| e.to_string())?;
+    let listener = bind_app_socket(&app_socket)?;
     tracing::info!("listening on {}", app_socket.display());
     axum::serve(listener, router)
         .with_graceful_shutdown(stopped())
@@ -491,6 +524,39 @@ pub async fn forget_all_but(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_from_the_credential_first() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(TOKEN_CREDENTIAL), "from-file\n").unwrap();
+        let env = Some("from-env".to_string());
+        assert_eq!(
+            token_from(Some(dir.path()), env.clone()).unwrap(),
+            "from-file"
+        );
+        // No credential: the variable of older RASTs.
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            token_from(Some(empty.path()), env.clone()).unwrap(),
+            "from-env"
+        );
+        assert_eq!(token_from(None, env).unwrap(), "from-env");
+        let error = token_from(None, None).unwrap_err();
+        assert!(error.contains("RAST_APP_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn app_socket_is_group_reachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.sock");
+        // A stale socket file from a restart is replaced.
+        std::fs::write(&path, b"stale").unwrap();
+        let _listener = bind_app_socket(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o660);
+        // The same user connects as before.
+        tokio::net::UnixStream::connect(&path).await.unwrap();
+    }
 
     #[test]
     fn the_window_says_what_is_new_in_this_version() {

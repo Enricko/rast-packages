@@ -7,6 +7,14 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.21.0] - 2026-12-06
+
+### Changed
+- RAST AI runs under its own user on servers that support it: the app
+  socket is mode 0660 (RAST reaches it through the group) and the token is
+  read from the unit's credential `rast-app-token` first, then
+  `RAST_APP_TOKEN`.
+
 ## [1.20.0] - 2026-12-03
 
 ### Added
