@@ -26,7 +26,7 @@
     {
       "package": "wordcraft",
       "name": "WordCraft",
-      "version": "0.20.1",
+      "version": "0.20.2",
       "repo": "wordcraft",
       "summary": "Word processor for documents and letters.",
       "homepage": "https://getartcraft.com/apps/wordcraft",
