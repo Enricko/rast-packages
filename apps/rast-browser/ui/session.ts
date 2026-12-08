@@ -25,10 +25,16 @@ export interface SessionState {
   notice: string;
   /** The last refusal's code. */
   noticeCode: string;
+  /** Whether this window gets the picture (another window of the account
+   * may have it). */
+  viewer: boolean;
+  /** The screen's size in pixels, from `ready`. */
+  width: number;
+  height: number;
 }
 
 export function initialState(): SessionState {
-  return { phase: "connecting", sessionId: "", browser: "", tabs: [], active: "", canGoBack: false, canGoForward: false, reason: "", detail: "", notice: "", noticeCode: "" };
+  return { phase: "connecting", sessionId: "", browser: "", tabs: [], active: "", canGoBack: false, canGoForward: false, reason: "", detail: "", notice: "", noticeCode: "", viewer: true, width: 0, height: 0 };
 }
 
 export type ServerMessage =
@@ -37,7 +43,9 @@ export type ServerMessage =
   | { type: "tabs"; tabs: Tab[]; active: string | null }
   | { type: "nav"; tabId: string; canGoBack: boolean; canGoForward: boolean }
   | { type: "ended"; reason: string; detail?: string }
-  | { type: "error"; code: string; message: string };
+  | { type: "error"; code: string; message: string }
+  | { type: "viewer"; active: boolean }
+  | { type: "cursor"; serial: number; width?: number; height?: number; xhot?: number; yhot?: number; rgba?: string };
 
 const str = (v: unknown, max = 4096): string => (typeof v === "string" ? v.slice(0, max) : "");
 
@@ -83,6 +91,15 @@ export function parseServerMessage(text: string): ServerMessage | null {
       return { type: "ended", reason: str(v.reason, 40), detail: typeof v.detail === "string" ? v.detail.slice(0, 40) : undefined };
     case "error":
       return { type: "error", code: str(v.code, 40), message: str(v.message, 400) };
+    case "viewer":
+      return { type: "viewer", active: v.active === true };
+    case "cursor": {
+      const serial = Number(v.serial);
+      if (!Number.isSafeInteger(serial) || serial < 0) return null;
+      const n = (x: unknown): number | undefined => (Number.isInteger(x) && (x as number) >= 0 && (x as number) <= 128 ? (x as number) : undefined);
+      const rgba = typeof v.rgba === "string" && v.rgba.length <= 90_000 ? v.rgba : undefined;
+      return { type: "cursor", serial, width: n(v.width), height: n(v.height), xhot: n(v.xhot), yhot: n(v.yhot), rgba };
+    }
     default:
       return null;
   }
@@ -95,7 +112,7 @@ export function reduce(state: SessionState, m: ServerMessage): SessionState {
       return { ...state, phase: "starting", notice: "", noticeCode: "" };
     case "ready": {
       const name = [m.browser.name, m.browser.version?.split(".")[0]].filter(Boolean).join(" ");
-      return { ...state, phase: "running", sessionId: m.sessionId, browser: name, reason: "", detail: "", notice: "", noticeCode: "" };
+      return { ...state, phase: "running", sessionId: m.sessionId, browser: name, reason: "", detail: "", notice: "", noticeCode: "", width: m.width, height: m.height };
     }
     case "tabs": {
       const active = m.active && m.tabs.some((t) => t.id === m.active) ? m.active : (m.tabs[0]?.id ?? "");
@@ -107,6 +124,10 @@ export function reduce(state: SessionState, m: ServerMessage): SessionState {
       return m.tabId === state.active ? { ...state, canGoBack: m.canGoBack, canGoForward: m.canGoForward } : state;
     case "ended":
       return { ...state, phase: "ended", reason: m.reason, detail: m.detail ?? "" };
+    case "viewer":
+      return { ...state, viewer: m.active };
+    case "cursor":
+      return state;
     case "error": {
       // A start that failed leaves the window waiting to try again.
       const failedStart = state.phase === "starting" || state.phase === "connecting";

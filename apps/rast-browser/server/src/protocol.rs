@@ -1,6 +1,6 @@
 //! The window's WebSocket messages (`PROTOCOL.md` is the reference). Text
-//! messages are JSON with a `type`; the video's binary messages arrive with
-//! tasks 17 and 18.
+//! messages are JSON with a `type`; the video goes to the window as binary
+//! messages (one H.264 access unit each).
 
 use serde::{Deserialize, Serialize};
 
@@ -55,18 +55,117 @@ pub enum Incoming {
     /// Stop the browser.
     #[serde(rename = "close")]
     Close,
-    // TODO(task 17/18): the video's `ack {seq}`, `pause`, `resume`, `input`,
-    // `clipboard`, `rtc.*`, `upload.*` and `dialog.answer`. They are
-    // accepted and dropped until then, so a newer window works with this
-    // server.
-    #[serde(
-        rename = "ack",
-        alias = "pause",
-        alias = "resume",
-        alias = "input",
-        alias = "clipboard"
-    )]
+    /// One input event of the viewer, in the session's screen pixels.
+    #[serde(rename = "input")]
+    Input(InputEvent),
+    /// Text the key table lacks: typed into the page as text.
+    #[serde(rename = "text")]
+    Text { text: String },
+    /// Frame `seq` was decoded.
+    #[serde(rename = "ack")]
+    Ack { seq: u32 },
+    /// The decoder needs a key frame.
+    #[serde(rename = "keyframe")]
+    Keyframe,
+    /// The window is hidden.
+    #[serde(rename = "pause")]
+    Pause,
+    /// The window is shown (and becomes the viewer).
+    #[serde(rename = "resume")]
+    Resume,
+    // TODO(tasks 20-23): `clipboard`, `rtc.*`, `upload.*` and
+    // `dialog.answer`. Accepted and dropped until then, so a newer window
+    // works with this server.
+    #[serde(rename = "clipboard")]
     Later,
+}
+
+/// One input event (`PROTOCOL.md`, "Video and input"). Coordinates are the
+/// window's guess in screen pixels; [`InputEvent::clamped`] holds them to
+/// the screen before they reach the stream program.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum InputEvent {
+    Move {
+        x: f64,
+        y: f64,
+    },
+    Button {
+        button: u8,
+        down: bool,
+        x: f64,
+        y: f64,
+    },
+    Wheel {
+        dx: f64,
+        dy: f64,
+        x: f64,
+        y: f64,
+    },
+    Key {
+        code: String,
+        down: bool,
+    },
+    Release,
+}
+
+/// The most a wheel event moves, in pixels each way.
+const WHEEL_CAP: f64 = 10_000.0;
+/// The most text one `text` message types.
+pub const TEXT_CAP: usize = 4096;
+
+impl InputEvent {
+    /// The event as the stream program takes it (`PROTOCOL.md`, "Stream
+    /// socket"): coordinates whole pixels inside a `width` × `height`
+    /// screen, wheel deltas capped, buttons 0 to 4, key codes as DOM names
+    /// (`KeyA`, `ShiftLeft`, `F12`). `None` for an event to drop.
+    pub fn clamped(&self, width: u32, height: u32) -> Option<serde_json::Value> {
+        use serde_json::json;
+        let px = |v: f64, size: u32| -> i64 {
+            let max = i64::from(size.max(1)) - 1;
+            if v.is_finite() {
+                (v.round() as i64).clamp(0, max)
+            } else {
+                0
+            }
+        };
+        let event = match self {
+            Self::Move { x, y } => {
+                json!({"type": "input", "kind": "move", "x": px(*x, width), "y": px(*y, height)})
+            }
+            Self::Button { button, down, x, y } => {
+                if *button > 4 {
+                    return None;
+                }
+                json!({"type": "input", "kind": "button", "button": button, "down": down,
+                       "x": px(*x, width), "y": px(*y, height)})
+            }
+            Self::Wheel { dx, dy, x, y } => {
+                let cap = |v: f64| {
+                    if v.is_finite() {
+                        v.clamp(-WHEEL_CAP, WHEEL_CAP)
+                    } else {
+                        0.0
+                    }
+                };
+                json!({"type": "input", "kind": "wheel", "dx": cap(*dx), "dy": cap(*dy),
+                       "x": px(*x, width), "y": px(*y, height)})
+            }
+            Self::Key { code, down } => {
+                if !valid_code(code) {
+                    return None;
+                }
+                json!({"type": "input", "kind": "key", "code": code, "down": down})
+            }
+            Self::Release => json!({"type": "input", "kind": "release"}),
+        };
+        Some(event)
+    }
+}
+
+/// A DOM `KeyboardEvent.code`: ASCII letters and digits, at most 32.
+fn valid_code(code: &str) -> bool {
+    !code.is_empty() && code.len() <= 32 && code.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -195,6 +294,59 @@ pub enum Outgoing {
     /// people.
     #[serde(rename = "error")]
     Error { code: String, message: String },
+    /// Whether this window gets the video.
+    #[serde(rename = "viewer")]
+    Viewer { active: bool },
+    /// The pointer's shape: in full the first time a window sees `serial`,
+    /// by `serial` alone after.
+    #[serde(rename = "cursor")]
+    Cursor(Cursor),
+}
+
+/// A pointer shape from the stream program (`PROTOCOL.md`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cursor {
+    pub serial: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xhot: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yhot: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgba: Option<String>,
+}
+
+impl Cursor {
+    /// A shape in full: its size within 128 × 128 and its pixels' length
+    /// right (base64 of `width × height × 4` bytes).
+    pub fn is_full(&self) -> bool {
+        match (self.width, self.height, self.xhot, self.yhot, &self.rgba) {
+            (Some(w), Some(h), Some(x), Some(y), Some(rgba)) => {
+                (1..=128).contains(&w)
+                    && (1..=128).contains(&h)
+                    && x < w
+                    && y < h
+                    && rgba.len() == (w as usize * h as usize * 4).div_ceil(3) * 4
+            }
+            _ => false,
+        }
+    }
+
+    /// The shape named by its serial only.
+    pub fn named(serial: u64) -> Self {
+        Self {
+            serial,
+            width: None,
+            height: None,
+            xhot: None,
+            yhot: None,
+            rgba: None,
+        }
+    }
 }
 
 impl Outgoing {
@@ -271,14 +423,139 @@ mod tests {
     }
 
     #[test]
-    fn the_video_messages_are_accepted_and_dropped() {
-        for kind in ["ack", "pause", "resume", "input", "clipboard"] {
-            assert_eq!(
-                parse(json!({"type": kind, "seq": 3, "text": "x"})).unwrap(),
-                Incoming::Later,
-                "{kind}"
+    fn the_video_messages_parse() {
+        assert_eq!(
+            parse(json!({"type": "ack", "seq": 3})).unwrap(),
+            Incoming::Ack { seq: 3 }
+        );
+        assert_eq!(parse(json!({"type": "pause"})).unwrap(), Incoming::Pause);
+        assert_eq!(parse(json!({"type": "resume"})).unwrap(), Incoming::Resume);
+        assert_eq!(
+            parse(json!({"type": "keyframe"})).unwrap(),
+            Incoming::Keyframe
+        );
+        assert_eq!(
+            parse(json!({"type": "text", "text": "é"})).unwrap(),
+            Incoming::Text { text: "é".into() }
+        );
+        assert_eq!(
+            parse(json!({"type": "input", "kind": "key", "code": "KeyA", "down": true})).unwrap(),
+            Incoming::Input(InputEvent::Key {
+                code: "KeyA".into(),
+                down: true
+            })
+        );
+        assert_eq!(
+            parse(json!({"type": "input", "kind": "move", "x": 1.5, "y": 2})).unwrap(),
+            Incoming::Input(InputEvent::Move { x: 1.5, y: 2.0 })
+        );
+        assert_eq!(
+            parse(json!({"type": "input", "kind": "release"})).unwrap(),
+            Incoming::Input(InputEvent::Release)
+        );
+        // Later messages are taken and dropped.
+        assert_eq!(
+            parse(json!({"type": "clipboard", "text": "x"})).unwrap(),
+            Incoming::Later
+        );
+        // Odd input is refused.
+        assert!(parse(json!({"type": "input", "kind": "teleport"})).is_err());
+        assert!(parse(json!({"type": "input", "kind": "key", "code": "KeyA"})).is_err());
+        assert!(parse(json!({"type": "ack", "seq": -1})).is_err());
+    }
+
+    #[test]
+    fn input_is_held_to_the_screen_before_it_reaches_the_stream_program() {
+        let at = |e: InputEvent| e.clamped(1280, 720);
+        assert_eq!(
+            at(InputEvent::Move { x: -5.0, y: 9999.6 }).unwrap(),
+            json!({"type": "input", "kind": "move", "x": 0, "y": 719})
+        );
+        assert_eq!(
+            at(InputEvent::Move {
+                x: f64::NAN,
+                y: 10.4
+            })
+            .unwrap(),
+            json!({"type": "input", "kind": "move", "x": 0, "y": 10})
+        );
+        assert_eq!(
+            at(InputEvent::Button {
+                button: 2,
+                down: true,
+                x: 10.0,
+                y: 20.0
+            })
+            .unwrap(),
+            json!({"type": "input", "kind": "button", "button": 2, "down": true, "x": 10, "y": 20})
+        );
+        assert!(
+            at(InputEvent::Button {
+                button: 5,
+                down: true,
+                x: 0.0,
+                y: 0.0
+            })
+            .is_none()
+        );
+        assert_eq!(
+            at(InputEvent::Wheel {
+                dx: 1e9,
+                dy: f64::INFINITY,
+                x: 1.0,
+                y: 1.0
+            })
+            .unwrap(),
+            json!({"type": "input", "kind": "wheel", "dx": 10000.0, "dy": 0.0, "x": 1, "y": 1})
+        );
+        for bad in ["", "Key A", "KeyA;rm", &"K".repeat(33)] {
+            assert!(
+                at(InputEvent::Key {
+                    code: bad.into(),
+                    down: true
+                })
+                .is_none(),
+                "{bad}"
             );
         }
+        assert_eq!(
+            at(InputEvent::Key {
+                code: "ShiftLeft".into(),
+                down: false
+            })
+            .unwrap(),
+            json!({"type": "input", "kind": "key", "code": "ShiftLeft", "down": false})
+        );
+        assert_eq!(
+            at(InputEvent::Release).unwrap(),
+            json!({"type": "input", "kind": "release"})
+        );
+    }
+
+    #[test]
+    fn a_cursor_is_full_only_with_a_bounded_size_and_its_pixels() {
+        let rgba = |n: usize| "A".repeat(n.div_ceil(3) * 4);
+        let full = |w: u32, h: u32, x: u32, y: u32, len: usize| Cursor {
+            serial: 7,
+            width: Some(w),
+            height: Some(h),
+            xhot: Some(x),
+            yhot: Some(y),
+            rgba: Some(rgba(len)),
+        };
+        assert!(full(24, 24, 1, 1, 24 * 24 * 4).is_full());
+        assert!(!full(24, 24, 1, 1, 24 * 24 * 4 - 3).is_full());
+        assert!(!full(129, 24, 1, 1, 129 * 24 * 4).is_full());
+        assert!(!full(24, 24, 24, 1, 24 * 24 * 4).is_full());
+        assert!(!Cursor::named(7).is_full());
+        assert_eq!(
+            Outgoing::Cursor(Cursor::named(7)).text(),
+            r#"{"type":"cursor","serial":7}"#
+        );
+        assert_eq!(
+            Outgoing::Viewer { active: true }.text(),
+            r#"{"type":"viewer","active":true}"#
+        );
     }
 
     #[test]

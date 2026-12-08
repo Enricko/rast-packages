@@ -13,8 +13,9 @@ use tokio::task::JoinHandle;
 use crate::address::{self, Opens};
 use crate::cdp::{Cdp, CdpError, Command, Event, valid_target_id};
 use crate::host::SessionInfo;
-use crate::protocol::{Browser, EncoderInfo, Outgoing};
+use crate::protocol::{Browser, EncoderInfo, Outgoing, TEXT_CAP};
 use crate::tabs::{MAX_TABS, Tabs};
+use crate::video::Video;
 
 /// A command that failed, in words for the window.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +57,9 @@ pub struct Live {
     /// When the package took the session up.
     pub born: Instant,
     cdp: Cdp,
+    /// The picture and input; none when the stream socket could not be
+    /// reached.
+    video: Option<std::sync::Arc<Video>>,
     tabs: tokio::sync::Mutex<Tabs>,
     tx: broadcast::Sender<Outgoing>,
     ended: Mutex<Option<Outgoing>>,
@@ -80,6 +84,7 @@ impl Live {
         info: SessionInfo,
         cdp: Cdp,
         mut events: mpsc::Receiver<Event>,
+        video: Option<std::sync::Arc<Video>>,
         on_closed: impl FnOnce() + Send + 'static,
     ) -> Result<std::sync::Arc<Self>, CmdError> {
         let (tx, _) = broadcast::channel(256);
@@ -87,6 +92,7 @@ impl Live {
             info,
             born: Instant::now(),
             cdp,
+            video,
             tabs: tokio::sync::Mutex::new(Tabs::default()),
             tx,
             ended: Mutex::new(None),
@@ -141,6 +147,10 @@ impl Live {
                 }
             });
         }
+    }
+
+    pub fn video(&self) -> Option<&std::sync::Arc<Video>> {
+        self.video.as_ref()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Outgoing> {
@@ -305,6 +315,15 @@ impl Live {
 
     pub async fn stop_loading(&self, tab: Option<&str>) -> Result<(), CmdError> {
         self.page_command(tab, Command::stop_loading()).await
+    }
+
+    /// Types text the key table lacks into the front tab.
+    pub async fn insert_text(&self, text: &str) -> Result<(), CmdError> {
+        let length = text.chars().count();
+        if length == 0 || length > TEXT_CAP || text.chars().any(|c| c.is_control()) {
+            return Err(CmdError::new("bad_message", "That text cannot be typed."));
+        }
+        self.page_command(None, Command::insert_text(text)).await
     }
 
     // -------------------------------------------------------------- helpers
@@ -516,7 +535,7 @@ pub mod tests {
         let (ours, theirs) = tokio::io::duplex(1 << 16);
         let browser = fake_browser(theirs);
         let (cdp, events) = Cdp::over(ours);
-        let live = Live::start(info(), cdp, events, || {}).await.unwrap();
+        let live = Live::start(info(), cdp, events, None, || {}).await.unwrap();
         // The first tab's event follows the answer.
         settle(&live).await;
         (live, browser)
@@ -762,7 +781,7 @@ pub mod tests {
         let (ours, mut theirs) = tokio::io::duplex(1 << 16);
         let (cdp, events) = Cdp::over(ours);
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-        let start = tokio::spawn(Live::start(info(), cdp, events, move || {
+        let start = tokio::spawn(Live::start(info(), cdp, events, None, move || {
             let _ = tx.try_send(());
         }));
         // The browser answers the first command, then goes away.
@@ -782,7 +801,9 @@ pub mod tests {
         let (ours, theirs) = tokio::io::duplex(1 << 16);
         let (cdp, events) = Cdp::over(ours);
         drop(theirs);
-        let error = Live::start(info(), cdp, events, || {}).await.unwrap_err();
+        let error = Live::start(info(), cdp, events, None, || {})
+            .await
+            .unwrap_err();
         assert_eq!(error.code, "browser_closed");
     }
 }

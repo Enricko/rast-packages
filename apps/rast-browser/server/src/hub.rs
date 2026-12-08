@@ -17,9 +17,13 @@ use crate::cdp::Cdp;
 use crate::host::{Host, HostError, SessionInfo, SessionsList, StartRequest, Stopped, WATCH_SECS};
 use crate::live::Live;
 use crate::protocol::{self, StartParams};
+use crate::video::Video;
 
 /// How long a session runs with no window (§18.16 #8): 30 minutes.
 pub const IDLE_STOP: Duration = Duration::from_secs(30 * 60);
+
+/// How long the stream socket may take to answer.
+const STREAM_WAIT: Duration = Duration::from_secs(5);
 
 /// A start that failed, in words for the window.
 #[derive(Debug, Clone, PartialEq)]
@@ -216,9 +220,33 @@ impl Hub {
                 return Err(failed(self, &id));
             }
         };
+        // The picture: without it the tabs still work, and the window says
+        // the page cannot be shown.
+        let video = match tokio::time::timeout(
+            STREAM_WAIT,
+            Video::connect(
+                &info.sockets.stream,
+                info.peers.stream_uid,
+                &info.encoder.element,
+                info.width,
+                info.height,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(video)) => Some(video),
+            Ok(Err(error)) => {
+                tracing::warn!(session = %id, "stream socket: {}", error.kind());
+                None
+            }
+            Err(_) => {
+                tracing::warn!(session = %id, "stream socket: no answer");
+                None
+            }
+        };
         let me = self.me.clone();
         let closed_id = id.clone();
-        let live = Live::start(info, cdp, events, move || {
+        let live = Live::start(info, cdp, events, video, move || {
             // The browser's control connection ended.
             if let Some(hub) = me.upgrade() {
                 tokio::spawn(async move {

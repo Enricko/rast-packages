@@ -106,7 +106,50 @@
 .rbr-address:disabled {
   opacity: 0.6;
 }
+.rbr-view {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface);
+}
+.rbr-view.showing {
+  background: #000;
+}
+.rbr-screen {
+  position: absolute;
+  inset: 0;
+}
+.rbr-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  outline: none;
+  touch-action: none;
+  user-select: none;
+}
+/* Takes the keys and an input method's text; out of sight. */
+.rbr-keys {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  resize: none;
+  overflow: hidden;
+  pointer-events: none;
+}
+.rbr-stage[hidden] {
+  display: none;
+}
 .rbr-stage {
+  position: absolute;
+  inset: 0;
+  background: var(--surface);
   display: flex;
   flex: 1;
   flex-direction: column;

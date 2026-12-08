@@ -1,0 +1,705 @@
+//! The session's picture and input (`PROTOCOL.md`, "Video and input" and
+//! "Stream socket"): one connection to the stream program's `stream.sock`,
+//! the video to the window that is the viewer, and that window's acks and
+//! input back to the stream program.
+//!
+//! The window that started or attached last is the viewer. The others stay
+//! connected for the tabs and get `viewer {active: false}`; a `resume` from
+//! one of them makes it the viewer again.
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::protocol::{Cursor, InputEvent, Outgoing};
+
+/// The longest message either side sends, kind byte included.
+pub const MESSAGE_CAP: usize = 8 * 1024 * 1024;
+const KIND_JSON: u8 = 0;
+const KIND_FRAME: u8 = 1;
+/// A video frame's header: type, flags, seq, serverMs.
+pub const FRAME_HEADER: usize = 14;
+/// Frames one window may have waiting before more are dropped.
+pub const FRAME_QUEUE: usize = 64;
+/// Pointer shapes kept to give a new viewer the current one.
+const CURSOR_CACHE: usize = 64;
+/// Messages to the stream program waiting to be written.
+const OUT_QUEUE: usize = 1024;
+
+/// Where one window takes the video: its frames, its notes (`viewer`,
+/// `cursor`), and the bytes it still holds.
+#[derive(Clone)]
+pub struct ViewerSink {
+    pub id: u64,
+    pub frames: mpsc::Sender<Bytes>,
+    /// Bytes handed to the window's socket and not written yet.
+    pub queued: Arc<AtomicUsize>,
+    pub notes: mpsc::Sender<Outgoing>,
+}
+
+struct Viewer {
+    sink: ViewerSink,
+    paused: bool,
+    /// Serials this window has the full shape of.
+    cursors: HashSet<u64>,
+}
+
+#[derive(Default)]
+struct State {
+    viewer: Option<Viewer>,
+    cursors: HashMap<u64, Cursor>,
+    last_cursor: Option<u64>,
+}
+
+pub struct Video {
+    width: u32,
+    height: u32,
+    out: mpsc::Sender<Value>,
+    state: Mutex<State>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for Video {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Video")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        for task in self.tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
+    }
+}
+
+/// The encoder settings for the lease's element. An element RAST would not
+/// lease becomes the software one.
+pub fn config(element: &str) -> Value {
+    let element = match element {
+        "nvh264enc" | "vah264enc" => element,
+        _ => "x264enc",
+    };
+    let hardware = element != "x264enc";
+    json!({
+        "type": "config",
+        "element": element,
+        "fps": if hardware { 60 } else { 30 },
+        "kbps": 3000,
+        "maxKbps": if hardware { 16000 } else { 8000 },
+    })
+}
+
+impl Video {
+    /// Connects to the stream program and checks with `SO_PEERCRED` that
+    /// the socket is the session's stream user's.
+    pub async fn connect(
+        path: &Path,
+        stream_uid: u32,
+        element: &str,
+        width: u32,
+        height: u32,
+    ) -> io::Result<Arc<Self>> {
+        let stream = UnixStream::connect(path).await?;
+        let peer = stream.peer_cred()?;
+        if peer.uid() != stream_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the stream socket belongs to another user",
+            ));
+        }
+        Ok(Self::over(stream, element, width, height))
+    }
+
+    /// Runs the link over a connected stream: `config` first, then frames
+    /// and notes in, acks, input and control out.
+    pub fn over<S>(stream: S, element: &str, width: u32, height: u32) -> Arc<Self>
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (out, mut outbox) = mpsc::channel::<Value>(OUT_QUEUE);
+        let video = Arc::new(Self {
+            width,
+            height,
+            out,
+            state: Mutex::new(State::default()),
+            tasks: Mutex::new(Vec::new()),
+        });
+        video.send(config(element));
+        let write = tokio::spawn(async move {
+            while let Some(message) = outbox.recv().await {
+                let bytes = message.to_string();
+                if write_message(&mut writer, KIND_JSON, bytes.as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let weak = Arc::downgrade(&video);
+        let read = tokio::spawn(async move {
+            loop {
+                match read_message(&mut reader).await {
+                    Ok((kind, payload)) => {
+                        let Some(video) = weak.upgrade() else {
+                            return;
+                        };
+                        video.on_message(kind, payload);
+                    }
+                    Err(error) => {
+                        tracing::info!("stream socket ended: {}", error.kind());
+                        return;
+                    }
+                }
+            }
+        });
+        video.tasks.lock().unwrap().extend([write, read]);
+        video
+    }
+
+    fn send(&self, message: Value) {
+        let _ = self.out.try_send(message);
+    }
+
+    pub fn is_viewer(&self, id: u64) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .viewer
+            .as_ref()
+            .is_some_and(|v| v.sink.id == id)
+    }
+
+    // ------------------------------------------------------------ viewers
+
+    /// The window becomes the viewer; the one before hears that it is not.
+    pub fn set_viewer(&self, sink: ViewerSink) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(old) = state.viewer.take()
+            && old.sink.id != sink.id
+        {
+            let _ = old.sink.notes.try_send(Outgoing::Viewer { active: false });
+        }
+        let _ = sink.notes.try_send(Outgoing::Viewer { active: true });
+        state.viewer = Some(Viewer {
+            sink,
+            paused: false,
+            cursors: HashSet::new(),
+        });
+        if let Some(serial) = state.last_cursor {
+            send_cursor(&mut state, serial);
+        }
+        drop(state);
+        self.send(json!({"type": "resume"}));
+        self.send(json!({"type": "keyframe"}));
+    }
+
+    /// The window left: when it was the viewer, the picture pauses.
+    pub fn leave(&self, id: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state.viewer.as_ref().is_some_and(|v| v.sink.id == id) {
+            state.viewer = None;
+            drop(state);
+            self.send(json!({"type": "pause"}));
+        }
+    }
+
+    /// The viewer's window is hidden.
+    pub fn pause(&self, id: u64) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(viewer) = state.viewer.as_mut().filter(|v| v.sink.id == id) {
+            viewer.paused = true;
+            drop(state);
+            self.send(json!({"type": "pause"}));
+        }
+    }
+
+    /// A window is shown: the viewer goes on, another window becomes it.
+    pub fn resume(&self, sink: ViewerSink) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(viewer) = state.viewer.as_mut().filter(|v| v.sink.id == sink.id) {
+            viewer.paused = false;
+            drop(state);
+            self.send(json!({"type": "resume"}));
+            self.send(json!({"type": "keyframe"}));
+        } else {
+            drop(state);
+            self.set_viewer(sink);
+        }
+    }
+
+    pub fn ack(&self, id: u64, seq: u32) {
+        let queued = {
+            let state = self.state.lock().unwrap();
+            match state.viewer.as_ref().filter(|v| v.sink.id == id) {
+                Some(viewer) => viewer.sink.queued.load(Ordering::SeqCst),
+                None => return,
+            }
+        };
+        self.send(json!({"type": "ack", "seq": seq, "queued": queued}));
+    }
+
+    pub fn keyframe(&self, id: u64) {
+        if self.is_viewer(id) {
+            self.send(json!({"type": "keyframe"}));
+        }
+    }
+
+    /// The viewer's input, held to the screen.
+    pub fn input(&self, id: u64, event: &InputEvent) {
+        if !self.is_viewer(id) {
+            return;
+        }
+        if let Some(message) = event.clamped(self.width, self.height) {
+            self.send(message);
+        }
+    }
+
+    // ------------------------------------------------- from the program
+
+    fn on_message(&self, kind: u8, payload: Vec<u8>) {
+        match kind {
+            KIND_FRAME => self.on_frame(Bytes::from(payload)),
+            KIND_JSON => {
+                if let Ok(value) = serde_json::from_slice::<Value>(&payload) {
+                    self.on_note(value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_frame(&self, frame: Bytes) {
+        if frame.len() <= FRAME_HEADER || frame[0] != 1 {
+            return;
+        }
+        let state = self.state.lock().unwrap();
+        let Some(viewer) = state.viewer.as_ref().filter(|v| !v.paused) else {
+            return;
+        };
+        let size = frame.len();
+        viewer.sink.queued.fetch_add(size, Ordering::SeqCst);
+        if viewer.sink.frames.try_send(frame).is_err() {
+            // The window is far behind: what follows needs a key frame.
+            viewer.sink.queued.fetch_sub(size, Ordering::SeqCst);
+            drop(state);
+            self.send(json!({"type": "keyframe"}));
+        }
+    }
+
+    fn on_note(&self, value: Value) {
+        match value["type"].as_str() {
+            Some("cursor") => {
+                if let Ok(cursor) = serde_json::from_value::<Cursor>(value) {
+                    self.on_cursor(cursor);
+                }
+            }
+            Some("hello") => {
+                tracing::info!(
+                    width = value["width"].as_u64().unwrap_or(0),
+                    height = value["height"].as_u64().unwrap_or(0),
+                    "the stream program is ready"
+                );
+            }
+            Some("error") => {
+                let code = value["code"].as_str().unwrap_or("unknown");
+                let code: String = code
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .take(32)
+                    .collect();
+                tracing::warn!(code = %code, "the stream program reported an error");
+            }
+            _ => {}
+        }
+    }
+
+    fn on_cursor(&self, cursor: Cursor) {
+        let mut state = self.state.lock().unwrap();
+        if cursor.is_full() {
+            if state.cursors.len() >= CURSOR_CACHE && !state.cursors.contains_key(&cursor.serial) {
+                state.cursors.clear();
+                if let Some(viewer) = state.viewer.as_mut() {
+                    viewer.cursors.clear();
+                }
+            }
+            state.cursors.insert(cursor.serial, cursor.clone());
+        } else if cursor != Cursor::named(cursor.serial)
+            || !state.cursors.contains_key(&cursor.serial)
+        {
+            // A full shape with odd fields, or a serial whose shape never
+            // came in full.
+            return;
+        }
+        state.last_cursor = Some(cursor.serial);
+        send_cursor(&mut state, cursor.serial);
+    }
+}
+
+/// The shape `serial` to the viewer: in full the first time, by serial
+/// after. A serial whose shape was never seen in full is not sent.
+fn send_cursor(state: &mut State, serial: u64) {
+    let full = state.cursors.get(&serial).cloned();
+    let Some(viewer) = state.viewer.as_mut() else {
+        return;
+    };
+    let message = if viewer.cursors.contains(&serial) {
+        Cursor::named(serial)
+    } else if let Some(full) = full {
+        viewer.cursors.insert(serial);
+        full
+    } else {
+        return;
+    };
+    let _ = viewer.sink.notes.try_send(Outgoing::Cursor(message));
+}
+
+// ------------------------------------------------------------- framing
+
+/// One message: `u32` big-endian length of the kind byte and the payload,
+/// the kind, the payload. Longer than [`MESSAGE_CAP`] or empty: an error.
+pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<(u8, Vec<u8>)> {
+    let size = reader.read_u32().await? as usize;
+    if size == 0 || size > MESSAGE_CAP {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a message of an odd size",
+        ));
+    }
+    let kind = reader.read_u8().await?;
+    let mut payload = vec![0; size - 1];
+    reader.read_exact(&mut payload).await?;
+    Ok((kind, payload))
+}
+
+pub async fn write_message<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    kind: u8,
+    payload: &[u8],
+) -> io::Result<()> {
+    let size = payload.len() + 1;
+    if size > MESSAGE_CAP {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a message too long",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(size + 4);
+    bytes.extend_from_slice(&(size as u32).to_be_bytes());
+    bytes.push(kind);
+    bytes.extend_from_slice(payload);
+    writer.write_all(&bytes).await?;
+    writer.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::DuplexStream;
+
+    /// The stream program's end of the socket.
+    struct Program {
+        peer: DuplexStream,
+    }
+
+    impl Program {
+        async fn next(&mut self) -> Value {
+            let (kind, payload) =
+                tokio::time::timeout(Duration::from_secs(2), read_message(&mut self.peer))
+                    .await
+                    .expect("a message in time")
+                    .unwrap();
+            assert_eq!(kind, KIND_JSON);
+            serde_json::from_slice(&payload).unwrap()
+        }
+
+        async fn frame(&mut self, seq: u32, key: bool, data: &[u8]) {
+            let mut bytes = vec![1, u8::from(key)];
+            bytes.extend_from_slice(&seq.to_be_bytes());
+            bytes.extend_from_slice(&1234.5f64.to_be_bytes());
+            bytes.extend_from_slice(data);
+            write_message(&mut self.peer, KIND_FRAME, &bytes)
+                .await
+                .unwrap();
+        }
+
+        async fn note(&mut self, value: Value) {
+            write_message(&mut self.peer, KIND_JSON, value.to_string().as_bytes())
+                .await
+                .unwrap();
+        }
+    }
+
+    struct Window {
+        sink: ViewerSink,
+        frames: mpsc::Receiver<Bytes>,
+        notes: mpsc::Receiver<Outgoing>,
+    }
+
+    fn window(id: u64) -> Window {
+        let (frames_tx, frames) = mpsc::channel(FRAME_QUEUE);
+        let (notes_tx, notes) = mpsc::channel(64);
+        Window {
+            sink: ViewerSink {
+                id,
+                frames: frames_tx,
+                queued: Arc::new(AtomicUsize::new(0)),
+                notes: notes_tx,
+            },
+            frames,
+            notes,
+        }
+    }
+
+    fn link(element: &str) -> (Arc<Video>, Program) {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        (
+            Video::over(ours, element, 1280, 720),
+            Program { peer: theirs },
+        )
+    }
+
+    async fn note_in(window: &mut Window) -> Option<Outgoing> {
+        tokio::time::timeout(Duration::from_secs(2), window.notes.recv())
+            .await
+            .expect("a note in time")
+    }
+
+    async fn frame_in(window: &mut Window) -> Bytes {
+        tokio::time::timeout(Duration::from_secs(2), window.frames.recv())
+            .await
+            .expect("a frame in time")
+            .unwrap()
+    }
+
+    #[test]
+    fn the_config_follows_the_lease() {
+        assert_eq!(config("nvh264enc")["element"], "nvh264enc");
+        assert_eq!(config("nvh264enc")["fps"], 60);
+        assert_eq!(config("vah264enc")["element"], "vah264enc");
+        assert_eq!(config("x264enc")["fps"], 30);
+        assert_eq!(config("x264enc")["maxKbps"], 8000);
+        // Nothing else reaches the program's pipeline.
+        assert_eq!(config("filesrc location=/etc/shadow")["element"], "x264enc");
+    }
+
+    #[tokio::test]
+    async fn config_comes_first_and_a_viewer_gets_frames_with_resume_and_a_key_frame() {
+        let (video, mut program) = link("nvh264enc");
+        assert_eq!(program.next().await["type"], "config");
+        let mut w = window(1);
+        video.set_viewer(w.sink.clone());
+        assert_eq!(program.next().await, json!({"type": "resume"}));
+        assert_eq!(program.next().await, json!({"type": "keyframe"}));
+        assert!(matches!(
+            note_in(&mut w).await,
+            Some(Outgoing::Viewer { active: true })
+        ));
+        program.frame(0, true, b"\0\0\0\x01\x67").await;
+        let frame = frame_in(&mut w).await;
+        assert_eq!(&frame[..2], &[1, 1]);
+        assert_eq!(frame.len(), FRAME_HEADER + 5);
+        assert_eq!(w.sink.queued.load(Ordering::SeqCst), frame.len());
+        // The window wrote it; its ack carries what it still holds.
+        w.sink.queued.fetch_sub(frame.len(), Ordering::SeqCst);
+        video.ack(1, 0);
+        assert_eq!(
+            program.next().await,
+            json!({"type": "ack", "seq": 0, "queued": 0})
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_viewer_or_while_paused_no_frame_goes_out() {
+        let (video, mut program) = link("x264enc");
+        program.next().await; // config
+        program.frame(0, true, b"data").await;
+        // Read and dropped before there is a viewer.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut w = window(1);
+        video.set_viewer(w.sink.clone());
+        program.next().await;
+        program.next().await;
+        video.pause(1);
+        assert_eq!(program.next().await, json!({"type": "pause"}));
+        program.frame(1, false, b"data").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(w.frames.try_recv().is_err());
+        video.resume(w.sink.clone());
+        assert_eq!(program.next().await, json!({"type": "resume"}));
+        assert_eq!(program.next().await, json!({"type": "keyframe"}));
+        program.frame(2, true, b"data").await;
+        assert_eq!(frame_in(&mut w).await[5], 2);
+        // A frame too short for its header is dropped.
+        write_message(&mut program.peer, KIND_FRAME, &[1, 0, 0])
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(w.frames.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_new_window_takes_the_video_and_only_the_viewer_acks_and_types() {
+        let (video, mut program) = link("x264enc");
+        program.next().await;
+        let mut first = window(1);
+        let mut second = window(2);
+        video.set_viewer(first.sink.clone());
+        program.next().await;
+        program.next().await;
+        video.set_viewer(second.sink.clone());
+        program.next().await;
+        program.next().await;
+        assert!(matches!(
+            note_in(&mut first).await,
+            Some(Outgoing::Viewer { active: true })
+        ));
+        assert!(matches!(
+            note_in(&mut first).await,
+            Some(Outgoing::Viewer { active: false })
+        ));
+        // The old window's ack, key frame request and input are dropped.
+        video.ack(1, 9);
+        video.keyframe(1);
+        video.input(1, &InputEvent::Release);
+        video.input(2, &InputEvent::Move { x: 5000.0, y: 10.0 });
+        assert_eq!(
+            program.next().await,
+            json!({"type": "input", "kind": "move", "x": 1279, "y": 10})
+        );
+        // Leaving pauses only when the viewer leaves.
+        video.leave(1);
+        video.leave(2);
+        assert_eq!(program.next().await, json!({"type": "pause"}));
+        program.frame(0, true, b"x").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(second.frames.try_recv().is_err());
+        assert!(first.frames.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_full_window_drops_the_frame_and_asks_for_a_key_frame() {
+        let (video, mut program) = link("x264enc");
+        program.next().await;
+        let (frames_tx, _frames) = mpsc::channel(1);
+        let (notes_tx, _notes) = mpsc::channel(8);
+        let sink = ViewerSink {
+            id: 1,
+            frames: frames_tx,
+            queued: Arc::new(AtomicUsize::new(0)),
+            notes: notes_tx,
+        };
+        video.set_viewer(sink.clone());
+        program.next().await;
+        program.next().await;
+        program.frame(0, true, b"one").await;
+        program.frame(1, false, b"two").await;
+        assert_eq!(program.next().await, json!({"type": "keyframe"}));
+        assert_eq!(sink.queued.load(Ordering::SeqCst), FRAME_HEADER + 3);
+    }
+
+    #[tokio::test]
+    async fn cursors_go_in_full_once_per_window_and_by_serial_after() {
+        let (video, mut program) = link("x264enc");
+        program.next().await;
+        let mut w = window(1);
+        video.set_viewer(w.sink.clone());
+        let _ = note_in(&mut w).await; // viewer
+        let shape = json!({"type": "cursor", "serial": 4, "width": 2, "height": 2,
+            "xhot": 0, "yhot": 1, "rgba": "A".repeat(24)});
+        program.note(shape.clone()).await;
+        let Some(Outgoing::Cursor(first)) = note_in(&mut w).await else {
+            panic!()
+        };
+        assert!(first.is_full());
+        program.note(json!({"type": "cursor", "serial": 4})).await;
+        let Some(Outgoing::Cursor(again)) = note_in(&mut w).await else {
+            panic!()
+        };
+        assert_eq!(again, Cursor::named(4));
+        // A serial never seen in full is not sent; an odd shape is dropped.
+        program.note(json!({"type": "cursor", "serial": 5})).await;
+        program
+            .note(
+                json!({"type": "cursor", "serial": 6, "width": 500, "height": 2,
+            "xhot": 0, "yhot": 0, "rgba": "AAAA"}),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(w.notes.try_recv().is_err());
+        // A new viewer gets the current shape in full at once.
+        let mut other = window(2);
+        video.set_viewer(other.sink.clone());
+        let _ = note_in(&mut other).await; // viewer
+        let Some(Outgoing::Cursor(current)) = note_in(&mut other).await else {
+            panic!()
+        };
+        assert!(current.is_full() && current.serial == 4);
+    }
+
+    #[tokio::test]
+    async fn framing_refuses_empty_and_oversized_messages() {
+        let (mut a, mut b) = tokio::io::duplex(64);
+        tokio::spawn(async move {
+            a.write_all(&0u32.to_be_bytes()).await.unwrap();
+        });
+        assert!(read_message(&mut b).await.is_err());
+        let (mut a, mut b) = tokio::io::duplex(64);
+        tokio::spawn(async move {
+            a.write_all(&((MESSAGE_CAP + 1) as u32).to_be_bytes())
+                .await
+                .unwrap();
+        });
+        assert!(read_message(&mut b).await.is_err());
+        let mut sink = Vec::new();
+        assert!(
+            write_message(&mut sink, 0, &vec![0; MESSAGE_CAP])
+                .await
+                .is_err()
+        );
+        write_message(&mut sink, 1, b"ab").await.unwrap();
+        assert_eq!(sink, [0, 0, 0, 3, 1, b'a', b'b']);
+    }
+
+    #[tokio::test]
+    async fn the_peer_must_be_the_stream_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stream.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            let _keep = listener.accept().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc_geteuid() };
+        let error = Video::connect(&path, me.wrapping_add(1), "x264enc", 1280, 720)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            Video::connect(&path, me, "x264enc", 1280, 720)
+                .await
+                .is_ok()
+        );
+    }
+
+    unsafe extern "C" {
+        #[link_name = "geteuid"]
+        fn libc_geteuid() -> u32;
+    }
+}

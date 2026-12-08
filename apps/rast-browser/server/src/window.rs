@@ -4,14 +4,21 @@
 //! another (`PROTOCOL.md`).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use axum::extract::ws::{Message, WebSocket};
+use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::hub::{Hub, OpenError};
 use crate::live::{CmdError, Live};
 use crate::protocol::{Incoming, Outgoing, StartParams};
+use crate::video::{FRAME_QUEUE, ViewerSink};
+
+/// Numbers the window connections of this process (the viewer's name in
+/// [`crate::video::Video`]).
+static NEXT_WINDOW: AtomicU64 = AtomicU64::new(1);
 
 /// The least time between a refusal and the start that follows it.
 const RETRY_GAP: std::time::Duration = std::time::Duration::from_secs(2);
@@ -22,11 +29,20 @@ const ENCODER_LOOK: std::time::Duration = std::time::Duration::from_secs(5);
 /// Runs the connection until the window or the server ends it.
 pub async fn serve(mut socket: WebSocket, hub: Arc<Hub>, user: i64) {
     let (out, mut queue) = mpsc::channel::<Outgoing>(256);
+    let (frames_tx, mut frames) = mpsc::channel::<Bytes>(FRAME_QUEUE);
     let (joined_tx, mut joined) = mpsc::channel::<Result<Arc<Live>, OpenError>>(2);
     let (retry_tx, mut retry) = mpsc::channel::<StartParams>(1);
+    let sink = ViewerSink {
+        id: NEXT_WINDOW.fetch_add(1, Ordering::Relaxed),
+        frames: frames_tx,
+        queued: Arc::new(AtomicUsize::new(0)),
+        notes: out.clone(),
+    };
+    let queued = sink.queued.clone();
     let mut conn = Conn {
         hub: hub.clone(),
         user,
+        sink,
         out: out.clone(),
         joined: joined_tx,
         retry: retry_tx,
@@ -37,15 +53,26 @@ pub async fn serve(mut socket: WebSocket, hub: Arc<Hub>, user: i64) {
         waiting: None,
     };
     loop {
+        // Text before video, so `ready` and `viewer` reach the window before
+        // the frames they describe.
         tokio::select! {
+            biased;
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Text(text))) => conn.on_text(text.as_str()).await,
-                // TODO(task 17/18): binary messages (device uploads, W acks).
+                // TODO(task 23): binary messages (uploads from the device).
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => {}
             },
             Some(message) = queue.recv() => {
                 if socket.send(Message::Text(message.text().into())).await.is_err() {
+                    break;
+                }
+            }
+            Some(frame) = frames.recv() => {
+                let size = frame.len();
+                let sent = socket.send(Message::Binary(frame)).await;
+                queued.fetch_sub(size, Ordering::SeqCst);
+                if sent.is_err() {
                     break;
                 }
             }
@@ -60,6 +87,8 @@ struct Conn {
     hub: Arc<Hub>,
     /// The account RAST named for this connection.
     user: i64,
+    /// Where this window takes the video when it is the viewer.
+    sink: ViewerSink,
     out: mpsc::Sender<Outgoing>,
     joined: mpsc::Sender<Result<Arc<Live>, OpenError>>,
     /// A start to run again once the app's grant is on.
@@ -111,7 +140,44 @@ impl Conn {
                 self.hub.stop(self.user).await;
             }
             Incoming::Later => {
-                // TODO(task 17/18): ack, pause, resume, input, clipboard.
+                // TODO(tasks 20-23): clipboard, WebRTC, uploads, dialogs.
+            }
+            Incoming::Ack { seq } => {
+                if let Some(video) = self.live.as_ref().and_then(|l| l.video()) {
+                    video.ack(self.sink.id, seq);
+                }
+            }
+            Incoming::Keyframe => {
+                if let Some(video) = self.live.as_ref().and_then(|l| l.video()) {
+                    video.keyframe(self.sink.id);
+                }
+            }
+            Incoming::Pause => {
+                if let Some(video) = self.live.as_ref().and_then(|l| l.video()) {
+                    video.pause(self.sink.id);
+                }
+            }
+            Incoming::Resume => {
+                if let Some(video) = self.live.as_ref().and_then(|l| l.video()) {
+                    video.resume(self.sink.clone());
+                }
+            }
+            Incoming::Input(event) => {
+                if let Some(video) = self.live.as_ref().and_then(|l| l.video()) {
+                    video.input(self.sink.id, &event);
+                }
+            }
+            Incoming::Text { text } => {
+                let Some(live) = self.live.clone() else {
+                    return;
+                };
+                // Typed text counts from the viewer only, as its keys do.
+                if !live.video().is_some_and(|v| v.is_viewer(self.sink.id)) {
+                    return;
+                }
+                if let Err(error) = live.insert_text(&text).await {
+                    self.say(error.into_message()).await;
+                }
             }
             command => {
                 let Some(live) = self.live.clone() else {
@@ -203,6 +269,16 @@ impl Conn {
                 for message in live.welcome().await {
                     self.say(message).await;
                 }
+                match live.video() {
+                    Some(video) => video.set_viewer(self.sink.clone()),
+                    None => {
+                        self.say(Outgoing::error(
+                            "no_picture",
+                            "The page cannot be shown. Close the browser and start it again.",
+                        ))
+                        .await;
+                    }
+                }
                 self.live = Some(live);
             }
         }
@@ -215,6 +291,9 @@ impl Conn {
             forwarder.abort();
         }
         if let Some(live) = self.live.take() {
+            if let Some(video) = live.video() {
+                video.leave(self.sink.id);
+            }
             self.hub.viewer_left(&live);
         }
     }
@@ -232,6 +311,15 @@ async fn run(live: &Live, command: Incoming) -> Result<(), CmdError> {
         Incoming::Reload { tab_id } => live.reload(tab_id.as_deref()).await,
         Incoming::Stop { tab_id } => live.stop_loading(tab_id.as_deref()).await,
         // Handled before this call.
-        Incoming::Start(_) | Incoming::Attach { .. } | Incoming::Close | Incoming::Later => Ok(()),
+        Incoming::Start(_)
+        | Incoming::Attach { .. }
+        | Incoming::Close
+        | Incoming::Later
+        | Incoming::Ack { .. }
+        | Incoming::Keyframe
+        | Incoming::Pause
+        | Incoming::Resume
+        | Incoming::Input(_)
+        | Incoming::Text { .. } => Ok(()),
     }
 }

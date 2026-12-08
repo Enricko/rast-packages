@@ -91,6 +91,11 @@ impl Command {
         Self::new("Page.navigateToHistoryEntry", json!({"entryId": entry_id}))
     }
 
+    /// Types text into the page where its focus is (a page command).
+    pub fn insert_text(text: &str) -> Self {
+        Self::new("Input.insertText", json!({"text": text}))
+    }
+
     /// The message's bytes (without the NUL that ends it on the wire).
     pub fn encode(&self, id: u64, session_id: Option<&str>) -> Vec<u8> {
         let mut message = json!({"id": id, "method": self.method, "params": self.params});

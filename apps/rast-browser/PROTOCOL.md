@@ -68,12 +68,83 @@ Error codes: `bad_message`, `not_started`, `no_session`, `unknown_tab`,
 granted?, ready?}`. `supported` is false below host API 13 ("This RAST needs
 an update"). `granted` and `ready` follow `GET /v1/sessions`.
 
-## Reserved for tasks 17 and 18
+## Video and input (W)
 
-The server accepts and drops `ack`, `pause`, `resume`, `input` and
-`clipboard` now, so a newer window works with it. Later versions add
-(`docs/BROWSER-DESIGN.md` §18.9): window → server `input`, `ack {seq}`,
-`pause`, `resume`, `clipboard {text}`, `rtc.offer`, `rtc.answer`,
-`rtc.candidate`, `upload.*`, `dialog.answer`; server → window `cursor`,
-`clipboard {text}`, `download.*`, `chooser`, `dialog`, `rtc.*`; binary
-messages for H.264 frames (type 1) and Opus audio (type 3).
+The window that sent `start` or `attach` last is the session's **viewer**:
+it gets the video and its input counts. An earlier window of the account
+stays connected for tabs and control and gets `viewer {active: false}`; it
+takes the video back with `resume`.
+
+### Window → server
+
+| `type` | Fields | Does |
+| --- | --- | --- |
+| `input` | `kind` and the fields below | One input event, in the session's screen pixels (`ready.width` × `ready.height`); coordinates are clamped to the screen. Dropped unless the window is the viewer. |
+| `text` | `text` (1 to 4096 characters) | Text the key table lacks (an emoji, a character typed through a dead key) goes to the page as typed text. |
+| `ack` | `seq` | Frame `seq` was decoded (not drawn). |
+| `keyframe` | — | The decoder needs a key frame (an error, or after a reconnect). |
+| `pause` | — | The window is hidden: no video until `resume`. |
+| `resume` | — | The window is shown: video again, starting with a key frame. A window that is not the viewer becomes it. |
+
+`input` kinds:
+
+| `kind` | Fields |
+| --- | --- |
+| `move` | `x`, `y` |
+| `button` | `button` (0 left, 1 middle, 2 right, 3 back, 4 forward), `down` (bool), `x`, `y` |
+| `wheel` | `dx`, `dy` (pixels, as `WheelEvent` in `DOM_DELTA_PIXEL`), `x`, `y` |
+| `key` | `code` (DOM `KeyboardEvent.code`, e.g. `KeyA`, `Enter`, `ShiftLeft`), `down` (bool) |
+| `release` | — (the window lost focus: every key and button held is let go) |
+
+Keys go by `code` on a US layout; the window maps Mac shortcuts before it
+sends them (Cmd+C → Ctrl+C, …). Unknown codes are dropped.
+
+### Server → window
+
+| `type` / binary | Means |
+| --- | --- |
+| binary, type 1 | One H.264 access unit (Annex B), header big-endian: `u8 type` (1), `u8 flags` (bit 0: key frame), `u32 seq`, `f64 serverMs` (the stream program's clock when it was encoded, ms), then the data. 14 bytes of header. |
+| `viewer` | `active` (bool): whether this window gets the video. |
+| `cursor` | `serial`, and the first time a shape is sent `width`, `height`, `xhot`, `yhot`, `rgba` (base64 of `width × height × 4` bytes, straight alpha; at most 128 × 128). A `cursor` with only `serial` names a shape sent before. |
+
+## Stream socket (server ↔ stream program)
+
+`stream.sock` in the session's `stream/` folder (RAST waits for it; mode
+0660, the package's group). The server connects as the package's user and
+checks `SO_PEERCRED` = RAST's `peers.streamUid`; the stream program accepts
+one client, checks `SO_PEERCRED` = the session's `packageUid`, and drops an
+earlier client when a new one connects.
+
+Each message: `u32` big-endian length of what follows, `u8` kind, payload.
+Kind 0 is a JSON object (UTF-8), kind 1 a video frame exactly as the window
+gets it (the 14-byte header and the data). A message is at most 8 MiB; a
+longer one ends the connection.
+
+Server → stream program (JSON):
+
+| `type` | Fields | Does |
+| --- | --- | --- |
+| `config` | `element` (`nvh264enc`, `vah264enc` or `x264enc`: the lease's), `fps` (30 or 60), `kbps` (start bitrate), `maxKbps` | First message, once per connection. Builds the encoder; nothing is captured before it. A second `config` is refused. |
+| `resume` | — | A viewer is there: capture and send, beginning with a key frame. |
+| `pause` | — | No viewer: stop capturing and sending (input still works). |
+| `ack` | `seq`, `queued` (bytes the server still holds for the viewer) | A frame was decoded. |
+| `keyframe` | — | The next frame is a key frame. |
+| `input` | as the window's, coordinates already clamped | XTest event. |
+
+Stream program → server (JSON):
+
+| `type` | Fields | Means |
+| --- | --- | --- |
+| `hello` | `version`, `width`, `height` (the X screen) | Sent once after the client is accepted. |
+| `cursor` | as the window's | The pointer's shape changed (XFixes), relayed to the viewer as is. |
+| `error` | `code`, `message` | The encoder or the capture failed; the program goes on with input. |
+
+Flow control lives in the stream program: it holds frames before the
+encoder while too many are unacknowledged, and moves the bitrate (AIMD) by
+the ack delay and `queued` (`docs/BROWSER-DESIGN.md` §6 and §18.9).
+
+## Later
+
+Audio (binary type 3, Opus), `clipboard {text}` both ways, `rtc.*`,
+`upload.*`, `download.*`, `chooser`, `dialog` and `dialog.answer` arrive
+with tasks 20 to 23.

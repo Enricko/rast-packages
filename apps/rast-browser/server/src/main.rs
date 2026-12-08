@@ -21,6 +21,7 @@ mod hub;
 mod live;
 mod protocol;
 mod tabs;
+mod video;
 mod window;
 
 use std::os::unix::fs::PermissionsExt as _;

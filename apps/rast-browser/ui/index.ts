@@ -1,13 +1,15 @@
 // RAST Browser's window: a tab strip, an address bar with Back, Forward and
 // Reload, and the session's state. The server program (bin/rast-browser)
 // starts the person's browser through RAST and controls its tabs over one
-// WebSocket (PROTOCOL.md). The browser's picture arrives with the video
-// (tasks 17 and 18).
+// WebSocket (PROTOCOL.md). The page's picture arrives as video on the same
+// socket and the person's pointer and keys go back on it (picture.ts).
 
 import type { AppContext, AppInstance } from "../../core/app";
 import { h } from "../../core/dom";
 import { iconEl } from "../../core/icons";
+import { canDecode, createPicture } from "./picture";
 import { endedText, initialState, parseServerMessage, reduce, retryDelay, rastStart, socketUrl, startMessage, tabLabel, type SessionState } from "./session";
+import type { WindowCommand } from "./video";
 
 const SESSION_KEY = "rast.browser.session";
 
@@ -50,8 +52,18 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   const detailLine = h("div", { class: "rbr-detail" });
   const action = h("button", { class: "btn primary", type: "button", hidden: true }, "Start the browser");
   action.addEventListener("click", () => startAgain());
-  const stage = h("div", { class: "rbr-stage", ariaLive: "polite" }, titleLine, detailLine, action);
-  const root = h("div", { class: "app-rbr" }, tabStrip, toolbar, stage);
+  const showHere = h("button", { class: "btn primary", type: "button", hidden: true }, "Show it here");
+  showHere.addEventListener("click", () => send({ type: "resume" }));
+  const stage = h("div", { class: "rbr-stage", ariaLive: "polite" }, titleLine, detailLine, action, showHere);
+  const picture = createPicture((message) => send(message), {
+    onDrawn: () => {
+      render();
+      if (!ctx.root.contains(document.activeElement) || document.activeElement === document.body) picture.focus();
+    },
+    onCommand: (command) => windowCommand(command),
+  });
+  const view = h("div", { class: "rbr-view" }, picture.element, stage);
+  const root = h("div", { class: "app-rbr" }, tabStrip, toolbar, view);
   ctx.root.replaceChildren(root);
   ctx.root.dataset.sync = "off";
   ctx.setTitle("RAST Browser");
@@ -62,21 +74,48 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   }
 
   function size(): { width: number; height: number } {
-    const rect = stage.getBoundingClientRect();
+    const rect = view.getBoundingClientRect();
     return { width: rect.width, height: rect.height };
   }
+
+  /** A shortcut of the window itself (Cmd+L, Cmd+T and the like on a Mac). */
+  function windowCommand(command: WindowCommand): void {
+    switch (command) {
+      case "focusAddress":
+        address.focus();
+        break;
+      case "tab.close":
+        if (state.active) send({ type: "tab.close", tabId: state.active });
+        break;
+      default:
+        send({ type: command });
+    }
+  }
+
+  // A hidden window pauses its picture; shown again, it goes on.
+  function onVisibility(): void {
+    if (state.phase !== "running" || !state.viewer) return;
+    send({ type: document.visibilityState === "hidden" ? "pause" : "resume" });
+  }
+  document.addEventListener("visibilitychange", onVisibility);
 
   function connect(): void {
     if (disposed) return;
     window.clearTimeout(retryTimer);
     const ws = new WebSocket(socketUrl(window.location));
+    ws.binaryType = "arraybuffer";
     socket = ws;
     let ready = false;
     ws.addEventListener("open", () => {
       if (socket === ws) ws.send(rastStart(ctx.api.getCsrfToken()));
     });
     ws.addEventListener("message", (event) => {
-      if (socket !== ws || typeof event.data !== "string") return;
+      if (socket !== ws) return;
+      if (event.data instanceof ArrayBuffer) {
+        if (ready && state.phase === "running" && state.viewer) picture.frame(event.data);
+        return;
+      }
+      if (typeof event.data !== "string") return;
       if (!ready) {
         // RAST's `rast.ready` opens the conversation.
         if (event.data.includes("rast.ready")) {
@@ -95,11 +134,18 @@ export function mountBrowser(ctx: AppContext): AppInstance {
         ws.send(startMessage(size()));
         return;
       }
+      if (message.type === "cursor") {
+        picture.cursor(message);
+        return;
+      }
       state = reduce(state, message);
       if (message.type === "ready") {
         known = message.sessionId;
         sessionStorage.setItem(SESSION_KEY, known);
+        picture.reset();
+        picture.setScreen(message.width, message.height);
       }
+      if (message.type === "viewer" && !message.active) picture.reset();
       if (message.type === "ended") {
         known = "";
         sessionStorage.removeItem(SESSION_KEY);
@@ -109,6 +155,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     ws.addEventListener("close", () => {
       if (socket !== ws || disposed) return;
       socket = null;
+      picture.reset();
       if (state.phase === "ended") return;
       state = { ...state, phase: "connecting" };
       render();
@@ -125,6 +172,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   }
 
   function startAgain(): void {
+    picture.reset();
     state = { ...initialState(), phase: "starting" };
     known = "";
     sessionStorage.removeItem(SESSION_KEY);
@@ -147,6 +195,11 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     ctx.setTitle(front && tabLabel(front) !== "New tab" ? `${tabLabel(front)} — RAST Browser` : "RAST Browser");
 
     action.hidden = state.phase !== "ended";
+    showHere.hidden = !(state.phase === "running" && !state.viewer);
+    // The picture covers the stage once a frame is drawn.
+    const showing = state.phase === "running" && state.viewer && picture.drawn;
+    stage.hidden = showing;
+    view.classList.toggle("showing", showing);
     switch (state.phase) {
       case "connecting":
         titleLine.textContent = "Connecting…";
@@ -157,8 +210,16 @@ export function mountBrowser(ctx: AppContext): AppInstance {
         detailLine.textContent = "This takes a few seconds.";
         break;
       case "running":
-        titleLine.textContent = front ? tabLabel(front) : "Your browser is running";
-        detailLine.textContent = `${state.browser || "Chrome"} runs on the server. Type an address above to open a page. The picture of the page arrives in a coming version.${state.notice ? " " + state.notice : ""}`;
+        if (!state.viewer) {
+          titleLine.textContent = "Your browser is showing in another window";
+          detailLine.textContent = "One window at a time shows the browser.";
+        } else if (!canDecode()) {
+          titleLine.textContent = "This web browser cannot show the page";
+          detailLine.textContent = "RAST Browser needs video decoding (WebCodecs). Open RAST in a recent Chrome, Edge, Safari or Firefox.";
+        } else {
+          titleLine.textContent = front ? tabLabel(front) : "Your browser is running";
+          detailLine.textContent = state.notice || `Loading the picture from ${state.browser || "Chrome"}…`;
+        }
         break;
       case "ended":
         titleLine.textContent = state.reason === "refused" ? "RAST Browser did not start" : "The browser ended";
@@ -184,6 +245,8 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     destroy() {
       disposed = true;
       window.clearTimeout(retryTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      picture.destroy();
       socket?.close();
       socket = null;
     },
