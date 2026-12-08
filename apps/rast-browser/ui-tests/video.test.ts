@@ -82,6 +82,11 @@ test("on a Mac, Cmd shortcuts become Ctrl ones or the window's own", () => {
   assert.deepEqual(keyDown(key("ArrowDown", { metaKey: true }), true, false).events.map((e) => e.code), ["ControlLeft", "End", "End", "ControlLeft"]);
   const lineDelete = keyDown(key("Backspace", { metaKey: true }), true, false).events;
   assert.deepEqual(lineDelete.map((e) => `${e.code}${e.down ? "+" : "-"}`), ["ShiftLeft+", "Home+", "Home-", "ShiftLeft-", "Backspace+", "Backspace-"]);
+  // New windows become new tabs; private windows stay closed.
+  assert.equal(keyDown(key("KeyN", { metaKey: true }), true, false).command, "tab.new");
+  assert.equal(keyDown(key("KeyN", { ctrlKey: true }), false, false).command, "tab.new");
+  const incognito = keyDown(key("KeyN", { ctrlKey: true, shiftKey: true }), false, false);
+  assert.deepEqual([incognito.events, incognito.command], [[], undefined]);
   // Off a Mac, Meta shortcuts are not mapped.
   assert.equal(keyDown(key("KeyL", { metaKey: true }), false, false).command, undefined);
 });

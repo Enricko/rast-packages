@@ -7,9 +7,9 @@
 
 use crate::input::{InputEvent, Op, Translator};
 use std::error::Error;
-use std::fs::File;
 use std::io::Read as _;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use x11rb::connection::Connection as _;
@@ -122,6 +122,29 @@ pub fn peer_uid(fd: RawFd) -> std::io::Result<u32> {
     }
 }
 
+/// The cookie file's bytes: a regular file of the browser user's, opened
+/// without following a link and without waiting on a pipe.
+fn read_cookie_file(path: &Path, owner: u32) -> XResult<Vec<u8>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| err(format!("the X cookie file is unreadable ({})", e.kind())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| err(format!("the X cookie file is unreadable ({})", e.kind())))?;
+    if !meta.file_type().is_file() || meta.uid() != owner || meta.len() > XAUTHORITY_CAP {
+        return Err(err(
+            "the X cookie file is not a small regular file of the browser user's",
+        ));
+    }
+    let mut cookie = Vec::new();
+    file.take(XAUTHORITY_CAP)
+        .read_to_end(&mut cookie)
+        .map_err(|e| err(format!("the X cookie file is unreadable ({})", e.kind())))?;
+    Ok(cookie)
+}
+
 /// A connection to X, with a handle that ends it from another thread.
 pub struct XSock {
     pub conn: RustConnection,
@@ -141,10 +164,7 @@ impl XSock {
                 "the X socket belongs to another user than the browser's",
             ));
         }
-        let mut cookie = Vec::new();
-        File::open(dir.join("Xauthority"))
-            .and_then(|f| f.take(XAUTHORITY_CAP).read_to_end(&mut cookie))
-            .map_err(|e| err(format!("the X cookie file is unreadable ({})", e.kind())))?;
+        let cookie = read_cookie_file(&dir.join("Xauthority"), expected_uid)?;
         let (name, data) = cookie_for(&cookie, "0")
             .ok_or_else(|| err("the X cookie file has no cookie for display 0"))?;
         let closer = stream.try_clone()?;
@@ -287,7 +307,12 @@ impl Capture {
         let len = usize::from(width) * usize::from(height) * 4;
         sock.conn.shm_query_version()?.reply()?;
         // SAFETY: a plain syscall with a valid NUL-terminated name.
-        let raw = unsafe { libc::memfd_create(c"rast-capture".as_ptr(), libc::MFD_CLOEXEC) };
+        let raw = unsafe {
+            libc::memfd_create(
+                c"rast-capture".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
         if raw < 0 {
             return Err(err("memfd_create failed"));
         }
@@ -296,6 +321,19 @@ impl Capture {
         // SAFETY: valid descriptor, `len` is the size of the file we want.
         if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
             return Err(err("the capture buffer could not be sized"));
+        }
+        // X gets the descriptor: sealed, it cannot shrink the file under
+        // our mapping (a read past its end would be SIGBUS).
+        // SAFETY: valid descriptor, plain fcntl.
+        if unsafe {
+            libc::fcntl(
+                fd.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
+            )
+        } != 0
+        {
+            return Err(err("the capture buffer could not be sealed"));
         }
         // SAFETY: a shared read mapping of the memfd just sized to `len`.
         let ptr = unsafe {
@@ -470,6 +508,29 @@ mod tests {
         counted(&mut out, b"MIT-MAGIC-COOKIE-1");
         counted(&mut out, cookie);
         out
+    }
+
+    #[test]
+    fn the_cookie_file_must_be_a_small_regular_file_of_the_browser_user() {
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: getuid never fails.
+        let me = unsafe { libc::getuid() };
+        let file = dir.path().join("Xauthority");
+        std::fs::write(&file, entry("host", "0", &[7; 16])).unwrap();
+        assert!(read_cookie_file(&file, me).is_ok());
+        assert!(read_cookie_file(&file, me.wrapping_add(1)).is_err());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(read_cookie_file(&link, me).is_err());
+        let fifo = dir.path().join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // A pipe with no writer is refused at once rather than waited on.
+        assert!(read_cookie_file(&fifo, me).is_err());
+        let big = dir.path().join("big");
+        std::fs::write(&big, vec![0; XAUTHORITY_CAP as usize + 1]).unwrap();
+        assert!(read_cookie_file(&big, me).is_err());
     }
 
     #[test]

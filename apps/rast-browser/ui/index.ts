@@ -58,7 +58,12 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   const picture = createPicture((message) => send(message), {
     onDrawn: () => {
       render();
-      if (!ctx.root.contains(document.activeElement) || document.activeElement === document.body) picture.focus();
+      // The keys come to the page only when this window has them already:
+      // focus in another window stays there until a click on the page.
+      const active = document.activeElement;
+      const here = active !== null && active !== address && ctx.root.contains(active);
+      const nowhere = (active === null || active === document.body) && ctx.root.closest(".is-focused") !== null;
+      if (here || nowhere) picture.focus();
     },
     onCommand: (command) => windowCommand(command),
   });

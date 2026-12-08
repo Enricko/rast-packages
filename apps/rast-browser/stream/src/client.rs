@@ -306,6 +306,10 @@ fn capture_thread(shared: Arc<Shared>, cfg: Config) {
         }
     };
     let size = capture.size();
+    if size != shared.env.screen {
+        shared.send_error("capture", "the screen changed size");
+        return;
+    }
     let kbps = lock(&shared.core)
         .flow
         .as_ref()

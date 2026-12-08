@@ -12,6 +12,7 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use serde_json::{Value, json};
@@ -30,6 +31,13 @@ const KIND_FRAME: u8 = 1;
 pub const FRAME_HEADER: usize = 14;
 /// Frames one window may have waiting before more are dropped.
 pub const FRAME_QUEUE: usize = 64;
+/// Bytes one window may have waiting before more frames are dropped.
+pub const FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// The shortest time between key frames or viewer changes a window asks for.
+const ASK_GAP: Duration = Duration::from_millis(500);
+/// Places in the queue to the stream program kept for control messages:
+/// input past this point is dropped, `pause` and `release` still go.
+const CONTROL_RESERVE: usize = 64;
 /// Pointer shapes kept to give a new viewer the current one.
 const CURSOR_CACHE: usize = 64;
 /// Messages to the stream program waiting to be written.
@@ -49,6 +57,8 @@ pub struct ViewerSink {
 struct Viewer {
     sink: ViewerSink,
     paused: bool,
+    /// When this window last asked for a key frame.
+    asked_key: Option<Instant>,
     /// Serials this window has the full shape of.
     cursors: HashSet<u64>,
 }
@@ -56,6 +66,8 @@ struct Viewer {
 #[derive(Default)]
 struct State {
     viewer: Option<Viewer>,
+    /// When a `resume` last moved the picture to another window.
+    switched: Option<Instant>,
     cursors: HashMap<u64, Cursor>,
     last_cursor: Option<u64>,
 }
@@ -186,34 +198,43 @@ impl Video {
 
     // ------------------------------------------------------------ viewers
 
-    /// The window becomes the viewer; the one before hears that it is not.
+    /// The window becomes the viewer; the one before hears that it is not,
+    /// and what it held down is let go.
     pub fn set_viewer(&self, sink: ViewerSink) {
         let mut state = self.state.lock().unwrap();
-        if let Some(old) = state.viewer.take()
-            && old.sink.id != sink.id
-        {
-            let _ = old.sink.notes.try_send(Outgoing::Viewer { active: false });
-        }
+        let replaced = match state.viewer.take() {
+            Some(old) if old.sink.id != sink.id => {
+                let _ = old.sink.notes.try_send(Outgoing::Viewer { active: false });
+                true
+            }
+            _ => false,
+        };
         let _ = sink.notes.try_send(Outgoing::Viewer { active: true });
         state.viewer = Some(Viewer {
             sink,
             paused: false,
+            asked_key: None,
             cursors: HashSet::new(),
         });
         if let Some(serial) = state.last_cursor {
             send_cursor(&mut state, serial);
         }
         drop(state);
+        if replaced {
+            self.send(release());
+        }
         self.send(json!({"type": "resume"}));
         self.send(json!({"type": "keyframe"}));
     }
 
-    /// The window left: when it was the viewer, the picture pauses.
+    /// The window left: when it was the viewer, what it held down is let
+    /// go and the picture pauses.
     pub fn leave(&self, id: u64) {
         let mut state = self.state.lock().unwrap();
         if state.viewer.as_ref().is_some_and(|v| v.sink.id == id) {
             state.viewer = None;
             drop(state);
+            self.send(release());
             self.send(json!({"type": "pause"}));
         }
     }
@@ -228,15 +249,25 @@ impl Video {
         }
     }
 
-    /// A window is shown: the viewer goes on, another window becomes it.
+    /// A window is shown: the paused viewer goes on, another window
+    /// becomes it (at most one change per [`ASK_GAP`]). A viewer that is
+    /// not paused changes nothing.
     pub fn resume(&self, sink: ViewerSink) {
         let mut state = self.state.lock().unwrap();
         if let Some(viewer) = state.viewer.as_mut().filter(|v| v.sink.id == sink.id) {
+            if !viewer.paused {
+                return;
+            }
             viewer.paused = false;
             drop(state);
             self.send(json!({"type": "resume"}));
             self.send(json!({"type": "keyframe"}));
         } else {
+            let now = Instant::now();
+            if state.switched.is_some_and(|at| now - at < ASK_GAP) {
+                return;
+            }
+            state.switched = Some(now);
             drop(state);
             self.set_viewer(sink);
         }
@@ -253,15 +284,26 @@ impl Video {
         self.send(json!({"type": "ack", "seq": seq, "queued": queued}));
     }
 
+    /// The viewer asks for a key frame (after a decoding error): at most
+    /// one per [`ASK_GAP`].
     pub fn keyframe(&self, id: u64) {
-        if self.is_viewer(id) {
-            self.send(json!({"type": "keyframe"}));
+        let mut state = self.state.lock().unwrap();
+        let Some(viewer) = state.viewer.as_mut().filter(|v| v.sink.id == id) else {
+            return;
+        };
+        let now = Instant::now();
+        if viewer.asked_key.is_some_and(|at| now - at < ASK_GAP) {
+            return;
         }
+        viewer.asked_key = Some(now);
+        drop(state);
+        self.send(json!({"type": "keyframe"}));
     }
 
-    /// The viewer's input, held to the screen.
+    /// The viewer's input, held to the screen. When the queue to the
+    /// stream program is nearly full, input waits out rather than control.
     pub fn input(&self, id: u64, event: &InputEvent) {
-        if !self.is_viewer(id) {
+        if !self.is_viewer(id) || self.out.capacity() < CONTROL_RESERVE {
             return;
         }
         if let Some(message) = event.clamped(self.width, self.height) {
@@ -292,8 +334,8 @@ impl Video {
             return;
         };
         let size = frame.len();
-        viewer.sink.queued.fetch_add(size, Ordering::SeqCst);
-        if viewer.sink.frames.try_send(frame).is_err() {
+        let before = viewer.sink.queued.fetch_add(size, Ordering::SeqCst);
+        if before + size > FRAME_BYTES || viewer.sink.frames.try_send(frame).is_err() {
             // The window is far behind: what follows needs a key frame.
             viewer.sink.queued.fetch_sub(size, Ordering::SeqCst);
             drop(state);
@@ -348,6 +390,11 @@ impl Video {
         state.last_cursor = Some(cursor.serial);
         send_cursor(&mut state, cursor.serial);
     }
+}
+
+/// Lets go of every key and button the viewer held.
+fn release() -> Value {
+    json!({"type": "input", "kind": "release"})
 }
 
 /// The shape `serial` to the viewer: in full the first time, by serial
@@ -563,6 +610,11 @@ mod tests {
         program.next().await;
         program.next().await;
         video.set_viewer(second.sink.clone());
+        // What the first window held down is let go.
+        assert_eq!(
+            program.next().await,
+            json!({"type": "input", "kind": "release"})
+        );
         program.next().await;
         program.next().await;
         assert!(matches!(
@@ -582,14 +634,64 @@ mod tests {
             program.next().await,
             json!({"type": "input", "kind": "move", "x": 1279, "y": 10})
         );
-        // Leaving pauses only when the viewer leaves.
+        // Leaving releases and pauses only when the viewer leaves.
         video.leave(1);
         video.leave(2);
+        assert_eq!(
+            program.next().await,
+            json!({"type": "input", "kind": "release"})
+        );
         assert_eq!(program.next().await, json!({"type": "pause"}));
         program.frame(0, true, b"x").await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(second.frames.try_recv().is_err());
         assert!(first.frames.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn asks_for_key_frames_and_viewer_changes_are_spaced_out() {
+        let (video, mut program) = link("x264enc");
+        program.next().await;
+        let mut first = window(1);
+        let second = window(2);
+        video.set_viewer(first.sink.clone());
+        program.next().await;
+        program.next().await;
+        // A viewer that is not paused: `resume` changes nothing.
+        video.resume(first.sink.clone());
+        // Two key frame asks in a row: one goes.
+        video.keyframe(1);
+        video.keyframe(1);
+        // Another window takes over once; a second change right after waits.
+        video.resume(second.sink.clone());
+        video.resume(first.sink.clone());
+        video.input(1, &InputEvent::Move { x: 1.0, y: 1.0 });
+        video.input(2, &InputEvent::Move { x: 2.0, y: 2.0 });
+        assert_eq!(program.next().await, json!({"type": "keyframe"}));
+        assert_eq!(program.next().await["kind"], "release");
+        assert_eq!(program.next().await, json!({"type": "resume"}));
+        assert_eq!(program.next().await, json!({"type": "keyframe"}));
+        assert_eq!(program.next().await["x"], 2);
+        let _ = note_in(&mut first).await; // active
+        assert!(matches!(
+            note_in(&mut first).await,
+            Some(Outgoing::Viewer { active: false })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_window_holding_too_many_bytes_drops_the_frame() {
+        let (video, mut program) = link("x264enc");
+        program.next().await;
+        let mut w = window(1);
+        video.set_viewer(w.sink.clone());
+        program.next().await;
+        program.next().await;
+        w.sink.queued.store(FRAME_BYTES - 10, Ordering::SeqCst);
+        program.frame(0, true, &[0; 64]).await;
+        assert_eq!(program.next().await, json!({"type": "keyframe"}));
+        assert!(w.frames.try_recv().is_err());
+        assert_eq!(w.sink.queued.load(Ordering::SeqCst), FRAME_BYTES - 10);
     }
 
     #[tokio::test]

@@ -240,10 +240,9 @@ export function createPicture(send: Send, opts: { onDrawn: () => void; onCommand
     }
   });
   const sendText = (text: string) => {
-    const clean = Array.from(text)
-      .filter((c) => c >= " " && c !== "\u007f")
-      .join("");
-    for (let i = 0; i < clean.length; i += 1000) send({ type: "text", text: clean.slice(i, i + 1000) });
+    // Cut by characters, so a pair of surrogates stays whole.
+    const chars = Array.from(text).filter((c) => c >= " " && c !== "\u007f");
+    for (let i = 0; i < chars.length; i += 1000) send({ type: "text", text: chars.slice(i, i + 1000).join("") });
   };
   keys.addEventListener("compositionend", (e) => {
     if (e.data) sendText(e.data);

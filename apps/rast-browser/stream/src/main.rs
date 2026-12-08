@@ -128,11 +128,12 @@ fn main() {
         }
     };
     let screen = input.size();
+    // The capture's buffers follow the screen: only the session's size.
     if (u32::from(screen.0), u32::from(screen.1)) != (session.width, session.height) {
-        eprintln!(
-            "rast-browser-stream: the screen is {}x{}, session.json says {}x{}",
+        fail(&format!(
+            "the screen is {}x{}, session.json says {}x{}",
             screen.0, screen.1, session.width, session.height
-        );
+        ));
     }
     let package_uid = session.package_uid;
     let audio_on = session.audio;
