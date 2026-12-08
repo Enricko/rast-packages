@@ -242,14 +242,19 @@ impl Video {
         }
     }
 
-    /// The viewer's window is hidden.
+    /// The viewer's window is hidden (once: a paused viewer's `pause`
+    /// changes nothing).
     pub fn pause(&self, id: u64) {
         let mut state = self.state.lock().unwrap();
-        if let Some(viewer) = state.viewer.as_mut().filter(|v| v.sink.id == id) {
+        if let Some(viewer) = state
+            .viewer
+            .as_mut()
+            .filter(|v| v.sink.id == id && !v.paused)
+        {
             viewer.paused = true;
-            drop(state);
             self.send(json!({"type": "pause"}));
         }
+        drop(state);
     }
 
     /// A window is shown: the paused viewer goes on, another window
@@ -604,6 +609,7 @@ mod tests {
         video.set_viewer(w.sink.clone());
         program.next().await;
         program.next().await;
+        video.pause(1);
         video.pause(1);
         assert_eq!(program.next().await, json!({"type": "pause"}));
         program.frame(1, false, b"data").await;
