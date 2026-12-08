@@ -13,6 +13,12 @@ use crate::hub::{Hub, OpenError};
 use crate::live::{CmdError, Live};
 use crate::protocol::{Incoming, Outgoing, StartParams};
 
+/// The least time between a refusal and the start that follows it.
+const RETRY_GAP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How often a window refused for its encoder asks whether one is on.
+const ENCODER_LOOK: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Runs the connection until the window or the server ends it.
 pub async fn serve(mut socket: WebSocket, hub: Arc<Hub>, user: i64) {
     let (out, mut queue) = mpsc::channel::<Outgoing>(256);
@@ -134,6 +140,32 @@ impl Conn {
         });
     }
 
+    /// After a refusal for a switch that is off, starts again by itself
+    /// once the switch is on. Never sooner than [`RETRY_GAP`], so a
+    /// refusal that repeats cannot make the window flicker.
+    fn wait_then_start(&mut self, code: &str, params: StartParams) {
+        let (hub, retry) = (self.hub.clone(), self.retry.clone());
+        let task = match code {
+            "not_granted" => tokio::spawn(async move {
+                tokio::time::sleep(RETRY_GAP).await;
+                hub.wait_for_grant().await;
+                let _ = retry.send(params).await;
+            }),
+            "encoder_not_granted" => tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(ENCODER_LOOK).await;
+                    if hub.host().encoder_granted().await == Ok(true) {
+                        break;
+                    }
+                }
+                let _ = retry.send(params).await;
+            }),
+            _ => return,
+        };
+        self.stop_waiting();
+        self.waiting = Some(task);
+    }
+
     fn stop_waiting(&mut self) {
         if let Some(waiting) = self.waiting.take() {
             waiting.abort();
@@ -144,16 +176,8 @@ impl Conn {
         self.starting = false;
         match result {
             Err(error) => {
-                if error.code == "not_granted"
-                    && let Some(params) = self.params.clone()
-                {
-                    // Start again by itself once the switch is on.
-                    let (hub, retry) = (self.hub.clone(), self.retry.clone());
-                    self.stop_waiting();
-                    self.waiting = Some(tokio::spawn(async move {
-                        hub.wait_for_grant().await;
-                        let _ = retry.send(params).await;
-                    }));
+                if let Some(params) = self.params.clone() {
+                    self.wait_then_start(&error.code, params);
                 }
                 self.say(Outgoing::error(&error.code, &error.message)).await;
             }

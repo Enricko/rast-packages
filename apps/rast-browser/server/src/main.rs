@@ -313,6 +313,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_window_refused_for_its_encoder_says_so_and_starts_once_one_is_on() {
+        let (addr, mock, _dir, _hub) = serve_app_hub(7).await;
+        {
+            let mut state = mock.state.lock().unwrap();
+            state.answers.remove("POST /v1/hardware/leases");
+        }
+        mock.answer(
+            "POST /v1/hardware/leases",
+            403,
+            json!({"error": {"code": "not_granted", "message": "no encoder"}}),
+        );
+        mock.answer(
+            "POST /v1/hardware/leases",
+            200,
+            json!({"leaseId": "hl_lease", "api": "software"}),
+        );
+        mock.answer("GET /v1/hardware", 200, json!({"granted": true}));
+        let mut window = connect(addr, "t0ken", r#"{"id":7}"#).await.unwrap();
+        say(
+            &mut window,
+            json!({"type": "start", "width": 1280, "height": 720, "scale": 1, "audio": false}),
+        )
+        .await;
+        assert_eq!(next(&mut window).await["type"], "starting");
+        let refused = next(&mut window).await;
+        assert_eq!(refused["code"], "encoder_not_granted");
+        // One start per refusal, then a quiet wait: no flicker.
+        let started = std::time::Instant::now();
+        assert_eq!(next(&mut window).await["type"], "starting");
+        assert!(started.elapsed() >= ENCODER_LOOK_IN_TESTS);
+        assert_eq!(next_of(&mut window, "ready").await["sessionId"], ID);
+        let leases = mock
+            .seen()
+            .iter()
+            .filter(|s| s.method == "POST" && s.path == "/v1/hardware/leases")
+            .count();
+        assert_eq!(leases, 2, "one refused lease, one granted");
+    }
+
+    /// The encoder look waits at least this long (5 s, less a margin).
+    const ENCODER_LOOK_IN_TESTS: Duration = Duration::from_secs(4);
+
+    #[tokio::test]
     async fn a_window_refused_for_the_grant_starts_once_the_switch_is_on() {
         let (addr, mock, _dir, hub) = serve_app_hub(7).await;
         sessions_answer(&mock, json!({"granted": false}));

@@ -372,6 +372,15 @@ impl Host {
         .await
     }
 
+    /// `GET /v1/hardware`: whether an administrator allowed this app an
+    /// encoder (the processor or a graphics card).
+    pub async fn encoder_granted(&self) -> HostResult<bool> {
+        let answer: Value = self
+            .typed(Method::GET, "/v1/hardware", None, CALL_TIMEOUT)
+            .await?;
+        Ok(answer.get("granted").and_then(Value::as_bool) == Some(true))
+    }
+
     /// `DELETE /v1/hardware/leases/{id}`, for a lease no session took.
     pub async fn end_lease(&self, id: &str) -> HostResult<()> {
         if !valid_lease_id(id) {

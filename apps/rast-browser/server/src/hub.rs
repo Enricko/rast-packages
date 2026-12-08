@@ -137,7 +137,7 @@ impl Hub {
             .host
             .create_lease(user, screen.width, screen.height)
             .await
-            .map_err(explain)?;
+            .map_err(explain_lease)?;
         let request = StartRequest {
             kind: "browser",
             user_id: user,
@@ -332,6 +332,18 @@ impl Hub {
             }
         }
     }
+}
+
+/// A refusal of the encoder lease. Its `not_granted` is about the app's
+/// encoder switches, which differ from the Browser sessions switch.
+pub fn explain_lease(error: HostError) -> OpenError {
+    if error.code == "not_granted" {
+        return OpenError::new(
+            "encoder_not_granted",
+            "RAST Browser starts once an administrator turns on an encoder for it (the processor or a graphics card) in Control Panel → Hardware → Apps.",
+        );
+    }
+    explain(error)
 }
 
 /// A refusal from RAST in words for the window (the wording follows
