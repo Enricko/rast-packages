@@ -180,8 +180,9 @@ export function endedText(reason: string, detail = ""): string {
 /** A short label for a tab. */
 export function tabLabel(tab: Tab): string {
   const title = tab.title.trim();
+  // Chrome names a blank page after its address.
+  if (!tab.url || tab.url === "about:blank") return title && title !== "about:blank" ? title : "New tab";
   if (title) return title;
-  if (!tab.url || tab.url === "about:blank") return "New tab";
   try {
     return new URL(tab.url).host || tab.url;
   } catch {

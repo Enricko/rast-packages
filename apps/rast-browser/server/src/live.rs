@@ -4,18 +4,22 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::address::{self, Opens};
 use crate::cdp::{Cdp, CdpError, Command, Event, valid_target_id};
 use crate::host::SessionInfo;
 use crate::protocol::{Browser, EncoderInfo, Outgoing, TEXT_CAP};
-use crate::tabs::{MAX_TABS, Tabs};
+use crate::tabs::{self, MAX_TABS, Tabs};
 use crate::video::Video;
+
+/// How long a change of front tab waits before Chrome hears it: a burst
+/// (the tabs replayed at the start) ends in one switch.
+const FRONT_SETTLE: Duration = Duration::from_millis(100);
 
 /// A command that failed, in words for the window.
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +71,9 @@ pub struct Live {
     viewers: AtomicUsize,
     pump: Mutex<Option<JoinHandle<()>>>,
     idle: Mutex<Option<JoinHandle<()>>>,
+    /// The tab Chrome should bring to the front, for [`bring_to_front`].
+    front: watch::Sender<Option<String>>,
+    fronter: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for Live {
@@ -88,6 +95,7 @@ impl Live {
         on_closed: impl FnOnce() + Send + 'static,
     ) -> Result<std::sync::Arc<Self>, CmdError> {
         let (tx, _) = broadcast::channel(256);
+        let (front, wanted) = watch::channel(None);
         let live = std::sync::Arc::new(Self {
             info,
             born: Instant::now(),
@@ -99,7 +107,11 @@ impl Live {
             viewers: AtomicUsize::new(0),
             pump: Mutex::new(None),
             idle: Mutex::new(None),
+            front,
+            fronter: Mutex::new(None),
         });
+        *live.fronter.lock().unwrap() =
+            Some(tokio::spawn(bring_to_front(live.cdp.clone(), wanted)));
         let follower = live.clone();
         let pump = tokio::spawn(async move {
             while let Some(event) = events.recv().await {
@@ -108,13 +120,43 @@ impl Live {
             on_closed();
         });
         *live.pump.lock().unwrap() = Some(pump);
+        // Before the tabs are counted, so the cap never closes a restored
+        // tab in place of a spare blank one.
+        live.close_spare_blanks().await;
         if let Err(error) = live.cdp.call(&Command::discover_targets(), None).await {
-            if let Some(pump) = live.pump.lock().unwrap().take() {
-                pump.abort();
-            }
+            live.stop_tasks();
             return Err(error.into());
         }
         Ok(live)
+    }
+
+    fn stop_tasks(&self) {
+        for task in [&self.pump, &self.fronter] {
+            if let Some(task) = task.lock().unwrap().take() {
+                task.abort();
+            }
+        }
+    }
+
+    /// Chrome restores the last tabs and opens `about:blank` on top at each
+    /// start (§18.8, `RestoreOnStartup`): the spare blank ones close, so
+    /// blank tabs do not pile up from one session to the next.
+    async fn close_spare_blanks(&self) {
+        let Ok(reply) = self.cdp.call(&Command::targets(), None).await else {
+            return;
+        };
+        let pages: Vec<tabs::Tab> = reply["targetInfos"]
+            .as_array()
+            .map(|list| list.iter().filter_map(tabs::page_info).collect())
+            .unwrap_or_default();
+        let spare = tabs::spare_blanks(&pages);
+        self.tabs.lock().await.skip(&spare);
+        for id in spare {
+            if self.cdp.call(&Command::close_tab(&id), None).await.is_err() {
+                // Still open: the strip shows it.
+                self.tabs.lock().await.unskip(&id);
+            }
+        }
     }
 
     async fn on_event(self: &std::sync::Arc<Self>, event: Event) {
@@ -138,6 +180,10 @@ impl Live {
             tokio::spawn(async move {
                 let _ = cdp.call(&Command::close_tab(&extra), None).await;
             });
+        }
+        // Chrome shows the tab the window's strip marks as in front.
+        if let Some(front) = change.front {
+            self.front.send_replace(Some(front));
         }
         if let Some(tab) = refresh {
             let live = self.clone();
@@ -200,9 +246,7 @@ impl Live {
         *ended = Some(message.clone());
         drop(ended);
         let _ = self.tx.send(message);
-        if let Some(pump) = self.pump.lock().unwrap().take() {
-            pump.abort();
-        }
+        self.stop_tasks();
         if let Some(idle) = self.idle.lock().unwrap().take() {
             idle.abort();
         }
@@ -265,6 +309,9 @@ impl Live {
 
     pub async fn activate(&self, id: &str) -> Result<(), CmdError> {
         self.known(id).await?;
+        // The person's choice is also the newest wish for the front task, so
+        // a switch it was about to send cannot win.
+        self.front.send_replace(Some(id.to_string()));
         self.cdp.call(&Command::activate_tab(id), None).await?;
         let mut tabs = self.tabs.lock().await;
         if tabs.set_active(id) {
@@ -421,6 +468,18 @@ fn refused_address() -> CmdError {
     )
 }
 
+/// Tells Chrome which tab to show, in order and only the newest wish: one
+/// task for the session, fed by [`Live::on_event`].
+async fn bring_to_front(cdp: Cdp, mut wanted: watch::Receiver<Option<String>>) {
+    while wanted.changed().await.is_ok() {
+        tokio::time::sleep(FRONT_SETTLE).await;
+        let Some(id) = wanted.borrow_and_update().clone() else {
+            continue;
+        };
+        let _ = cdp.call(&Command::activate_tab(&id), None).await;
+    }
+}
+
 fn no_tab() -> CmdError {
     CmdError::new("unknown_tab", "Open a tab first.")
 }
@@ -565,7 +624,10 @@ pub mod tests {
     #[tokio::test]
     async fn the_first_tabs_arrive_and_a_window_is_welcomed_with_them() {
         let (live, browser) = started().await;
-        assert_eq!(browser.methods()[0], "Target.setDiscoverTargets");
+        assert_eq!(
+            browser.methods()[..2],
+            ["Target.getTargets", "Target.setDiscoverTargets"]
+        );
         let welcome = live.welcome().await;
         assert!(
             matches!(&welcome[0], Outgoing::Ready { session_id, width: 1280, .. } if session_id == "s3f9a0c41d2b7e655")
@@ -659,14 +721,115 @@ pub mod tests {
         }
         // Nothing of those reached the browser as a command on a tab.
         let methods = browser.methods();
-        for sent in [
-            "Target.closeTarget",
-            "Target.activateTarget",
-            "Page.navigate",
-            "Target.createTarget",
-        ] {
+        for sent in ["Page.navigate", "Target.createTarget"] {
             assert!(!methods.iter().any(|m| m == sent), "{sent}");
         }
+        let log = browser.log.lock().unwrap();
+        for m in log.iter() {
+            let target = m["params"]["targetId"].as_str().unwrap_or("A1");
+            assert_eq!(target, "A1", "{m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn spare_blank_tabs_close_at_the_start() {
+        let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+        let (cdp, events) = Cdp::over(ours);
+        let log = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = log.clone();
+        // A browser that restored a tab and opened two blank ones.
+        tokio::spawn(async move {
+            let infos = json!([
+                {"targetId": "R", "type": "page", "title": "", "url": "https://mail.example/"},
+                {"targetId": "B1", "type": "page", "title": "", "url": "about:blank"},
+                {"targetId": "UI", "type": "page", "title": "", "url": "chrome://omnibox-popup.top-chrome/"},
+                {"targetId": "B2", "type": "page", "title": "", "url": "about:blank"},
+            ]);
+            let mut bytes = Vec::new();
+            loop {
+                let Ok(b) = theirs.read_u8().await else {
+                    return;
+                };
+                if b != 0 {
+                    bytes.push(b);
+                    continue;
+                }
+                let message: Value = serde_json::from_slice(&bytes).unwrap();
+                bytes.clear();
+                seen.lock().unwrap().push(message.clone());
+                let method = message["method"].as_str().unwrap();
+                let result = match method {
+                    "Target.getTargets" => json!({"targetInfos": infos}),
+                    _ => json!({}),
+                };
+                let mut out = vec![json!({"id": message["id"], "result": result})];
+                // The replay still holds the blank tabs: they close slowly.
+                if method == "Target.setDiscoverTargets" {
+                    for info in infos.as_array().unwrap() {
+                        out.push(json!({"method": "Target.targetCreated",
+                            "params": {"targetInfo": info}}));
+                    }
+                }
+                for m in out {
+                    let mut raw = m.to_string().into_bytes();
+                    raw.push(0);
+                    if theirs.write_all(&raw).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let live = Live::start(info(), cdp, events, None, || {}).await.unwrap();
+        settle(&live).await;
+        let methods: Vec<String> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                let target = m["params"]["targetId"].as_str().unwrap_or("");
+                format!("{} {target}", m["method"].as_str().unwrap())
+            })
+            .collect();
+        // The blank ones close before the tabs are counted.
+        assert_eq!(
+            methods[..4],
+            [
+                "Target.getTargets ",
+                "Target.closeTarget B1",
+                "Target.closeTarget B2",
+                "Target.setDiscoverTargets ",
+            ]
+        );
+        assert_eq!(tab_ids(&live).await, ["R"]);
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_new_front_tabs_ends_in_one_switch() {
+        let (live, browser) = started().await;
+        tokio::time::sleep(FRONT_SETTLE * 3).await;
+        let before = browser.log.lock().unwrap().len();
+        live.new_tab(None).await.unwrap();
+        live.new_tab(None).await.unwrap();
+        tokio::time::sleep(FRONT_SETTLE * 4).await;
+        let log = browser.log.lock().unwrap();
+        let switches: Vec<&str> = log[before..]
+            .iter()
+            .filter(|m| m["method"] == "Target.activateTarget")
+            .map(|m| m["params"]["targetId"].as_str().unwrap())
+            .collect();
+        assert_eq!(switches, ["A3"]);
+    }
+
+    #[tokio::test]
+    async fn the_persons_choice_is_the_last_switch() {
+        let (live, browser) = started().await;
+        tokio::time::sleep(FRONT_SETTLE * 3).await;
+        live.new_tab(None).await.unwrap();
+        settle_tabs(&live, 2).await;
+        live.activate("A1").await.unwrap();
+        tokio::time::sleep(FRONT_SETTLE * 3).await;
+        let last = browser.last("Target.activateTarget");
+        assert_eq!(last["params"]["targetId"], "A1");
     }
 
     #[tokio::test]
@@ -784,12 +947,15 @@ pub mod tests {
         let start = tokio::spawn(Live::start(info(), cdp, events, None, move || {
             let _ = tx.try_send(());
         }));
-        // The browser answers the first command, then goes away.
-        while theirs.read_u8().await.unwrap() != 0 {}
-        theirs
-            .write_all(b"{\"id\":1,\"result\":{}}\0")
-            .await
-            .unwrap();
+        // The browser answers the first commands (the targets, then
+        // discovery), then goes away.
+        for id in 1..=2 {
+            while theirs.read_u8().await.unwrap() != 0 {}
+            theirs
+                .write_all(format!("{{\"id\":{id},\"result\":{{}}}}\0").as_bytes())
+                .await
+                .unwrap();
+        }
         let live = start.await.unwrap().unwrap();
         assert!(!live.ended());
         drop(theirs);

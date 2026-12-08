@@ -47,6 +47,11 @@ impl Command {
         Self::new("Target.setDiscoverTargets", json!({"discover": true}))
     }
 
+    /// Every target now: `targetInfos`, as the events give them.
+    pub fn targets() -> Self {
+        Self::new("Target.getTargets", json!({}))
+    }
+
     /// A new tab. Chrome puts it in the window's strip.
     pub fn create_tab(url: &str) -> Self {
         Self::new("Target.createTarget", json!({"url": url}))

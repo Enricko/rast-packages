@@ -75,6 +75,8 @@ test("tabs are labelled by title, else site", () => {
   assert.equal(tabLabel({ id: "A", title: " Docs ", url: "https://x.example/" }), "Docs");
   assert.equal(tabLabel({ id: "A", title: "", url: "https://docs.example/a/b" }), "docs.example");
   assert.equal(tabLabel({ id: "A", title: "", url: "about:blank" }), "New tab");
+  assert.equal(tabLabel({ id: "A", title: "about:blank", url: "about:blank" }), "New tab");
+  assert.equal(tabLabel({ id: "A", title: "Draft", url: "about:blank" }), "Draft");
   assert.equal(tabLabel({ id: "A", title: "", url: "" }), "New tab");
 });
 

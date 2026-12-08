@@ -25,6 +25,7 @@ mod flow;
 mod frame;
 mod input;
 mod keys;
+mod plugins;
 mod sps;
 mod xconn;
 
@@ -99,6 +100,8 @@ fn main() {
         );
         return;
     }
+    // Before any thread: the environment changes here.
+    plugins::narrow(&std::env::temp_dir());
     // The program's memory holds what X shows: closed to debuggers.
     // SAFETY: plain prctl and signal calls with valid arguments.
     unsafe {
@@ -146,6 +149,12 @@ fn main() {
 
     let listener = bind(&socket)
         .unwrap_or_else(|e| fail(&format!("the stream socket is unavailable ({})", e.kind())));
+    // GStreamer builds its registry now, while Chrome starts, rather than
+    // when the first window waits for a picture. A failure is told to the
+    // client, which tries again.
+    if let Err(e) = encoder::init() {
+        eprintln!("rast-browser-stream: {e}");
+    }
     let stop_audio = Arc::new(AtomicBool::new(false));
     let audio = audio_on.then(|| {
         audio::spawn(
