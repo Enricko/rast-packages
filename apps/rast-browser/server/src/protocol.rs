@@ -80,6 +80,32 @@ pub enum Incoming {
     Later,
 }
 
+impl Incoming {
+    /// The message's `type`, for the log (never its fields).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Start(_) => "start",
+            Self::Attach { .. } => "attach",
+            Self::TabNew { .. } => "tab.new",
+            Self::TabClose { .. } => "tab.close",
+            Self::TabActivate { .. } => "tab.activate",
+            Self::Navigate { .. } => "navigate",
+            Self::Back { .. } => "back",
+            Self::Forward { .. } => "forward",
+            Self::Reload { .. } => "reload",
+            Self::Stop { .. } => "stop",
+            Self::Close => "close",
+            Self::Input(_) => "input",
+            Self::Text { .. } => "text",
+            Self::Ack { .. } => "ack",
+            Self::Keyframe => "keyframe",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Later => "later",
+        }
+    }
+}
+
 /// One input event (`PROTOCOL.md`, "Video and input"). Coordinates are the
 /// window's guess in screen pixels; [`InputEvent::clamped`] holds them to
 /// the screen before they reach the stream program.

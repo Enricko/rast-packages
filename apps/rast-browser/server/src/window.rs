@@ -176,6 +176,7 @@ impl Conn {
                     return;
                 }
                 if let Err(error) = live.insert_text(&text).await {
+                    tracing::info!(code = error.code, "typed text failed");
                     self.say(error.into_message()).await;
                 }
             }
@@ -185,7 +186,10 @@ impl Conn {
                         .await;
                     return;
                 };
+                let kind = command.kind();
                 if let Err(error) = run(&live, command).await {
+                    // The kind and the code only: never the address.
+                    tracing::info!(command = kind, code = error.code, "a command failed");
                     self.say(error.into_message()).await;
                 }
             }

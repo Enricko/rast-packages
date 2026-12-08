@@ -13,12 +13,18 @@ import type { WindowCommand } from "./video";
 
 const SESSION_KEY = "rast.browser.session";
 
+/** How long a command's error stays over the page. */
+const NOTICE_MS = 8000;
+
 export function mountBrowser(ctx: AppContext): AppInstance {
   let state: SessionState = initialState();
   let socket: WebSocket | null = null;
   let disposed = false;
   let attempts = 0;
   let retryTimer = 0;
+  /** A command's error shows over the page for a while. */
+  let noticeOpen = false;
+  let noticeTimer = 0;
   /** The session this window knew, for picking it up again after a drop. */
   let known = sessionStorage.getItem(SESSION_KEY) ?? "";
 
@@ -55,6 +61,9 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   const showHere = h("button", { class: "btn primary", type: "button", hidden: true }, "Show it here");
   showHere.addEventListener("click", () => send({ type: "resume" }));
   const stage = h("div", { class: "rbr-stage", ariaLive: "polite" }, titleLine, detailLine, action, showHere);
+  const noticeText = h("span", { class: "rbr-notice-text" });
+  const noticeClose = h("button", { class: "rbr-tab-close", type: "button", title: "Dismiss", ariaLabel: "Dismiss", onClick: () => closeNotice() }, iconEl("close", 12));
+  const noticeBar = h("div", { class: "rbr-notice", role: "status", hidden: true }, noticeText, noticeClose);
   const picture = createPicture((message) => send(message), {
     onDrawn: () => {
       render();
@@ -68,7 +77,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     onCommand: (command) => windowCommand(command),
   });
   const view = h("div", { class: "rbr-view" }, picture.element, stage);
-  const root = h("div", { class: "app-rbr" }, tabStrip, toolbar, view);
+  const root = h("div", { class: "app-rbr" }, tabStrip, toolbar, noticeBar, view);
   ctx.root.replaceChildren(root);
   ctx.root.dataset.sync = "off";
   ctx.setTitle("RAST Browser");
@@ -144,6 +153,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
         return;
       }
       state = reduce(state, message);
+      if (message.type === "error" && state.phase === "running") openNotice();
       if (message.type === "ready") {
         known = message.sessionId;
         sessionStorage.setItem(SESSION_KEY, known);
@@ -186,6 +196,18 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     render();
   }
 
+  function openNotice(): void {
+    noticeOpen = true;
+    window.clearTimeout(noticeTimer);
+    noticeTimer = window.setTimeout(closeNotice, NOTICE_MS);
+  }
+
+  function closeNotice(): void {
+    noticeOpen = false;
+    window.clearTimeout(noticeTimer);
+    render();
+  }
+
   // ------------------------------------------------------------- drawing
   function render(): void {
     const running = state.phase === "running";
@@ -199,6 +221,9 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     if (front && document.activeElement !== address) address.value = front.url === "about:blank" ? "" : front.url;
     ctx.setTitle(front && tabLabel(front) !== "New tab" ? `${tabLabel(front)} — RAST Browser` : "RAST Browser");
 
+    // Errors of commands show here: the stage is under the picture.
+    noticeBar.hidden = !(running && noticeOpen && state.notice);
+    noticeText.textContent = state.notice;
     action.hidden = state.phase !== "ended";
     showHere.hidden = !(state.phase === "running" && !state.viewer);
     // The picture covers the stage once a frame is drawn.
@@ -250,6 +275,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     destroy() {
       disposed = true;
       window.clearTimeout(retryTimer);
+      window.clearTimeout(noticeTimer);
       document.removeEventListener("visibilitychange", onVisibility);
       picture.destroy();
       socket?.close();

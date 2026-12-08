@@ -118,6 +118,19 @@ function chord(code: string, ...held: string[]): KeyAction {
 
 const nothing = (): KeyAction => ({ events: [], chord: false });
 
+/** Neither the press nor the release reaches the server. */
+const swallowed = (): KeyAction => ({ events: [], chord: true });
+
+/** The keys that open developer tools: F12, Ctrl+Shift+I/J/C, and on a Mac
+ * Cmd+Option+I/J/C or Cmd+Shift+C. They stay closed in the session. */
+function devtoolsKey(e: KeyLike, mac: boolean): boolean {
+  if (e.code === "F12") return true;
+  if (e.code !== "KeyI" && e.code !== "KeyJ" && e.code !== "KeyC") return false;
+  const ctrlShift = e.ctrlKey && e.shiftKey;
+  const macTools = mac && e.metaKey && (e.altKey || e.shiftKey);
+  return ctrlShift || macTools;
+}
+
 /**
  * A key going down. On a Mac, Cmd shortcuts become the Ctrl ones Chrome on
  * Linux knows, and a few act on the window itself (BROWSER-DESIGN.md
@@ -130,6 +143,7 @@ export function keyDown(e: KeyLike, mac: boolean, altHeld: boolean): KeyAction {
   // A new window would sit outside the window's tabs: a new tab instead,
   // and no private window.
   if (e.code === "KeyN" && (e.ctrlKey || (mac && e.metaKey))) return e.shiftKey ? nothing() : { ...nothing(), command: "tab.new" };
+  if (devtoolsKey(e, mac)) return swallowed();
   if (mac && e.metaKey) {
     switch (e.code) {
       case "KeyL":

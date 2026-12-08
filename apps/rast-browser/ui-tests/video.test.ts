@@ -93,6 +93,22 @@ test("on a Mac, Cmd shortcuts become Ctrl ones or the window's own", () => {
   assert.equal(keyDown(key("KeyL", { metaKey: true }), false, false).command, undefined);
 });
 
+test("developer tools keys stay on the device, press and release", () => {
+  const swallowed = { events: [], chord: true };
+  assert.deepEqual(keyDown(key("F12"), false, false), swallowed);
+  for (const code of ["KeyI", "KeyJ", "KeyC"]) {
+    assert.deepEqual(keyDown(key(code, { ctrlKey: true, shiftKey: true }), false, false), swallowed, code);
+    assert.deepEqual(keyDown(key(code, { metaKey: true, altKey: true }), true, false), swallowed, code);
+  }
+  assert.deepEqual(keyDown(key("KeyC", { metaKey: true, shiftKey: true }), true, false), swallowed);
+  // A swallowed key sends no release either.
+  assert.deepEqual(keyUp("F12", true), []);
+  // Copy, and typing a capital I, still reach the page.
+  assert.deepEqual(keyDown(key("KeyC", { ctrlKey: true }), false, false).events, [{ code: "KeyC", down: true }]);
+  assert.deepEqual(keyDown(key("KeyI", { shiftKey: true }), false, false).events, [{ code: "KeyI", down: true }]);
+  assert.equal(keyDown(key("KeyC", { metaKey: true }), true, false).chord, true);
+});
+
 test("on a Mac, Option+arrow moves by word with Alt let go around it", () => {
   const word = keyDown(key("ArrowLeft", { altKey: true }), true, true);
   assert.deepEqual(word.events.map((e) => `${e.code}${e.down ? "+" : "-"}`), ["AltLeft-", "ControlLeft+", "ArrowLeft+", "ArrowLeft-", "ControlLeft-", "AltLeft+"]);

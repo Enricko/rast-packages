@@ -146,6 +146,23 @@
 .rbr-stage[hidden] {
   display: none;
 }
+.rbr-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-hover);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.rbr-notice[hidden] {
+  display: none;
+}
+.rbr-notice-text {
+  flex: 1;
+  min-width: 0;
+}
 .rbr-stage {
   position: absolute;
   inset: 0;

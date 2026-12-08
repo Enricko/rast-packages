@@ -220,10 +220,15 @@ pub fn page_info(info: &Value) -> Option<Tab> {
 /// Chrome's own surfaces (the omnibox popup, tab search) are WebUI pages at
 /// `chrome://<name>.top-chrome/`. The policy blocks `chrome://`, which turns
 /// their type from `browser_ui` into `page`: their address tells them apart.
+/// A DevTools window (`devtools://`, shut by `--kiosk` and the policy) would
+/// be one too, and is never taken for a tab.
 fn browser_ui(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };
+    if scheme.eq_ignore_ascii_case("devtools") {
+        return true;
+    }
     if !scheme.eq_ignore_ascii_case("chrome") && !scheme.eq_ignore_ascii_case("chrome-untrusted") {
         return false;
     }
@@ -352,6 +357,7 @@ mod tests {
             ("T1", "chrome://tab-search.top-chrome/?x"),
             ("U1", "chrome-untrusted://compose.top-chrome/"),
             ("C1", "CHROME://Omnibox-Popup.Top-Chrome/"),
+            ("D1", "devtools://devtools/bundled/devtools_app.html?x"),
         ] {
             assert!(!tabs.apply(&page(id, url, None)).changed, "{url}");
         }

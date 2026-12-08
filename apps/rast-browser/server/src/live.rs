@@ -21,6 +21,19 @@ use crate::video::Video;
 /// (the tabs replayed at the start) ends in one switch.
 const FRONT_SETTLE: Duration = Duration::from_millis(100);
 
+/// Chrome restores the last tabs a moment after it answers (later with a
+/// large profile): the start waits until the pages stay the same this long,
+/// asking every [`RESTORE_POLL`], for at most [`RESTORE_WAIT`].
+#[cfg(not(test))]
+const RESTORE_STILL: Duration = Duration::from_millis(300);
+#[cfg(test)]
+const RESTORE_STILL: Duration = Duration::from_millis(20);
+const RESTORE_POLL: Duration = Duration::from_millis(100);
+#[cfg(not(test))]
+const RESTORE_WAIT: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const RESTORE_WAIT: Duration = Duration::from_millis(300);
+
 /// A command that failed, in words for the window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CmdError {
@@ -122,11 +135,17 @@ impl Live {
         *live.pump.lock().unwrap() = Some(pump);
         // Before the tabs are counted, so the cap never closes a restored
         // tab in place of a spare blank one.
-        live.close_spare_blanks().await;
+        let (pages, closed) = live.close_spare_blanks().await;
         if let Err(error) = live.cdp.call(&Command::discover_targets(), None).await {
             live.stop_tasks();
             return Err(error.into());
         }
+        tracing::info!(
+            session = %live.info.session_id,
+            tabs = pages - closed,
+            closed,
+            "took up the browser"
+        );
         Ok(live)
     }
 
@@ -141,21 +160,49 @@ impl Live {
     /// Chrome restores the last tabs and opens `about:blank` on top at each
     /// start (§18.8, `RestoreOnStartup`): the spare blank ones close, so
     /// blank tabs do not pile up from one session to the next.
-    async fn close_spare_blanks(&self) {
-        let Ok(reply) = self.cdp.call(&Command::targets(), None).await else {
-            return;
-        };
-        let pages: Vec<tabs::Tab> = reply["targetInfos"]
-            .as_array()
-            .map(|list| list.iter().filter_map(tabs::page_info).collect())
-            .unwrap_or_default();
+    /// Returns the pages found and how many of them closed.
+    async fn close_spare_blanks(&self) -> (usize, usize) {
+        let pages = self.restored_pages().await;
         let spare = tabs::spare_blanks(&pages);
         self.tabs.lock().await.skip(&spare);
+        let mut closed = 0;
         for id in spare {
-            if self.cdp.call(&Command::close_tab(&id), None).await.is_err() {
+            if self.cdp.call(&Command::close_tab(&id), None).await.is_ok() {
+                closed += 1;
+            } else {
                 // Still open: the strip shows it.
                 self.tabs.lock().await.unskip(&id);
             }
+        }
+        (pages.len(), closed)
+    }
+
+    /// The pages once Chrome has restored the last tabs: some page is open
+    /// and none came, went or changed address for [`RESTORE_STILL`].
+    async fn restored_pages(&self) -> Vec<tabs::Tab> {
+        let deadline = Instant::now() + RESTORE_WAIT;
+        let mut last: Option<Vec<tabs::Tab>> = None;
+        let mut since = Instant::now();
+        loop {
+            let Ok(reply) = self.cdp.call(&Command::targets(), None).await else {
+                return Vec::new();
+            };
+            let pages: Vec<tabs::Tab> = reply["targetInfos"]
+                .as_array()
+                .map(|list| list.iter().filter_map(tabs::page_info).collect())
+                .unwrap_or_default();
+            let now = Instant::now();
+            let same = last.as_ref().is_some_and(|l| same_pages(l, &pages));
+            if !same {
+                since = now;
+            } else if !pages.is_empty() && now.duration_since(since) >= RESTORE_STILL {
+                return pages;
+            }
+            if now >= deadline {
+                return pages;
+            }
+            last = Some(pages);
+            tokio::time::sleep(RESTORE_POLL.min(RESTORE_STILL)).await;
         }
     }
 
@@ -468,6 +515,13 @@ fn refused_address() -> CmdError {
     )
 }
 
+/// The same pages at the same addresses, in any order.
+fn same_pages(a: &[tabs::Tab], b: &[tabs::Tab]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|t| b.iter().any(|u| u.id == t.id && u.url == t.url))
+}
+
 /// Tells Chrome which tab to show, in order and only the newest wish: one
 /// task for the session, fed by [`Live::on_event`].
 async fn bring_to_front(cdp: Cdp, mut wanted: watch::Receiver<Option<String>>) {
@@ -523,6 +577,11 @@ pub mod tests {
                 let params = &message["params"];
                 let mut out = Vec::new();
                 match message["method"].as_str().unwrap() {
+                    "Target.getTargets" => {
+                        out.push(json!({"id": id, "result": {"targetInfos": [
+                            {"targetId": "A1", "type": "page", "title": "", "url": "https://start.example/"}
+                        ]}}));
+                    }
                     "Target.setDiscoverTargets" => {
                         out.push(json!({"id": id, "result": {}}));
                         out.push(created("A1", "https://start.example/"));
@@ -624,10 +683,14 @@ pub mod tests {
     #[tokio::test]
     async fn the_first_tabs_arrive_and_a_window_is_welcomed_with_them() {
         let (live, browser) = started().await;
-        assert_eq!(
-            browser.methods()[..2],
-            ["Target.getTargets", "Target.setDiscoverTargets"]
-        );
+        // The targets first (until they stay the same), then discovery.
+        let methods = browser.methods();
+        let discover = methods
+            .iter()
+            .position(|m| m == "Target.setDiscoverTargets")
+            .unwrap();
+        assert!(discover >= 2, "{methods:?}");
+        assert!(methods[..discover].iter().all(|m| m == "Target.getTargets"));
         let welcome = live.welcome().await;
         assert!(
             matches!(&welcome[0], Outgoing::Ready { session_id, width: 1280, .. } if session_id == "s3f9a0c41d2b7e655")
@@ -746,6 +809,7 @@ pub mod tests {
                 {"targetId": "B2", "type": "page", "title": "", "url": "about:blank"},
             ]);
             let mut bytes = Vec::new();
+            let mut asked = 0;
             loop {
                 let Ok(b) = theirs.read_u8().await else {
                     return;
@@ -759,7 +823,16 @@ pub mod tests {
                 seen.lock().unwrap().push(message.clone());
                 let method = message["method"].as_str().unwrap();
                 let result = match method {
-                    "Target.getTargets" => json!({"targetInfos": infos}),
+                    // Chrome restores the tabs a moment after it answers:
+                    // no page, then only one, then all of them.
+                    "Target.getTargets" => {
+                        asked += 1;
+                        match asked {
+                            1 => json!({"targetInfos": []}),
+                            2 => json!({"targetInfos": [infos[1].clone()]}),
+                            _ => json!({"targetInfos": infos}),
+                        }
+                    }
                     _ => json!({}),
                 };
                 let mut out = vec![json!({"id": message["id"], "result": result})];
@@ -790,11 +863,21 @@ pub mod tests {
                 format!("{} {target}", m["method"].as_str().unwrap())
             })
             .collect();
-        // The blank ones close before the tabs are counted.
+        // The start waits for the restored tabs; the blank ones close before
+        // the tabs are counted.
+        let asked = methods
+            .iter()
+            .filter(|m| *m == "Target.getTargets ")
+            .count();
+        assert!(asked >= 4, "{methods:?}");
+        let rest: Vec<&str> = methods
+            .iter()
+            .map(String::as_str)
+            .filter(|m| *m != "Target.getTargets ")
+            .collect();
         assert_eq!(
-            methods[..4],
+            rest[..3],
             [
-                "Target.getTargets ",
                 "Target.closeTarget B1",
                 "Target.closeTarget B2",
                 "Target.setDiscoverTargets ",
@@ -947,14 +1030,25 @@ pub mod tests {
         let start = tokio::spawn(Live::start(info(), cdp, events, None, move || {
             let _ = tx.try_send(());
         }));
-        // The browser answers the first commands (the targets, then
-        // discovery), then goes away.
-        for id in 1..=2 {
-            while theirs.read_u8().await.unwrap() != 0 {}
+        // The browser answers until discovery (the targets come first, as
+        // often as the start asks), then goes away.
+        loop {
+            let mut bytes = Vec::new();
+            loop {
+                match theirs.read_u8().await.unwrap() {
+                    0 => break,
+                    b => bytes.push(b),
+                }
+            }
+            let message: Value = serde_json::from_slice(&bytes).unwrap();
+            let answer = json!({"id": message["id"], "result": {}});
             theirs
-                .write_all(format!("{{\"id\":{id},\"result\":{{}}}}\0").as_bytes())
+                .write_all(format!("{answer}\0").as_bytes())
                 .await
                 .unwrap();
+            if message["method"] == "Target.setDiscoverTargets" {
+                break;
+            }
         }
         let live = start.await.unwrap().unwrap();
         assert!(!live.ended());
