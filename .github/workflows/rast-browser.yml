@@ -1,0 +1,265 @@
+name: RAST Browser
+
+# RAST Browser's App Center package (`rast-browser`), from apps/rast-browser: tests
+# on every change to it; on a tag `rast-browser-v<version>` (or by hand) its
+# window, its server program and its stream program, natively on x86_64 and
+# aarch64, published as the release of that tag here.
+# The catalog workflow finds these releases (packages.rast-browser.releaseRepos),
+# verifies them and lists them in the signed catalog.
+#
+# The window builds with RAST's frontend at the commit in
+# apps/rast-browser/rast-commit.txt (scripts/build.sh).
+#
+# Release: bump `version` in apps/rast-browser/Cargo.toml ([workspace.package]),
+# add the version's notes to CHANGELOG.md, then push the tag
+# `rast-browser-v<that version>`.
+
+on:
+  push:
+    branches: [main]
+    tags: ["rast-browser-v*"]
+    paths:
+      - "apps/rast-browser/**"
+      - ".github/workflows/rast-browser.yml"
+  pull_request:
+    paths:
+      - "apps/rast-browser/**"
+      - ".github/workflows/rast-browser.yml"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "RAST Browser version to release, without the prefix (e.g. 0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rast-browser-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+defaults:
+  run:
+    working-directory: apps/rast-browser
+
+jobs:
+  prepare:
+    name: Versions and RAST commit
+    runs-on: ubuntu-24.04
+    outputs:
+      release: ${{ steps.version.outputs.release }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      rast_rev: ${{ steps.rast.outputs.rev }}
+      toolchain: ${{ steps.rast.outputs.toolchain }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: The pinned RAST commit and toolchain
+        id: rast
+        run: |
+          set -euo pipefail
+          rev=$(tr -d '[:space:]' < rast-commit.txt)
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "rast-commit.txt names no commit" >&2; exit 1; }
+          channel=$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
+      - name: Determine and check the version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          source_version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml)
+          test -n "$source_version"
+          grep -q "^## ${source_version}\$" CHANGELOG.md || {
+            echo "CHANGELOG.md has no notes for $source_version" >&2
+            exit 1
+          }
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            version="$INPUT_VERSION"
+          elif [[ "$GITHUB_REF" == refs/tags/rast-browser-v* ]]; then
+            version="${GITHUB_REF_NAME#rast-browser-v}"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "version=$source_version" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "not a version: '$version'" >&2
+            exit 1
+          fi
+          if [[ "$source_version" != "$version" ]]; then
+            echo "Cargo.toml says $source_version, the release is $version" >&2
+            exit 1
+          fi
+          echo "release=true" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=rast-browser-v$version" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Tests
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "${{ needs.prepare.outputs.toolchain }}" \
+            --profile minimal --component clippy --component rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/rast-browser
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy (server and stream programs)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked --workspace --all-targets
+      - name: Third-party notices are current
+        run: python3 scripts/third-party.py --check
+
+  window:
+    name: Window
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: RAST at the pinned commit
+        uses: actions/checkout@v5
+        with:
+          repository: Enricko/rast
+          ref: ${{ needs.prepare.outputs.rast_rev }}
+          path: rast-src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: rast-src/frontend/package-lock.json
+      - name: Install RAST's frontend dependencies
+        working-directory: rast-src/frontend
+        run: npm ci --no-audit --no-fund
+      - name: Check, test and build the window
+        run: scripts/build.sh ../../rast-src ui-build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rast-browser-ui
+          path: apps/rast-browser/ui-build
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: [prepare, test, window]
+    if: needs.prepare.outputs.release == 'true'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # x86_64 on Ubuntu 22.04 (glibc 2.35), like RAST's own release.
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust toolchain
+        run: rustup toolchain install "${{ needs.prepare.outputs.toolchain }}" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/rast-browser
+      - name: Build the server and stream programs
+        run: cargo build --release --locked --workspace
+      - uses: actions/download-artifact@v4
+        with:
+          name: rast-browser-ui
+          path: apps/rast-browser/rast-browser/ui
+      - name: Assemble and smoke-test the package archive
+        run: |
+          set -euo pipefail
+          version="${{ needs.prepare.outputs.version }}"
+          for f in app.js app.css; do
+            test -s "rast-browser/ui/$f"
+          done
+          mkdir -p rast-browser/bin
+          cp target/release/rast-browser rast-browser/bin/rast-browser
+          cp target/release/rast-browser-stream rast-browser/bin/rast-browser-stream
+          chmod 0755 rast-browser/bin/rast-browser rast-browser/bin/rast-browser-stream
+          cp ../../LICENSE rast-browser/LICENSE
+          cp THIRD-PARTY-NOTICES.md rast-browser/THIRD-PARTY-NOTICES.md
+          reported=$(./rast-browser/bin/rast-browser --version)
+          echo "$reported"
+          [[ "$reported" == "rast-browser $version "* ]]
+          streamed=$(./rast-browser/bin/rast-browser-stream --version)
+          echo "$streamed"
+          [[ "$streamed" == "rast-browser-stream $version "* ]]
+          # Without RAST it says what it needs and stops.
+          if env -i ./rast-browser/bin/rast-browser >said.txt 2>&1; then
+            echo "the server started without RAST" >&2
+            exit 1
+          fi
+          grep -q "RAST_APP_SOCKET is not set" said.txt
+          archive="rast-browser-${version}-linux-${{ matrix.arch }}.tar.gz"
+          tar --owner=0 --group=0 --numeric-owner -czf "$archive" rast-browser
+          tar -tzf "$archive"
+          echo "ARCHIVE=apps/rast-browser/$archive" >> "$GITHUB_ENV"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ env.ARCHIVE }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rast-browser-linux-${{ matrix.arch }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish the release
+    needs: [prepare, build]
+    if: needs.prepare.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rast-browser-linux-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum rast-browser-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 2
+      - name: Attest SHA256SUMS
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/SHA256SUMS
+      - name: Publish (not marked latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${{ needs.prepare.outputs.version }}"
+          tag="${{ needs.prepare.outputs.tag }}"
+          notes="RAST Browser ${version} for RAST's App Center (package rast-browser). Installed and updated from App Center; RAST 0.13.0 or later (host API 13). Window built with RAST ${{ needs.prepare.outputs.rast_rev }}."
+          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "RAST Browser ${version}" --notes "$notes" --latest=false
