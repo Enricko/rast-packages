@@ -109,6 +109,7 @@ async fn run() -> Result<(), String> {
     let token = app_token()?;
     let host = Host::new(PathBuf::from(env("RAST_HOST_SOCKET")?), token.clone());
     let hub = Hub::new(host);
+    hub.set_data(PathBuf::from(env("RAST_APP_DATA")?));
     let app = Arc::new(App {
         token,
         hub: hub.clone(),

@@ -7,6 +7,7 @@
 //! to match the account's own session.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -46,6 +47,9 @@ pub struct Hub {
     /// What RAST last said about the app's grant. A window refused for it
     /// waits on this and starts once the switch is on.
     granted: tokio::sync::watch::Sender<bool>,
+    /// `RAST_APP_DATA`: the package makes `accounts/<id>/` there, and RAST
+    /// keeps each account's browser profile inside it.
+    data: Mutex<Option<PathBuf>>,
 }
 
 impl Hub {
@@ -61,7 +65,13 @@ impl Hub {
             idle_stop,
             me: me.clone(),
             granted: tokio::sync::watch::channel(false).0,
+            data: Mutex::new(None),
         })
+    }
+
+    /// Where the package keeps its data (`RAST_APP_DATA`).
+    pub fn set_data(&self, data: PathBuf) {
+        *self.data.lock().unwrap() = Some(data);
     }
 
     /// Notes what RAST said about the grant.
@@ -131,6 +141,16 @@ impl Hub {
         }
         if let Some(own) = list.sessions.into_iter().find(|s| s.user_id == user) {
             return Ok(own);
+        }
+        let data = self.data.lock().unwrap().clone();
+        if let Some(data) = data {
+            account_folder(&data, user).map_err(|e| {
+                tracing::warn!("the account's folder could not be made: {e}");
+                OpenError::new(
+                    "account_folder",
+                    "RAST Browser could not prepare this account's folder on the server.",
+                )
+            })?;
         }
         let screen = protocol::screen(params);
         let lease = self
@@ -332,6 +352,24 @@ impl Hub {
             }
         }
     }
+}
+
+/// Makes `<data>/accounts/<user>/` (0700, the package's): RAST makes the
+/// account's browser profile inside it (`docs/BROWSER-DESIGN.md` §18.5).
+pub fn account_folder(data: &Path, user: i64) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    let accounts = data.join("accounts");
+    let own = accounts.join(user.to_string());
+    for dir in [&accounts, &own] {
+        match builder.create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(own)
 }
 
 /// A refusal of the encoder lease. Its `not_granted` is about the app's
@@ -559,6 +597,23 @@ mod tests {
             !f.mock.seen().iter().any(|s| s.method == "POST"),
             "no lease and no new session"
         );
+    }
+
+    #[test]
+    fn the_account_folder_is_made_once_and_kept_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let own = account_folder(dir.path(), 7).unwrap();
+        assert_eq!(own, dir.path().join("accounts/7"));
+        for path in [dir.path().join("accounts"), own.clone()] {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", path.display());
+        }
+        // Again: it is there already.
+        std::fs::write(own.join("kept"), b"x").unwrap();
+        assert_eq!(account_folder(dir.path(), 7).unwrap(), own);
+        assert!(own.join("kept").exists());
+        assert!(account_folder(dir.path(), 8).unwrap().is_dir());
     }
 
     #[tokio::test]
