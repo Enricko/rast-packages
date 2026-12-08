@@ -87,6 +87,8 @@ test("on a Mac, Cmd shortcuts become Ctrl ones or the window's own", () => {
   assert.equal(keyDown(key("KeyN", { ctrlKey: true }), false, false).command, "tab.new");
   const incognito = keyDown(key("KeyN", { ctrlKey: true, shiftKey: true }), false, false);
   assert.deepEqual([incognito.events, incognito.command], [[], undefined]);
+  // On a Mac, the Control key's own Ctrl+Shift+N stays on the device too.
+  assert.deepEqual(keyDown(key("KeyN", { ctrlKey: true, shiftKey: true }), true, false).events, []);
   // Off a Mac, Meta shortcuts are not mapped.
   assert.equal(keyDown(key("KeyL", { metaKey: true }), false, false).command, undefined);
 });

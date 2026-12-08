@@ -59,6 +59,8 @@ struct Viewer {
     paused: bool,
     /// When this window last asked for a key frame.
     asked_key: Option<Instant>,
+    /// An ask that came inside the gap: it goes with the next frame after.
+    key_waiting: bool,
     /// Serials this window has the full shape of.
     cursors: HashSet<u64>,
 }
@@ -214,17 +216,19 @@ impl Video {
             sink,
             paused: false,
             asked_key: None,
+            key_waiting: false,
             cursors: HashSet::new(),
         });
         if let Some(serial) = state.last_cursor {
             send_cursor(&mut state, serial);
         }
-        drop(state);
+        // Under the lock, so the old viewer's last input goes before it.
         if replaced {
             self.send(release());
         }
         self.send(json!({"type": "resume"}));
         self.send(json!({"type": "keyframe"}));
+        drop(state);
     }
 
     /// The window left: when it was the viewer, what it held down is let
@@ -233,7 +237,6 @@ impl Video {
         let mut state = self.state.lock().unwrap();
         if state.viewer.as_ref().is_some_and(|v| v.sink.id == id) {
             state.viewer = None;
-            drop(state);
             self.send(release());
             self.send(json!({"type": "pause"}));
         }
@@ -273,19 +276,23 @@ impl Video {
         }
     }
 
+    /// The viewer's ack, with the bytes its socket still holds. Like
+    /// input, it leaves room for `pause` and `release`.
     pub fn ack(&self, id: u64, seq: u32) {
-        let queued = {
-            let state = self.state.lock().unwrap();
-            match state.viewer.as_ref().filter(|v| v.sink.id == id) {
-                Some(viewer) => viewer.sink.queued.load(Ordering::SeqCst),
-                None => return,
-            }
+        let state = self.state.lock().unwrap();
+        let Some(viewer) = state.viewer.as_ref().filter(|v| v.sink.id == id) else {
+            return;
         };
+        if self.out.capacity() < CONTROL_RESERVE {
+            return;
+        }
+        let queued = viewer.sink.queued.load(Ordering::SeqCst);
         self.send(json!({"type": "ack", "seq": seq, "queued": queued}));
     }
 
     /// The viewer asks for a key frame (after a decoding error): at most
-    /// one per [`ASK_GAP`].
+    /// one per [`ASK_GAP`]; an ask inside the gap goes with the first frame
+    /// after it.
     pub fn keyframe(&self, id: u64) {
         let mut state = self.state.lock().unwrap();
         let Some(viewer) = state.viewer.as_mut().filter(|v| v.sink.id == id) else {
@@ -293,22 +300,30 @@ impl Video {
         };
         let now = Instant::now();
         if viewer.asked_key.is_some_and(|at| now - at < ASK_GAP) {
+            viewer.key_waiting = true;
             return;
         }
         viewer.asked_key = Some(now);
+        viewer.key_waiting = false;
         drop(state);
         self.send(json!({"type": "keyframe"}));
     }
 
-    /// The viewer's input, held to the screen. When the queue to the
-    /// stream program is nearly full, input waits out rather than control.
+    /// The viewer's input, held to the screen. The check and the send
+    /// happen under the lock, so no key from an old viewer follows the
+    /// `release` a new one brings. When the queue to the stream program is
+    /// nearly full, input waits out rather than control.
     pub fn input(&self, id: u64, event: &InputEvent) {
-        if !self.is_viewer(id) || self.out.capacity() < CONTROL_RESERVE {
+        let state = self.state.lock().unwrap();
+        if !state.viewer.as_ref().is_some_and(|v| v.sink.id == id)
+            || self.out.capacity() < CONTROL_RESERVE
+        {
             return;
         }
         if let Some(message) = event.clamped(self.width, self.height) {
             self.send(message);
         }
+        drop(state);
     }
 
     // ------------------------------------------------- from the program
@@ -329,10 +344,17 @@ impl Video {
         if frame.len() <= FRAME_HEADER || frame[0] != 1 {
             return;
         }
-        let state = self.state.lock().unwrap();
-        let Some(viewer) = state.viewer.as_ref().filter(|v| !v.paused) else {
+        let mut state = self.state.lock().unwrap();
+        let Some(viewer) = state.viewer.as_mut().filter(|v| !v.paused) else {
             return;
         };
+        // A key frame asked for inside the gap goes now that it is over.
+        let now = Instant::now();
+        if viewer.key_waiting && viewer.asked_key.is_none_or(|at| now - at >= ASK_GAP) {
+            viewer.key_waiting = false;
+            viewer.asked_key = Some(now);
+            self.send(json!({"type": "keyframe"}));
+        }
         let size = frame.len();
         let before = viewer.sink.queued.fetch_add(size, Ordering::SeqCst);
         if before + size > FRAME_BYTES || viewer.sink.frames.try_send(frame).is_err() {
@@ -677,6 +699,26 @@ mod tests {
             note_in(&mut first).await,
             Some(Outgoing::Viewer { active: false })
         ));
+    }
+
+    #[tokio::test]
+    async fn a_key_frame_ask_inside_the_gap_goes_with_the_first_frame_after_it() {
+        let (video, mut program) = link("x264enc");
+        program.next().await;
+        let mut w = window(1);
+        video.set_viewer(w.sink.clone());
+        program.next().await;
+        program.next().await;
+        video.keyframe(1);
+        assert_eq!(program.next().await, json!({"type": "keyframe"}));
+        video.keyframe(1);
+        // A frame inside the gap: the ask still waits.
+        program.frame(0, false, b"x").await;
+        frame_in(&mut w).await;
+        tokio::time::sleep(ASK_GAP).await;
+        program.frame(1, false, b"x").await;
+        frame_in(&mut w).await;
+        assert_eq!(program.next().await, json!({"type": "keyframe"}));
     }
 
     #[tokio::test]

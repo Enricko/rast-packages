@@ -129,7 +129,7 @@ export function keyDown(e: KeyLike, mac: boolean, altHeld: boolean): KeyAction {
   if (MODIFIERS.has(e.code)) return { events: [{ code: e.code, down: true }], chord: false };
   // A new window would sit outside the window's tabs: a new tab instead,
   // and no private window.
-  if (e.code === "KeyN" && (mac ? e.metaKey : e.ctrlKey)) return e.shiftKey ? nothing() : { ...nothing(), command: "tab.new" };
+  if (e.code === "KeyN" && (e.ctrlKey || (mac && e.metaKey))) return e.shiftKey ? nothing() : { ...nothing(), command: "tab.new" };
   if (mac && e.metaKey) {
     switch (e.code) {
       case "KeyL":

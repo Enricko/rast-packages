@@ -73,10 +73,19 @@ export function createPicture(send: Send, opts: { onDrawn: () => void; onCommand
     codec = "";
   }
 
+  /** When this window last asked for a key frame. */
+  let askedKey = 0;
+  function askKey(): void {
+    const now = performance.now();
+    if (now - askedKey < 600) return;
+    askedKey = now;
+    send({ type: "keyframe" });
+  }
+
   function startOver(): void {
     closeDecoder();
     needKey = true;
-    send({ type: "keyframe" });
+    askKey();
   }
 
   function openDecoder(wanted: string): boolean {
@@ -117,7 +126,13 @@ export function createPicture(send: Send, opts: { onDrawn: () => void; onCommand
     if (destroyed || !canDecode()) return;
     const f = parseFrame(buffer);
     if (!f) return;
-    if (needKey && !f.key) return;
+    if (needKey && !f.key) {
+      // Taken and skipped: the ack keeps the flow open, and the ask is
+      // repeated until a key frame comes.
+      send({ type: "ack", seq: f.seq });
+      askKey();
+      return;
+    }
     if (f.key) {
       const wanted = codecFromAnnexB(f.data);
       if (wanted && (wanted !== codec || !decoder || decoder.state === "closed")) {
