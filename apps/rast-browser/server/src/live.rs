@@ -1,0 +1,788 @@
+//! A running session as the package holds it: the DevTools connection, the
+//! tabs, and the channel that tells every window of the account what
+//! happens. Commands from the window become CDP commands here.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use serde_json::Value;
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+
+use crate::address::{self, Opens};
+use crate::cdp::{Cdp, CdpError, Command, Event, valid_target_id};
+use crate::host::SessionInfo;
+use crate::protocol::{Browser, EncoderInfo, Outgoing};
+use crate::tabs::{MAX_TABS, Tabs};
+
+/// A command that failed, in words for the window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CmdError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl CmdError {
+    fn new(code: &'static str, message: &str) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn into_message(self) -> Outgoing {
+        Outgoing::error(self.code, &self.message)
+    }
+}
+
+impl From<CdpError> for CmdError {
+    fn from(error: CdpError) -> Self {
+        match error {
+            CdpError::Closed => Self::new("browser_closed", "The browser has ended."),
+            CdpError::TimedOut => Self::new(
+                "browser_slow",
+                "The browser is busy. Try again in a moment.",
+            ),
+            CdpError::Chrome { .. } => {
+                Self::new("browser_refused", "The browser refused that request.")
+            }
+        }
+    }
+}
+
+pub struct Live {
+    pub info: SessionInfo,
+    /// When the package took the session up.
+    pub born: Instant,
+    cdp: Cdp,
+    tabs: tokio::sync::Mutex<Tabs>,
+    tx: broadcast::Sender<Outgoing>,
+    ended: Mutex<Option<Outgoing>>,
+    /// Windows attached now (the idle timer runs while there are none).
+    viewers: AtomicUsize,
+    pump: Mutex<Option<JoinHandle<()>>>,
+    idle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for Live {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Live")
+            .field("session", &self.info.session_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Live {
+    /// Takes over a connected browser: asks for its tabs and follows its
+    /// events. `on_closed` runs once when the DevTools connection ends.
+    pub async fn start(
+        info: SessionInfo,
+        cdp: Cdp,
+        mut events: mpsc::Receiver<Event>,
+        on_closed: impl FnOnce() + Send + 'static,
+    ) -> Result<std::sync::Arc<Self>, CmdError> {
+        let (tx, _) = broadcast::channel(256);
+        let live = std::sync::Arc::new(Self {
+            info,
+            born: Instant::now(),
+            cdp,
+            tabs: tokio::sync::Mutex::new(Tabs::default()),
+            tx,
+            ended: Mutex::new(None),
+            viewers: AtomicUsize::new(0),
+            pump: Mutex::new(None),
+            idle: Mutex::new(None),
+        });
+        let follower = live.clone();
+        let pump = tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                follower.on_event(event).await;
+            }
+            on_closed();
+        });
+        *live.pump.lock().unwrap() = Some(pump);
+        if let Err(error) = live.cdp.call(&Command::discover_targets(), None).await {
+            if let Some(pump) = live.pump.lock().unwrap().take() {
+                pump.abort();
+            }
+            return Err(error.into());
+        }
+        Ok(live)
+    }
+
+    async fn on_event(self: &std::sync::Arc<Self>, event: Event) {
+        let mut tabs = self.tabs.lock().await;
+        let was_active = tabs.active().map(str::to_string);
+        let change = tabs.apply(&event);
+        let page_changed = was_active.as_deref() != tabs.active()
+            || (event.method == "Target.targetInfoChanged"
+                && event.params["targetInfo"]["targetId"].as_str() == tabs.active());
+        if change.changed {
+            let _ = self.tx.send(tabs_message(&tabs));
+        }
+        let refresh = if change.changed && page_changed {
+            tabs.active().map(str::to_string)
+        } else {
+            None
+        };
+        drop(tabs);
+        for extra in change.close {
+            let cdp = self.cdp.clone();
+            tokio::spawn(async move {
+                let _ = cdp.call(&Command::close_tab(&extra), None).await;
+            });
+        }
+        if let Some(tab) = refresh {
+            let live = self.clone();
+            tokio::spawn(async move {
+                if let Ok(nav) = live.nav_state(&tab).await {
+                    let _ = live.tx.send(nav);
+                }
+            });
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Outgoing> {
+        self.tx.subscribe()
+    }
+
+    /// The messages a window needs when it joins: `ready`, the tabs, and
+    /// `ended` when the session is over.
+    pub async fn welcome(&self) -> Vec<Outgoing> {
+        let info = &self.info;
+        let mut messages = vec![Outgoing::Ready {
+            session_id: info.session_id.clone(),
+            browser: Browser {
+                name: info.browser.name.clone(),
+                version: info.browser.version.clone(),
+            },
+            encoder: EncoderInfo {
+                api: info.encoder.api.clone(),
+                element: info.encoder.element.clone(),
+            },
+            width: info.width,
+            height: info.height,
+            scale: info.scale,
+            audio: info.audio,
+        }];
+        messages.push(tabs_message(&*self.tabs.lock().await));
+        if let Some(ended) = self.ended.lock().unwrap().clone() {
+            messages.push(ended);
+        }
+        messages
+    }
+
+    pub fn ended(&self) -> bool {
+        self.ended.lock().unwrap().is_some()
+    }
+
+    /// Ends the live session once: every window hears `ended`.
+    pub fn finish(&self, reason: &str, detail: Option<&str>) {
+        let mut ended = self.ended.lock().unwrap();
+        if ended.is_some() {
+            return;
+        }
+        let message = Outgoing::Ended {
+            reason: reason.to_string(),
+            detail: detail.map(str::to_string),
+        };
+        *ended = Some(message.clone());
+        drop(ended);
+        let _ = self.tx.send(message);
+        if let Some(pump) = self.pump.lock().unwrap().take() {
+            pump.abort();
+        }
+        if let Some(idle) = self.idle.lock().unwrap().take() {
+            idle.abort();
+        }
+    }
+
+    // -------------------------------------------------------------- viewers
+
+    pub fn viewer_joined(&self) {
+        self.viewers.fetch_add(1, Ordering::SeqCst);
+        if let Some(idle) = self.idle.lock().unwrap().take() {
+            idle.abort();
+        }
+    }
+
+    /// Returns true when no window is left.
+    pub fn viewer_left(&self) -> bool {
+        self.viewers
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1))
+            })
+            .is_ok_and(|before| before <= 1)
+    }
+
+    pub fn set_idle_timer(&self, timer: JoinHandle<()>) {
+        if let Some(old) = self.idle.lock().unwrap().replace(timer) {
+            old.abort();
+        }
+    }
+
+    // ------------------------------------------------------------- commands
+
+    /// Opens a tab (a page's address, or a blank one).
+    pub async fn new_tab(&self, text: Option<&str>) -> Result<(), CmdError> {
+        let url = match text.map(address::open) {
+            None | Some(Opens::Empty) => "about:blank".to_string(),
+            Some(Opens::Page(url)) => url,
+            Some(Opens::Refused) => return Err(refused_address()),
+        };
+        if self.tabs.lock().await.len() >= MAX_TABS {
+            return Err(CmdError::new(
+                "too_many_tabs",
+                "Up to 10 tabs stay open at once. Close one to open another.",
+            ));
+        }
+        self.cdp.call(&Command::create_tab(&url), None).await?;
+        Ok(())
+    }
+
+    pub async fn close_tab(&self, id: &str) -> Result<(), CmdError> {
+        self.known(id).await?;
+        // The window keeps one tab: closing the last opens a blank one.
+        if self.tabs.lock().await.len() == 1 {
+            self.cdp
+                .call(&Command::create_tab("about:blank"), None)
+                .await?;
+        }
+        self.cdp.call(&Command::close_tab(id), None).await?;
+        Ok(())
+    }
+
+    pub async fn activate(&self, id: &str) -> Result<(), CmdError> {
+        self.known(id).await?;
+        self.cdp.call(&Command::activate_tab(id), None).await?;
+        let mut tabs = self.tabs.lock().await;
+        if tabs.set_active(id) {
+            let _ = self.tx.send(tabs_message(&tabs));
+        }
+        drop(tabs);
+        if let Ok(nav) = self.nav_state(id).await {
+            let _ = self.tx.send(nav);
+        }
+        Ok(())
+    }
+
+    /// An address or a search, in `tab` or the front tab.
+    pub async fn navigate(&self, tab: Option<&str>, text: &str) -> Result<(), CmdError> {
+        let url = match address::open(text) {
+            Opens::Page(url) => url,
+            Opens::Empty => {
+                return Err(CmdError::new(
+                    "empty_address",
+                    "Type an address or words to search for.",
+                ));
+            }
+            Opens::Refused => return Err(refused_address()),
+        };
+        let Some(id) = self.resolve(tab).await? else {
+            // No tab is open: the address opens one.
+            self.cdp.call(&Command::create_tab(&url), None).await?;
+            return Ok(());
+        };
+        let session = self.attach(&id).await?;
+        self.cdp
+            .call(&Command::navigate(&url), Some(&session))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn back(&self, tab: Option<&str>) -> Result<(), CmdError> {
+        self.step(tab, -1).await
+    }
+
+    pub async fn forward(&self, tab: Option<&str>) -> Result<(), CmdError> {
+        self.step(tab, 1).await
+    }
+
+    pub async fn reload(&self, tab: Option<&str>) -> Result<(), CmdError> {
+        self.page_command(tab, Command::reload()).await
+    }
+
+    pub async fn stop_loading(&self, tab: Option<&str>) -> Result<(), CmdError> {
+        self.page_command(tab, Command::stop_loading()).await
+    }
+
+    // -------------------------------------------------------------- helpers
+
+    async fn page_command(&self, tab: Option<&str>, command: Command) -> Result<(), CmdError> {
+        let Some(id) = self.resolve(tab).await? else {
+            return Err(no_tab());
+        };
+        let session = self.attach(&id).await?;
+        self.cdp.call(&command, Some(&session)).await?;
+        Ok(())
+    }
+
+    /// One step through the tab's history.
+    async fn step(&self, tab: Option<&str>, direction: i64) -> Result<(), CmdError> {
+        let Some(id) = self.resolve(tab).await? else {
+            return Err(no_tab());
+        };
+        let session = self.attach(&id).await?;
+        let history = self.cdp.call(&Command::history(), Some(&session)).await?;
+        let Some(entry) = history_target(&history, direction) else {
+            return Ok(()); // the end of the history: nothing to do
+        };
+        self.cdp
+            .call(&Command::go_to_history_entry(entry), Some(&session))
+            .await?;
+        Ok(())
+    }
+
+    /// What Back and Forward offer for `tab`.
+    async fn nav_state(&self, tab: &str) -> Result<Outgoing, CmdError> {
+        let session = self.attach(tab).await?;
+        let history = self.cdp.call(&Command::history(), Some(&session)).await?;
+        Ok(Outgoing::Nav {
+            tab_id: tab.to_string(),
+            can_go_back: history_target(&history, -1).is_some(),
+            can_go_forward: history_target(&history, 1).is_some(),
+        })
+    }
+
+    /// The tab named, or the front one; the name must be a tab we know.
+    async fn resolve(&self, tab: Option<&str>) -> Result<Option<String>, CmdError> {
+        match tab {
+            Some(id) => {
+                self.known(id).await?;
+                Ok(Some(id.to_string()))
+            }
+            None => Ok(self.tabs.lock().await.active().map(str::to_string)),
+        }
+    }
+
+    /// Only ids of tabs Chrome reported reach a command.
+    async fn known(&self, id: &str) -> Result<(), CmdError> {
+        if valid_target_id(id) && self.tabs.lock().await.contains(id) {
+            Ok(())
+        } else {
+            Err(CmdError::new("unknown_tab", "That tab is closed."))
+        }
+    }
+
+    /// The CDP session for a tab, attaching once.
+    async fn attach(&self, id: &str) -> Result<String, CmdError> {
+        if let Some(session) = self.tabs.lock().await.session_for(id) {
+            return Ok(session.to_string());
+        }
+        let answer = self.cdp.call(&Command::attach(id), None).await?;
+        let session = answer["sessionId"]
+            .as_str()
+            .ok_or_else(|| CmdError::new("browser_refused", "The browser refused that request."))?
+            .to_string();
+        self.tabs.lock().await.remember_session(id, &session);
+        Ok(session)
+    }
+}
+
+/// The history entry `direction` steps from the current one.
+fn history_target(history: &Value, direction: i64) -> Option<i64> {
+    let current = history["currentIndex"].as_i64()?;
+    let entries = history["entries"].as_array()?;
+    let at = usize::try_from(current + direction).ok()?;
+    entries.get(at)?["id"].as_i64()
+}
+
+fn tabs_message(tabs: &Tabs) -> Outgoing {
+    Outgoing::Tabs {
+        tabs: tabs.list().to_vec(),
+        active: tabs.active().map(str::to_string),
+    }
+}
+
+fn refused_address() -> CmdError {
+    CmdError::new(
+        "bad_address",
+        "RAST Browser opens web addresses that start with http or https, or searches for words.",
+    )
+}
+
+fn no_tab() -> CmdError {
+    CmdError::new("unknown_tab", "Open a tab first.")
+}
+
+#[cfg(test)]
+pub mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+    use crate::host::mock::session_json;
+
+    /// A scripted browser: answers the commands the package sends and
+    /// records them.
+    pub struct FakeBrowser {
+        pub log: Arc<Mutex<Vec<Value>>>,
+    }
+
+    pub fn fake_browser<S>(mut peer: S) -> FakeBrowser
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        tokio::spawn(async move {
+            let mut next_tab = 2;
+            let mut bytes = Vec::new();
+            loop {
+                let Ok(b) = peer.read_u8().await else { return };
+                if b != 0 {
+                    bytes.push(b);
+                    continue;
+                }
+                let message: Value = serde_json::from_slice(&bytes).unwrap();
+                bytes.clear();
+                seen.lock().unwrap().push(message.clone());
+                let id = message["id"].clone();
+                let params = &message["params"];
+                let mut out = Vec::new();
+                match message["method"].as_str().unwrap() {
+                    "Target.setDiscoverTargets" => {
+                        out.push(json!({"id": id, "result": {}}));
+                        out.push(created("A1", "https://start.example/"));
+                    }
+                    "Target.createTarget" => {
+                        let tab = format!("A{next_tab}");
+                        next_tab += 1;
+                        out.push(json!({"id": id, "result": {"targetId": tab}}));
+                        out.push(created(&tab, params["url"].as_str().unwrap()));
+                    }
+                    "Target.closeTarget" => {
+                        out.push(json!({"id": id, "result": {"success": true}}));
+                        out.push(json!({"method": "Target.targetDestroyed", "params": {"targetId": params["targetId"]}}));
+                    }
+                    "Target.attachToTarget" => {
+                        let session = format!("S-{}", params["targetId"].as_str().unwrap());
+                        out.push(json!({"id": id, "result": {"sessionId": session}}));
+                    }
+                    "Page.getNavigationHistory" => {
+                        out.push(json!({"id": id, "result": {"currentIndex": 1,
+                            "entries": [{"id": 10}, {"id": 11}, {"id": 12}]}}));
+                    }
+                    _ => out.push(json!({"id": id, "result": {}})),
+                }
+                for m in out {
+                    let mut raw = m.to_string().into_bytes();
+                    raw.push(0);
+                    if peer.write_all(&raw).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        FakeBrowser { log }
+    }
+
+    fn created(tab: &str, url: &str) -> Value {
+        json!({"method": "Target.targetCreated", "params": {"targetInfo":
+            {"targetId": tab, "type": "page", "title": "", "url": url}}})
+    }
+
+    pub fn info() -> SessionInfo {
+        serde_json::from_value(session_json("s3f9a0c41d2b7e655", 7)).unwrap()
+    }
+
+    impl FakeBrowser {
+        pub fn methods(&self) -> Vec<String> {
+            self.log
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|m| m["method"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        pub fn last(&self, method: &str) -> Value {
+            self.log
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["method"] == method)
+                .cloned()
+                .unwrap()
+        }
+    }
+
+    pub async fn started() -> (Arc<Live>, FakeBrowser) {
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let browser = fake_browser(theirs);
+        let (cdp, events) = Cdp::over(ours);
+        let live = Live::start(info(), cdp, events, || {}).await.unwrap();
+        // The first tab's event follows the answer.
+        settle(&live).await;
+        (live, browser)
+    }
+
+    /// Waits until the pump has applied the events sent so far.
+    pub async fn settle(live: &Live) {
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if !live.tabs.lock().await.list().is_empty() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    async fn tab_ids(live: &Live) -> Vec<String> {
+        live.tabs
+            .lock()
+            .await
+            .list()
+            .iter()
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_first_tabs_arrive_and_a_window_is_welcomed_with_them() {
+        let (live, browser) = started().await;
+        assert_eq!(browser.methods()[0], "Target.setDiscoverTargets");
+        let welcome = live.welcome().await;
+        assert!(
+            matches!(&welcome[0], Outgoing::Ready { session_id, width: 1280, .. } if session_id == "s3f9a0c41d2b7e655")
+        );
+        let Outgoing::Tabs { tabs, active } = &welcome[1] else {
+            panic!()
+        };
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(active.as_deref(), Some("A1"));
+    }
+
+    #[tokio::test]
+    async fn a_new_tab_opens_and_the_window_hears_of_it() {
+        let (live, browser) = started().await;
+        let mut heard = live.subscribe();
+        live.new_tab(Some("example.org")).await.unwrap();
+        assert_eq!(
+            browser.last("Target.createTarget")["params"],
+            json!({"url": "https://example.org/"})
+        );
+        let Outgoing::Tabs { tabs, active } = heard.recv().await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(active.as_deref(), Some("A2"));
+        live.new_tab(None).await.unwrap();
+        assert_eq!(
+            browser.last("Target.createTarget")["params"],
+            json!({"url": "about:blank"})
+        );
+    }
+
+    #[tokio::test]
+    async fn navigate_attaches_once_and_sends_the_page_command_to_that_session() {
+        let (live, browser) = started().await;
+        live.navigate(None, "rust lang").await.unwrap();
+        let navigate = browser.last("Page.navigate");
+        assert_eq!(navigate["sessionId"], "S-A1");
+        assert_eq!(
+            navigate["params"]["url"],
+            "https://www.google.com/search?q=rust+lang"
+        );
+        live.navigate(Some("A1"), "example.org").await.unwrap();
+        let attaches = browser
+            .methods()
+            .iter()
+            .filter(|m| *m == "Target.attachToTarget")
+            .count();
+        assert_eq!(attaches, 1, "one attach for a tab");
+        assert_eq!(
+            browser.last("Page.navigate")["params"]["url"],
+            "https://example.org/"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_http_addresses_and_searches_reach_the_browser() {
+        let (live, browser) = started().await;
+        for text in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "chrome://settings",
+        ] {
+            let error = live.navigate(None, text).await.unwrap_err();
+            assert_eq!(error.code, "bad_address", "{text}");
+        }
+        assert_eq!(
+            live.navigate(None, "  ").await.unwrap_err().code,
+            "empty_address"
+        );
+        assert!(!browser.methods().contains(&"Page.navigate".to_string()));
+    }
+
+    #[tokio::test]
+    async fn tab_ids_from_the_window_must_be_tabs_chrome_reported() {
+        let (live, browser) = started().await;
+        for id in ["A9", "../x", ""] {
+            assert_eq!(
+                live.close_tab(id).await.unwrap_err().code,
+                "unknown_tab",
+                "{id}"
+            );
+            assert_eq!(
+                live.navigate(Some(id), "example.org")
+                    .await
+                    .unwrap_err()
+                    .code,
+                "unknown_tab"
+            );
+            assert_eq!(live.activate(id).await.unwrap_err().code, "unknown_tab");
+        }
+        // Nothing of those reached the browser as a command on a tab.
+        let methods = browser.methods();
+        for sent in [
+            "Target.closeTarget",
+            "Target.activateTarget",
+            "Page.navigate",
+            "Target.createTarget",
+        ] {
+            assert!(!methods.iter().any(|m| m == sent), "{sent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_a_tab_and_keeping_one_open() {
+        let (live, browser) = started().await;
+        live.new_tab(None).await.unwrap();
+        settle_tabs(&live, 2).await;
+        live.close_tab("A2").await.unwrap();
+        assert_eq!(
+            browser.last("Target.closeTarget")["params"]["targetId"],
+            "A2"
+        );
+        settle_tabs(&live, 1).await;
+        assert_eq!(tab_ids(&live).await, ["A1"]);
+        // The last tab: a blank one opens first.
+        live.close_tab("A1").await.unwrap();
+        let methods = browser.methods();
+        let create = methods
+            .iter()
+            .rposition(|m| m == "Target.createTarget")
+            .unwrap();
+        let close = methods
+            .iter()
+            .rposition(|m| m == "Target.closeTarget")
+            .unwrap();
+        assert!(create < close);
+        settle_tabs(&live, 1).await;
+        assert_eq!(tab_ids(&live).await, ["A3"]);
+    }
+
+    async fn settle_tabs(live: &Live, count: usize) {
+        for _ in 0..100 {
+            if live.tabs.lock().await.len() == count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the tabs did not settle at {count}");
+    }
+
+    #[tokio::test]
+    async fn the_eleventh_tab_is_refused() {
+        let (live, _browser) = started().await;
+        for n in 2..=MAX_TABS {
+            live.new_tab(None).await.unwrap();
+            settle_tabs(&live, n).await;
+        }
+        assert_eq!(live.new_tab(None).await.unwrap_err().code, "too_many_tabs");
+    }
+
+    #[tokio::test]
+    async fn back_forward_and_reload_use_the_tabs_history() {
+        let (live, browser) = started().await;
+        live.back(None).await.unwrap();
+        let go = browser.last("Page.navigateToHistoryEntry");
+        assert_eq!(
+            (go["params"]["entryId"].clone(), go["sessionId"].clone()),
+            (json!(10), json!("S-A1"))
+        );
+        live.forward(None).await.unwrap();
+        assert_eq!(
+            browser.last("Page.navigateToHistoryEntry")["params"]["entryId"],
+            12
+        );
+        live.reload(None).await.unwrap();
+        assert_eq!(browser.last("Page.reload")["sessionId"], "S-A1");
+        live.stop_loading(None).await.unwrap();
+        assert_eq!(browser.last("Page.stopLoading")["sessionId"], "S-A1");
+    }
+
+    #[test]
+    fn history_steps_stop_at_the_ends() {
+        let history = json!({"currentIndex": 0, "entries": [{"id": 1}, {"id": 2}]});
+        assert_eq!(history_target(&history, -1), None);
+        assert_eq!(history_target(&history, 1), Some(2));
+        assert_eq!(history_target(&json!({}), 1), None);
+    }
+
+    #[tokio::test]
+    async fn finishing_tells_every_window_once() {
+        let (live, _browser) = started().await;
+        let mut heard = live.subscribe();
+        live.finish("revoked", None);
+        live.finish("stopped", None);
+        assert_eq!(
+            heard.recv().await.unwrap(),
+            Outgoing::Ended {
+                reason: "revoked".into(),
+                detail: None
+            }
+        );
+        assert!(heard.try_recv().is_err());
+        assert!(live.ended());
+        let welcome = live.welcome().await;
+        assert!(
+            matches!(welcome.last(), Some(Outgoing::Ended { reason, .. }) if reason == "revoked")
+        );
+    }
+
+    #[tokio::test]
+    async fn viewers_are_counted() {
+        let (live, _browser) = started().await;
+        live.viewer_joined();
+        live.viewer_joined();
+        assert!(!live.viewer_left());
+        assert!(live.viewer_left());
+        assert!(live.viewer_left(), "never below zero");
+    }
+
+    #[tokio::test]
+    async fn the_connection_ending_is_reported() {
+        let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+        let (cdp, events) = Cdp::over(ours);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let start = tokio::spawn(Live::start(info(), cdp, events, move || {
+            let _ = tx.try_send(());
+        }));
+        // The browser answers the first command, then goes away.
+        while theirs.read_u8().await.unwrap() != 0 {}
+        theirs
+            .write_all(b"{\"id\":1,\"result\":{}}\0")
+            .await
+            .unwrap();
+        let live = start.await.unwrap().unwrap();
+        assert!(!live.ended());
+        drop(theirs);
+        assert!(rx.recv().await.is_some(), "the callback runs");
+    }
+
+    #[tokio::test]
+    async fn a_start_on_a_dead_connection_fails() {
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (cdp, events) = Cdp::over(ours);
+        drop(theirs);
+        let error = Live::start(info(), cdp, events, || {}).await.unwrap_err();
+        assert_eq!(error.code, "browser_closed");
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "rast-browser-stream"
+description = "RAST Browser's stream program (runs in a session's stream unit). Placeholder: task 17 adds capture, encoding and input."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rast-browser-stream"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
