@@ -183,7 +183,7 @@ impl Encoder {
 }
 
 /// A GStreamer message cut to a line for logs and for the server.
-fn short(text: &str) -> String {
+pub(crate) fn short(text: &str) -> String {
     text.lines()
         .next()
         .unwrap_or("")

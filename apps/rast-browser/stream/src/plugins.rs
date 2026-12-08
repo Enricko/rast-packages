@@ -21,6 +21,7 @@ const PLUGINS: &[&str] = &[
     "libgstx264.so",              // x264enc
     "libgstnvcodec.so",           // nvh264enc
     "libgstva.so",                // vapostproc, vah264enc
+    "libgstopus.so",              // opusenc
 ];
 
 /// Without these nothing can run: the full folder is kept instead.

@@ -27,6 +27,7 @@ mod input;
 mod keys;
 mod plugins;
 mod sps;
+mod stats;
 mod xconn;
 
 use std::io;
@@ -140,11 +141,13 @@ fn main() {
     }
     let package_uid = session.package_uid;
     let audio_on = session.audio;
+    let tap = Arc::new(audio::Tap::default());
     let env = Arc::new(client::Env {
         session,
         x11_dir,
         input: Mutex::new(input),
         screen,
+        audio: tap.clone(),
     });
 
     let listener = bind(&socket)
@@ -160,6 +163,7 @@ fn main() {
         audio::spawn(
             env_path("RAST_BROWSER_STREAM_AUDIO", AUDIO),
             stop_audio.clone(),
+            tap,
         )
     });
     eprintln!(

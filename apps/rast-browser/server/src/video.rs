@@ -27,12 +27,15 @@ use crate::protocol::{Cursor, InputEvent, Outgoing};
 pub const MESSAGE_CAP: usize = 8 * 1024 * 1024;
 const KIND_JSON: u8 = 0;
 const KIND_FRAME: u8 = 1;
+const KIND_AUDIO: u8 = 2;
 /// A video frame's header: type, flags, seq, serverMs.
 pub const FRAME_HEADER: usize = 14;
 /// Frames one window may have waiting before more are dropped.
 pub const FRAME_QUEUE: usize = 64;
 /// Bytes one window may have waiting before more frames are dropped.
 pub const FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Places in a window's queue kept for video: sound fills only the rest.
+const VIDEO_RESERVE: usize = 16;
 /// The shortest time between key frames or viewer changes a window asks for.
 const ASK_GAP: Duration = Duration::from_millis(500);
 /// Places in the queue to the stream program kept for control messages:
@@ -336,6 +339,7 @@ impl Video {
     fn on_message(&self, kind: u8, payload: Vec<u8>) {
         match kind {
             KIND_FRAME => self.on_frame(Bytes::from(payload)),
+            KIND_AUDIO => self.on_audio(Bytes::from(payload)),
             KIND_JSON => {
                 if let Ok(value) = serde_json::from_slice::<Value>(&payload) {
                     self.on_note(value);
@@ -367,6 +371,27 @@ impl Video {
             viewer.sink.queued.fetch_sub(size, Ordering::SeqCst);
             drop(state);
             self.send(json!({"type": "keyframe"}));
+        }
+    }
+
+    /// One Opus packet (binary type 3) for the viewer. When the window is
+    /// behind it is dropped: sound skips, and no key frame is needed. The
+    /// last [`VIDEO_RESERVE`] places in the queue stay for video.
+    fn on_audio(&self, frame: Bytes) {
+        if frame.len() <= FRAME_HEADER || frame[0] != 3 {
+            return;
+        }
+        let state = self.state.lock().unwrap();
+        let Some(viewer) = state.viewer.as_ref().filter(|v| !v.paused) else {
+            return;
+        };
+        if viewer.sink.frames.capacity() <= VIDEO_RESERVE {
+            return;
+        }
+        let size = frame.len();
+        let before = viewer.sink.queued.fetch_add(size, Ordering::SeqCst);
+        if before + size > FRAME_BYTES || viewer.sink.frames.try_send(frame).is_err() {
+            viewer.sink.queued.fetch_sub(size, Ordering::SeqCst);
         }
     }
 
@@ -761,6 +786,58 @@ mod tests {
         program.frame(1, false, b"two").await;
         assert_eq!(program.next().await, json!({"type": "keyframe"}));
         assert_eq!(sink.queued.load(Ordering::SeqCst), FRAME_HEADER + 3);
+    }
+
+    #[tokio::test]
+    async fn audio_reaches_the_viewer_and_a_full_window_drops_it_quietly() {
+        let (video, mut program) = link("x264enc");
+        program.next().await;
+        let audio = |seq: u8, data: &[u8]| {
+            let mut bytes = vec![3, 0, 0, 0, 0, seq];
+            bytes.extend_from_slice(&5.0f64.to_be_bytes());
+            bytes.extend_from_slice(data);
+            bytes
+        };
+        // Before there is a viewer: dropped.
+        write_message(&mut program.peer, KIND_AUDIO, &audio(0, b"op"))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // One place above video's reserve.
+        let (frames_tx, mut frames) = mpsc::channel(VIDEO_RESERVE + 1);
+        let (notes_tx, _notes) = mpsc::channel(8);
+        let sink = ViewerSink {
+            id: 1,
+            frames: frames_tx,
+            queued: Arc::new(AtomicUsize::new(0)),
+            notes: notes_tx,
+        };
+        video.set_viewer(sink.clone());
+        assert_eq!(program.next().await, json!({"type": "resume"}));
+        assert_eq!(program.next().await, json!({"type": "keyframe"}));
+        write_message(&mut program.peer, KIND_AUDIO, &audio(1, b"op"))
+            .await
+            .unwrap();
+        // Only video's reserve is left: the second packet is dropped, no key
+        // frame asked.
+        write_message(&mut program.peer, KIND_AUDIO, &audio(2, b"us"))
+            .await
+            .unwrap();
+        // A video frame type under the audio kind is refused.
+        write_message(
+            &mut program.peer,
+            KIND_AUDIO,
+            &[1, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let got = frames.try_recv().unwrap();
+        assert_eq!((got[0], got[5], &got[FRAME_HEADER..]), (3, 1, &b"op"[..]));
+        assert!(frames.try_recv().is_err());
+        assert_eq!(sink.queued.load(Ordering::SeqCst), got.len());
+        video.ack(1, 0);
+        assert_eq!(program.next().await["type"], "ack");
     }
 
     #[tokio::test]

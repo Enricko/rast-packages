@@ -50,6 +50,17 @@ pub enum InputEvent {
     Release,
 }
 
+impl InputEvent {
+    /// Whether the page shows something for it soon: a press, a click or a
+    /// wheel turn (the stats time how long that takes).
+    pub fn shows(&self) -> bool {
+        matches!(
+            self,
+            Self::Button { down: true, .. } | Self::Wheel { .. } | Self::Key { down: true, .. }
+        )
+    }
+}
+
 /// One XTest operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {

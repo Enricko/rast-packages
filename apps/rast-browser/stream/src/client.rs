@@ -9,12 +9,14 @@
 //! into flags and `cursor` messages. `writer` is locked before `core`, never
 //! the other way round.
 
+use crate::audio::Tap;
 use crate::config::{self, Config, Element, SessionFile};
 use crate::encoder::{self, Encoder};
 use crate::flow::{Flow, TICK};
 use crate::frame::{self, Framer};
 use crate::input;
 use crate::sps;
+use crate::stats::Stats;
 use crate::xconn::{self, Capture, CursorShape, EventSink, XInput, XSock};
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -23,7 +25,8 @@ use std::io::{Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -31,12 +34,17 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// How long a write to the server may block before the connection is given up.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Each connection's id for the audio tap.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
 /// What the whole process shares.
 pub struct Env {
     pub session: SessionFile,
     pub x11_dir: PathBuf,
     pub input: Mutex<XInput>,
     pub screen: (u16, u16),
+    /// Where the session's sound goes: the viewing connection.
+    pub audio: Arc<Tap>,
 }
 
 /// CLOCK_MONOTONIC in milliseconds: the `serverMs` of frames.
@@ -77,9 +85,13 @@ struct Core {
     /// Which encoder's access units count (it grows with each new pipeline).
     generation: u64,
     encoder_error: Option<String>,
+    /// The next audio frame's `seq`.
+    audio_seq: u32,
+    stats: Stats,
 }
 
 struct Shared {
+    id: u64,
     env: Arc<Env>,
     writer: Mutex<UnixStream>,
     core: Mutex<Core>,
@@ -106,6 +118,7 @@ impl Shared {
 
     /// Ends the connection: every thread of this client stops.
     fn close(&self) {
+        self.env.audio.clear(self.id);
         lock(&self.core).closed = true;
         self.wake.notify_all();
         for closer in lock(&self.closers).iter() {
@@ -147,12 +160,15 @@ impl Shared {
                         core.want_key = true;
                         self.wake.notify_all();
                     }
+                    core.stats.encoded(mono_ms(), None);
                     return;
                 }
                 crate::flow::Admit::Send => {}
             }
             let seq = flow.sent(now, data.len());
-            (seq, mono_ms())
+            let ms = mono_ms();
+            core.stats.encoded(ms, Some((data.len(), key)));
+            (seq, ms)
         };
         let Some(message) = frame::video_message(key, seq, ms, &data) else {
             return;
@@ -161,6 +177,40 @@ impl Shared {
             drop(writer);
             self.close();
         }
+    }
+
+    /// An Opus packet from the audio thread's encoder.
+    fn on_audio(&self, packet: &[u8]) {
+        let mut writer = lock(&self.writer);
+        let seq = {
+            let mut core = lock(&self.core);
+            if core.closed || core.paused {
+                return;
+            }
+            let seq = core.audio_seq;
+            core.audio_seq = seq.wrapping_add(1);
+            seq
+        };
+        let Some(message) = frame::audio_message(seq, mono_ms(), packet) else {
+            return;
+        };
+        if writer.write_all(&message).is_err() {
+            drop(writer);
+            self.close();
+        }
+    }
+
+    /// The sound goes to this connection (its window is the viewer).
+    fn listen(self: &Arc<Self>) {
+        let weak: Weak<Self> = Arc::downgrade(self);
+        self.env.audio.set(
+            self.id,
+            Arc::new(move |packet: &[u8]| {
+                if let Some(shared) = weak.upgrade() {
+                    shared.on_audio(packet);
+                }
+            }),
+        );
     }
 
     fn on_encoder_error(&self, generation: u64, text: String) {
@@ -356,6 +406,21 @@ fn capture_thread(shared: Arc<Shared>, cfg: Config) {
             next_tick = now + TICK;
             if !core.paused {
                 let tick = core.flow.as_mut().map(|flow| flow.tick(now));
+                let line = core.flow.as_ref().map(|f| (f.kbps(), f.counters()));
+                let line = line.and_then(|(kbps, counters)| core.stats.line(now, kbps, counters));
+                if let Some(line) = line {
+                    // Written without the lock: a slow journal holds up
+                    // nothing else.
+                    drop(core);
+                    log(&format!(
+                        "{line}, {}",
+                        enc.as_ref().map_or("no encoder", |e| e.element().name())
+                    ));
+                    core = lock(&shared.core);
+                    if core.closed || core.paused {
+                        continue;
+                    }
+                }
                 if let (Some(tick), Some(enc)) = (tick, enc.as_ref()) {
                     if let Some(kbps) = tick.kbps {
                         enc.set_bitrate(kbps);
@@ -392,8 +457,11 @@ fn capture_thread(shared: Arc<Shared>, cfg: Config) {
                     if key {
                         encoder.force_key();
                     }
+                    let started = mono_ms();
                     match capture.grab() {
                         Ok(pixels) => {
+                            let grabbed = mono_ms();
+                            lock(&shared.core).stats.pushed(grabbed, grabbed - started);
                             if let Err(e) = encoder.push(pixels) {
                                 let generation = lock(&shared.core).generation;
                                 shared.on_encoder_error(generation, e);
@@ -472,16 +540,20 @@ fn on_message(
     match value.get("type").and_then(Value::as_str) {
         Some("config") => on_config(shared, value, capture),
         Some("resume") => {
-            let mut core = lock(&shared.core);
-            core.paused = false;
-            if let Some(flow) = core.flow.as_mut() {
-                flow.restart();
+            {
+                let mut core = lock(&shared.core);
+                core.paused = false;
+                if let Some(flow) = core.flow.as_mut() {
+                    flow.restart();
+                }
+                core.want_key = true;
+                core.dirty = true;
+                shared.wake.notify_all();
             }
-            core.want_key = true;
-            core.dirty = true;
-            shared.wake.notify_all();
+            shared.listen();
         }
         Some("pause") => {
+            shared.env.audio.clear(shared.id);
             lock(&shared.core).paused = true;
             shared.wake.notify_all();
         }
@@ -494,7 +566,11 @@ fn on_message(
             if let Some(seq) = seq {
                 let mut core = lock(&shared.core);
                 if let Some(flow) = core.flow.as_mut() {
-                    flow.ack(secs(), seq, usize::try_from(queued).unwrap_or(usize::MAX));
+                    let delay =
+                        flow.ack(secs(), seq, usize::try_from(queued).unwrap_or(usize::MAX));
+                    if let Some(delay) = delay {
+                        core.stats.acked(delay);
+                    }
                     shared.wake.notify_all();
                 }
             }
@@ -505,7 +581,11 @@ fn on_message(
         }
         Some("input") => {
             if let Some(event) = input::parse(value) {
-                let result = lock(&shared.env.input).handle(&event, mono_ms());
+                let now = mono_ms();
+                if event.shows() {
+                    lock(&shared.core).stats.input(now);
+                }
+                let result = lock(&shared.env.input).handle(&event, now);
                 if let Err(e) = result
                     && *input_errors < 3
                 {
@@ -528,6 +608,7 @@ pub fn serve(env: Arc<Env>, stream: UnixStream) {
         return;
     };
     let shared = Arc::new(Shared {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         env: env.clone(),
         writer: Mutex::new(writer),
         core: Mutex::new(Core {
@@ -539,6 +620,8 @@ pub fn serve(env: Arc<Env>, stream: UnixStream) {
             want_key: false,
             generation: 0,
             encoder_error: None,
+            audio_seq: 0,
+            stats: Stats::new(secs()),
         }),
         wake: Condvar::new(),
         closers: Mutex::new(vec![closer]),

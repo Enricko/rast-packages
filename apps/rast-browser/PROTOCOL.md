@@ -104,6 +104,7 @@ sends them (Cmd+C → Ctrl+C, …). Unknown codes are dropped.
 | `type` / binary | Means |
 | --- | --- |
 | binary, type 1 | One H.264 access unit (Annex B), header big-endian: `u8 type` (1), `u8 flags` (bit 0: key frame), `u32 seq`, `f64 serverMs` (the stream program's clock when it was encoded, ms), then the data. 14 bytes of header. |
+| binary, type 3 | One Opus packet: 20 ms of 48 kHz stereo, 96 kbit/s. The same 14-byte header (`type` 3, `flags` 0, `seq` counting packets). Sent only to the viewer, without acks; a window that is behind loses packets, not the picture. Long silence sends nothing (sound starts again with the next packet). |
 | `viewer` | `active` (bool): whether this window gets the video. |
 | `cursor` | `serial`, and the first time a shape is sent `width`, `height`, `xhot`, `yhot`, `rgba` (base64 of `width × height × 4` bytes, straight alpha; at most 128 × 128). A `cursor` with only `serial` names a shape sent before. |
 
@@ -117,7 +118,8 @@ earlier client when a new one connects.
 
 Each message: `u32` big-endian length of what follows, `u8` kind, payload.
 Kind 0 is a JSON object (UTF-8), kind 1 a video frame exactly as the window
-gets it (the 14-byte header and the data). A message is at most 8 MiB; a
+gets it (the 14-byte header and the data), kind 2 an audio packet exactly as
+the window gets it (binary type 3). A message is at most 8 MiB; a
 longer one ends the connection.
 
 Server → stream program (JSON):
@@ -143,8 +145,20 @@ Flow control lives in the stream program: it holds frames before the
 encoder while too many are unacknowledged, and moves the bitrate (AIMD) by
 the ack delay and `queued` (`docs/BROWSER-DESIGN.md` §6 and §18.9).
 
+Sound: with `audio` in the session, the stream program reads PulseAudio's
+pipe all the time and encodes it to Opus only while a viewer watches
+(between `resume` and `pause`); 500 ms of silence after a sound still goes
+out, longer silence is dropped.
+
+Every 10 s while a viewer watches, the stream program logs one `stats:` line
+to its unit's journal: frames and bitrate sent, the ack delay
+(min/avg/max ms: the trip to the window and its decoder), grab and encode
+times, how long a key, click or wheel turn took to show in a frame grabbed
+after it, frames that waited for the window, and dropped access units.
+Numbers only.
+
 ## Later
 
-Audio (binary type 3, Opus), `clipboard {text}` both ways, `rtc.*`,
+R's audio track, `clipboard {text}` both ways, `rtc.*`,
 `upload.*`, `download.*`, `chooser`, `dialog` and `dialog.answer` arrive
 with tasks 20 to 23.

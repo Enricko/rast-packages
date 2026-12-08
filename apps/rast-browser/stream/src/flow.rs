@@ -301,8 +301,10 @@ impl Flow {
     }
 
     /// The window decoded frame `seq`; the server still holds `queued` bytes.
-    pub fn ack(&mut self, now: f64, seq: u32, queued: usize) {
+    /// Returns how long after its sending the frame was decoded.
+    pub fn ack(&mut self, now: f64, seq: u32, queued: usize) -> Option<f64> {
         self.queued = queued;
+        let mut delay_of_seq = None;
         let upto = (u64::from(seq) + 1).min(self.sent);
         if upto > self.acked {
             self.acked = upto;
@@ -317,6 +319,7 @@ impl Flow {
             self.dlv_frames += 1;
             if s == u64::from(seq) {
                 let delay = now - t;
+                delay_of_seq = Some(delay);
                 self.ack_delays.push((now, delay));
                 self.ack_ewma = Some(match self.ack_ewma {
                     None => delay,
@@ -326,6 +329,17 @@ impl Flow {
             }
         }
         self.update_hold();
+        delay_of_seq
+    }
+
+    /// Frames that waited for the window (of those for bytes) and access
+    /// units dropped, since the start.
+    pub fn counters(&self) -> crate::stats::Counters {
+        crate::stats::Counters {
+            held: self.hold_n,
+            held_bytes: self.hold_b_n,
+            dropped: self.win_drops + self.q_drops,
+        }
     }
 
     /// Every [`TICK`] seconds: the bitrate by the ack delay and the holds,

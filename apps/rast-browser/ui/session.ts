@@ -200,13 +200,13 @@ export function rastStart(csrf: string): string {
   return JSON.stringify({ type: "rast.start", csrf });
 }
 
-export function startMessage(size: { width: number; height: number }, scale = 1): string {
+export function startMessage(size: { width: number; height: number }, scale = 1, audio = false): string {
   return JSON.stringify({
     type: "start",
     width: Math.max(320, Math.round(size.width)),
     height: Math.max(240, Math.round(size.height)),
     scale,
-    audio: false,
+    audio,
     locale: typeof navigator !== "undefined" ? navigator.language : undefined,
     timezone: typeof Intl !== "undefined" ? Intl.DateTimeFormat().resolvedOptions().timeZone : undefined,
   });

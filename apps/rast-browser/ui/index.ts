@@ -7,6 +7,7 @@
 import type { AppContext, AppInstance } from "../../core/app";
 import { h } from "../../core/dom";
 import { iconEl } from "../../core/icons";
+import { audioSupported, createAudio, isAudioFrame } from "./audio";
 import { canDecode, createPicture } from "./picture";
 import { endedText, initialState, parseServerMessage, reduce, retryDelay, rastStart, socketUrl, startMessage, tabLabel, type SessionState } from "./session";
 import type { WindowCommand } from "./video";
@@ -78,6 +79,11 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   });
   const view = h("div", { class: "rbr-view" }, picture.element, stage);
   const root = h("div", { class: "app-rbr" }, tabStrip, toolbar, noticeBar, view);
+  // Sound starts with the first click or key in the window.
+  const audio = createAudio();
+  const unlockAudio = () => audio.unlock();
+  root.addEventListener("pointerdown", unlockAudio, { capture: true });
+  root.addEventListener("keydown", unlockAudio, { capture: true });
   ctx.root.replaceChildren(root);
   ctx.root.dataset.sync = "off";
   ctx.setTitle("RAST Browser");
@@ -126,7 +132,10 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     ws.addEventListener("message", (event) => {
       if (socket !== ws) return;
       if (event.data instanceof ArrayBuffer) {
-        if (ready && state.phase === "running" && state.viewer) picture.frame(event.data);
+        if (ready && state.phase === "running" && state.viewer) {
+          if (isAudioFrame(event.data)) audio.packet(event.data);
+          else picture.frame(event.data);
+        }
         return;
       }
       if (typeof event.data !== "string") return;
@@ -145,7 +154,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
         // The browser this window knew has ended: start a new one.
         known = "";
         sessionStorage.removeItem(SESSION_KEY);
-        ws.send(startMessage(size()));
+        ws.send(startMessage(size(), 1, audioSupported()));
         return;
       }
       if (message.type === "cursor") {
@@ -182,7 +191,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   function begin(): void {
     state = { ...state, phase: "starting" };
     if (known) socket?.send(JSON.stringify({ type: "attach", sessionId: known }));
-    else socket?.send(startMessage(size()));
+    else socket?.send(startMessage(size(), 1, audioSupported()));
     render();
   }
 
@@ -191,7 +200,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     state = { ...initialState(), phase: "starting" };
     known = "";
     sessionStorage.removeItem(SESSION_KEY);
-    if (socket?.readyState === WebSocket.OPEN) socket.send(startMessage(size()));
+    if (socket?.readyState === WebSocket.OPEN) socket.send(startMessage(size(), 1, audioSupported()));
     else connect();
     render();
   }
@@ -278,6 +287,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
       window.clearTimeout(noticeTimer);
       document.removeEventListener("visibilitychange", onVisibility);
       picture.destroy();
+      audio.destroy();
       socket?.close();
       socket = null;
     },
