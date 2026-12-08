@@ -43,6 +43,9 @@ pub struct Hub {
     starting: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
     idle_stop: Duration,
     me: Weak<Hub>,
+    /// What RAST last said about the app's grant. A window refused for it
+    /// waits on this and starts once the switch is on.
+    granted: tokio::sync::watch::Sender<bool>,
 }
 
 impl Hub {
@@ -57,7 +60,20 @@ impl Hub {
             starting: Mutex::new(HashMap::new()),
             idle_stop,
             me: me.clone(),
+            granted: tokio::sync::watch::channel(false).0,
         })
+    }
+
+    /// Notes what RAST said about the grant.
+    pub fn note_granted(&self, granted: bool) {
+        self.granted
+            .send_if_modified(|was| std::mem::replace(was, granted) != granted);
+    }
+
+    /// Returns once RAST says the app may start browser sessions.
+    pub async fn wait_for_grant(&self) {
+        let mut granted = self.granted.subscribe();
+        let _ = granted.wait_for(|g| *g).await;
     }
 
     pub fn host(&self) -> &Host {
@@ -104,6 +120,7 @@ impl Hub {
         params: &StartParams,
     ) -> Result<SessionInfo, OpenError> {
         let list = self.host.sessions(None, 0).await.map_err(explain)?;
+        self.note_granted(list.granted);
         if !list.granted {
             return Err(explain(HostError {
                 status: 403,
@@ -293,6 +310,7 @@ impl Hub {
             match self.host.sessions(since, WATCH_SECS).await {
                 Ok(list) => {
                     failures = 0;
+                    self.note_granted(list.granted);
                     self.reconcile(&list, polled).await;
                     let quick = polled.elapsed() < Duration::from_millis(500);
                     let same = since == Some(list.revision);
@@ -322,7 +340,7 @@ pub fn explain(error: HostError) -> OpenError {
     let (code, message): (&str, String) = match error.code.as_str() {
         "not_granted" => (
             "not_granted",
-            "An administrator allows browser sessions in Control Panel → Hardware.".into(),
+            "The browser starts by itself once an administrator allows browser sessions in Control Panel → Hardware.".into(),
         ),
         "no_access" => (
             "no_access",

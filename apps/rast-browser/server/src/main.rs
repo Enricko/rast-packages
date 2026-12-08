@@ -255,6 +255,14 @@ mod tests {
     /// The program on a TCP port (the socket does not matter to the routes),
     /// with a mock RAST and a fake browser behind it.
     async fn serve_app(user_for_session: i64) -> (std::net::SocketAddr, Mock, tempfile::TempDir) {
+        let (addr, mock, dir, _hub) = serve_app_hub(user_for_session).await;
+        (addr, mock, dir)
+    }
+
+    /// [`serve_app`], with the program's hub.
+    async fn serve_app_hub(
+        user_for_session: i64,
+    ) -> (std::net::SocketAddr, Mock, tempfile::TempDir, Arc<Hub>) {
         let mock = Mock::start().await;
         let dir = tempfile::tempdir().unwrap();
         let cdp = dir.path().join("cdp.sock");
@@ -280,16 +288,49 @@ mod tests {
             200,
             json!({"ended": true}),
         );
+        let hub = Hub::new(mock.host.clone());
         let app = Arc::new(App {
             token: "t0ken".into(),
-            hub: Hub::new(mock.host.clone()),
+            hub: hub.clone(),
         });
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
         tokio::spawn(async move {
             let _ = axum::serve(tcp, router(app)).await;
         });
-        (addr, mock, dir)
+        (addr, mock, dir, hub)
+    }
+
+    /// The answer RAST's session list gives from now on.
+    fn sessions_answer(mock: &Mock, body: Value) {
+        let mut state = mock.state.lock().unwrap();
+        state.answers.remove("GET /v1/sessions");
+        state
+            .answers
+            .entry("GET /v1/sessions".to_string())
+            .or_default()
+            .push_back((200, body));
+    }
+
+    #[tokio::test]
+    async fn a_window_refused_for_the_grant_starts_once_the_switch_is_on() {
+        let (addr, mock, _dir, hub) = serve_app_hub(7).await;
+        sessions_answer(&mock, json!({"granted": false}));
+        let mut window = connect(addr, "t0ken", r#"{"id":7}"#).await.unwrap();
+        say(
+            &mut window,
+            json!({"type": "start", "width": 1280, "height": 720, "scale": 1, "audio": false}),
+        )
+        .await;
+        assert_eq!(next_of(&mut window, "error").await["code"], "not_granted");
+        // The administrator turns the switch on, and the watch hears it.
+        sessions_answer(
+            &mock,
+            json!({"granted": true, "revision": 1, "requirements": {"ready": true}, "sessions": [], "ended": []}),
+        );
+        tokio::spawn(hub.clone().watch());
+        next_of(&mut window, "starting").await;
+        assert_eq!(next_of(&mut window, "ready").await["sessionId"], ID);
     }
 
     type Socket = tokio_tungstenite::WebSocketStream<

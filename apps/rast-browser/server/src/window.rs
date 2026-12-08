@@ -11,20 +11,24 @@ use tokio::task::JoinHandle;
 
 use crate::hub::{Hub, OpenError};
 use crate::live::{CmdError, Live};
-use crate::protocol::{Incoming, Outgoing};
+use crate::protocol::{Incoming, Outgoing, StartParams};
 
 /// Runs the connection until the window or the server ends it.
 pub async fn serve(mut socket: WebSocket, hub: Arc<Hub>, user: i64) {
     let (out, mut queue) = mpsc::channel::<Outgoing>(256);
     let (joined_tx, mut joined) = mpsc::channel::<Result<Arc<Live>, OpenError>>(2);
+    let (retry_tx, mut retry) = mpsc::channel::<StartParams>(1);
     let mut conn = Conn {
         hub: hub.clone(),
         user,
         out: out.clone(),
         joined: joined_tx,
+        retry: retry_tx,
         live: None,
         forwarder: None,
         starting: false,
+        params: None,
+        waiting: None,
     };
     loop {
         tokio::select! {
@@ -40,6 +44,7 @@ pub async fn serve(mut socket: WebSocket, hub: Arc<Hub>, user: i64) {
                 }
             }
             Some(result) = joined.recv() => conn.on_joined(result).await,
+            Some(params) = retry.recv() => conn.start(params).await,
         }
     }
     conn.leave();
@@ -51,9 +56,15 @@ struct Conn {
     user: i64,
     out: mpsc::Sender<Outgoing>,
     joined: mpsc::Sender<Result<Arc<Live>, OpenError>>,
+    /// A start to run again once the app's grant is on.
+    retry: mpsc::Sender<StartParams>,
     live: Option<Arc<Live>>,
     forwarder: Option<JoinHandle<()>>,
     starting: bool,
+    /// The window's last start, for the start that follows the grant.
+    params: Option<StartParams>,
+    /// Waits for the grant after a start was refused for it.
+    waiting: Option<JoinHandle<()>>,
 }
 
 impl Conn {
@@ -74,17 +85,7 @@ impl Conn {
             }
         };
         match message {
-            Incoming::Start(params) => {
-                if self.live.is_some() || self.starting {
-                    return; // already on its way
-                }
-                self.starting = true;
-                self.say(Outgoing::Starting).await;
-                let (hub, user, joined) = (self.hub.clone(), self.user, self.joined.clone());
-                tokio::spawn(async move {
-                    let _ = joined.send(hub.open(user, &params).await).await;
-                });
-            }
+            Incoming::Start(params) => self.start(params).await,
             Incoming::Attach { session_id } => {
                 if self.live.is_some() || self.starting {
                     return;
@@ -119,10 +120,41 @@ impl Conn {
         }
     }
 
+    async fn start(&mut self, params: StartParams) {
+        if self.live.is_some() || self.starting {
+            return; // already on its way
+        }
+        self.stop_waiting();
+        self.starting = true;
+        self.params = Some(params.clone());
+        self.say(Outgoing::Starting).await;
+        let (hub, user, joined) = (self.hub.clone(), self.user, self.joined.clone());
+        tokio::spawn(async move {
+            let _ = joined.send(hub.open(user, &params).await).await;
+        });
+    }
+
+    fn stop_waiting(&mut self) {
+        if let Some(waiting) = self.waiting.take() {
+            waiting.abort();
+        }
+    }
+
     async fn on_joined(&mut self, result: Result<Arc<Live>, OpenError>) {
         self.starting = false;
         match result {
             Err(error) => {
+                if error.code == "not_granted"
+                    && let Some(params) = self.params.clone()
+                {
+                    // Start again by itself once the switch is on.
+                    let (hub, retry) = (self.hub.clone(), self.retry.clone());
+                    self.stop_waiting();
+                    self.waiting = Some(tokio::spawn(async move {
+                        hub.wait_for_grant().await;
+                        let _ = retry.send(params).await;
+                    }));
+                }
                 self.say(Outgoing::error(&error.code, &error.message)).await;
             }
             Ok(live) => {
@@ -154,6 +186,7 @@ impl Conn {
 
     /// The window left.
     fn leave(&mut self) {
+        self.stop_waiting();
         if let Some(forwarder) = self.forwarder.take() {
             forwarder.abort();
         }
