@@ -129,8 +129,60 @@ installed on the server.
 
 ## The stream program (`bin/rast-browser-stream`)
 
-1 crates, built for `x86_64-unknown-linux-gnu`.
+53 crates, built for `x86_64-unknown-linux-gnu`.
 
 | Crate | Version | Licence | Source |
 | --- | --- | --- | --- |
+| `atomic_refcell` | 0.1.14 | Apache-2.0 OR MIT | <https://github.com/mozilla/atomic_refcell> |
+| `base64` | 0.22.1 | MIT OR Apache-2.0 | <https://github.com/marshallpierce/rust-base64> |
+| `bitflags` | 2.13.2 | MIT OR Apache-2.0 | <https://github.com/bitflags/bitflags> |
+| `cfg-if` | 1.0.5 | MIT OR Apache-2.0 | <https://github.com/rust-lang/cfg-if> |
+| `either` | 1.19.0 | MIT OR Apache-2.0 | <https://github.com/rayon-rs/either> |
+| `errno` | 0.3.15 | MIT OR Apache-2.0 | <https://github.com/lambda-fairy/rust-errno> |
+| `futures-channel` | 0.3.34 | MIT OR Apache-2.0 | <https://github.com/rust-lang/futures-rs> |
+| `futures-core` | 0.3.34 | MIT OR Apache-2.0 | <https://github.com/rust-lang/futures-rs> |
+| `futures-executor` | 0.3.34 | MIT OR Apache-2.0 | <https://github.com/rust-lang/futures-rs> |
+| `futures-sink` | 0.3.34 | MIT OR Apache-2.0 | <https://github.com/rust-lang/futures-rs> |
+| `futures-task` | 0.3.34 | MIT OR Apache-2.0 | <https://github.com/rust-lang/futures-rs> |
+| `futures-util` | 0.3.34 | MIT OR Apache-2.0 | <https://github.com/rust-lang/futures-rs> |
+| `gethostname` | 1.1.0 | Apache-2.0 | <https://codeberg.org/swsnr/gethostname.rs.git> |
+| `gio-sys` | 0.22.11 | MIT | <https://github.com/gtk-rs/gtk-rs-core> |
+| `glib` | 0.22.11 | MIT | <https://github.com/gtk-rs/gtk-rs-core> |
+| `glib-sys` | 0.22.11 | MIT | <https://github.com/gtk-rs/gtk-rs-core> |
+| `gobject-sys` | 0.22.9 | MIT | <https://github.com/gtk-rs/gtk-rs-core> |
+| `gstreamer` | 0.25.4 | MIT OR Apache-2.0 | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
+| `gstreamer-app` | 0.25.2 | MIT OR Apache-2.0 | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
+| `gstreamer-app-sys` | 0.25.4 | MIT | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
+| `gstreamer-base` | 0.25.4 | MIT OR Apache-2.0 | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
+| `gstreamer-base-sys` | 0.25.4 | MIT | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
+| `gstreamer-sys` | 0.25.4 | MIT | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
+| `gstreamer-video` | 0.25.4 | MIT OR Apache-2.0 | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
+| `gstreamer-video-sys` | 0.25.4 | MIT | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
+| `heck` | 0.5.0 | MIT OR Apache-2.0 | <https://github.com/withoutboats/heck> |
+| `itertools` | 0.15.0 | MIT OR Apache-2.0 | <https://github.com/rust-itertools/itertools> |
+| `itoa` | 1.0.19 | MIT OR Apache-2.0 | <https://github.com/dtolnay/itoa> |
+| `kstring` | 2.0.5 | MIT OR Apache-2.0 | <https://github.com/cobalt-org/kstring> |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 | <https://github.com/rust-lang/libc> |
+| `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | <https://github.com/sunfishcode/linux-raw-sys> |
+| `memchr` | 2.8.4 | Unlicense OR MIT | <https://github.com/BurntSushi/memchr> |
+| `muldiv` | 1.0.1 | MIT | <https://github.com/sdroege/rust-muldiv> |
+| `num-integer` | 0.1.47 | MIT OR Apache-2.0 | <https://github.com/rust-num/num-integer> |
+| `num-rational` | 0.4.2 | MIT OR Apache-2.0 | <https://github.com/rust-num/num-rational> |
+| `num-traits` | 0.2.19 | MIT OR Apache-2.0 | <https://github.com/rust-num/num-traits> |
+| `option-operations` | 0.6.1 | MIT OR Apache-2.0 | <https://github.com/fengalin/option-operations> |
+| `pin-project-lite` | 0.2.19 | Apache-2.0 OR MIT | <https://github.com/taiki-e/pin-project-lite> |
+| `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 | <https://github.com/dtolnay/proc-macro2> |
+| `quote` | 1.0.47 | MIT OR Apache-2.0 | <https://github.com/dtolnay/quote> |
+| `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | <https://github.com/bytecodealliance/rustix> |
+| `serde` | 1.0.229 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
+| `serde_core` | 1.0.229 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
+| `serde_json` | 1.0.157 | MIT OR Apache-2.0 | <https://github.com/serde-rs/json> |
+| `slab` | 0.4.12 | MIT | <https://github.com/tokio-rs/slab> |
+| `smallvec` | 1.16.6 | MIT OR Apache-2.0 | <https://github.com/smallvec/smallvec> |
+| `static_assertions` | 1.1.0 | MIT OR Apache-2.0 | <https://github.com/nvzqz/static-assertions-rs> |
+| `syn` | 3.0.10 | MIT OR Apache-2.0 | <https://github.com/dtolnay/syn> |
+| `thiserror` | 2.0.21 | MIT OR Apache-2.0 | <https://github.com/dtolnay/thiserror> |
+| `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | <https://github.com/dtolnay/unicode-ident> |
+| `x11rb` | 0.14.0 | MIT OR Apache-2.0 | <https://github.com/psychon/x11rb> |
+| `x11rb-protocol` | 0.14.0 | MIT OR Apache-2.0 | <https://github.com/psychon/x11rb> |
+| `zmij` | 1.0.23 | MIT | <https://github.com/dtolnay/zmij> |

@@ -1,6 +1,6 @@
 [package]
 name = "rast-browser-stream"
-description = "RAST Browser's stream program (runs in a session's stream unit). Placeholder: task 17 adds capture, encoding and input."
+description = "RAST Browser's stream program (runs in a session's stream unit): X capture, H.264 encoding, W frames, XTest input, cursor shapes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,7 +11,14 @@ name = "rast-browser-stream"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
+gstreamer = { version = "0.25.4", features = ["v1_20"] }
+gstreamer-app = { version = "0.25.2", features = ["v1_20"] }
+gstreamer-video = { version = "0.25.4", features = ["v1_20"] }
 libc = "0.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+x11rb = { version = "0.14.0", features = ["shm", "damage", "xfixes", "xtest"] }
 
 [dev-dependencies]
 tempfile = "3"
