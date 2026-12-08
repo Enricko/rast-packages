@@ -2,6 +2,24 @@
 
 ## 0.1.0
 
+- WebRTC (R, task 20) for windows with a direct path to the server (LAN,
+  Tailscale). The stream program offers H.264 with NACK/PLI/FIR, Opus sound
+  and an `input` data channel over UDP host candidates.
+  - The window switches when R's round trip is at most 80 % of the
+    WebSocket's. It falls back to the WebSocket on any failure, or when no
+    picture comes within 3 s.
+  - R's bitrate follows the window's receiver reports.
+  - The stream program checks the window's DTLS certificate against the
+    answer's SHA-256 fingerprint. GStreamer does not, so without this check
+    someone on the LAN path could take the input channel.
+  - The window's ICE candidates are never added; the path forms from its
+    own checks.
+  - Only LAN and Tailscale addresses are offered.
+  - Key frame requests come at most every 0.5 s.
+  - GStreamer and libnice debug variables are cleared at start.
+  - Checked against Chrome 158 with the narrowed plugin set:
+    - the picture decodes, and sound and input arrive;
+    - an answer with a wrong fingerprint ends with no input taken.
 - Sound (W): the window asks for sound when its browser has WebCodecs'
   `AudioDecoder`; the session's PulseAudio pipe is encoded to Opus (48 kHz
   stereo, 96 kbit/s, 20 ms) while the window watches and played through Web

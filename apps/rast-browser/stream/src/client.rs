@@ -12,9 +12,10 @@
 use crate::audio::Tap;
 use crate::config::{self, Config, Element, SessionFile};
 use crate::encoder::{self, Encoder};
-use crate::flow::{Flow, TICK};
+use crate::flow::{Flow, RateCtl, TICK};
 use crate::frame::{self, Framer};
 use crate::input;
+use crate::rtc::{self, Rtc};
 use crate::sps;
 use crate::stats::Stats;
 use crate::xconn::{self, Capture, CursorShape, EventSink, XInput, XSock};
@@ -25,7 +26,7 @@ use std::io::{Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -36,6 +37,14 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Each connection's id for the audio tap.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// Input failures logged per connection.
+const INPUT_ERRORS_LOGGED: u32 = 3;
+/// R's first bitrate (kbit/s), under the config's highest: direct paths
+/// have room.
+const R_START_KBPS: u32 = 8000;
+/// The least time between key frames the window asks for over R (as the
+/// server's gap for W).
+const KEY_GAP_SECS: f64 = 0.5;
 
 /// What the whole process shares.
 pub struct Env {
@@ -88,11 +97,25 @@ struct Core {
     /// The next audio frame's `seq`.
     audio_seq: u32,
     stats: Stats,
+    /// The window takes the picture, sound and input over WebRTC (R).
+    r: bool,
+    /// R's bitrate, moved by the window's receiver reports.
+    r_rate: Option<RateCtl>,
+    /// A bitrate for the capture thread to set on the encoder.
+    r_kbps: Option<u32>,
+    /// The last receiver report: round trip (ms) and the fraction lost.
+    r_report: (Option<f64>, Option<f64>),
+    /// When R's last key frame request was taken.
+    r_key_at: Option<f64>,
 }
 
 struct Shared {
     id: u64,
     env: Arc<Env>,
+    /// R's pipeline while the window has one. Taken out of the lock before
+    /// any call into it, and never dropped from one of its callbacks.
+    rtc: Mutex<Option<Arc<Rtc>>>,
+    input_errors: AtomicU32,
     writer: Mutex<UnixStream>,
     core: Mutex<Core>,
     wake: Condvar,
@@ -144,6 +167,20 @@ impl Shared {
         } else {
             data
         };
+        // R: straight into WebRTC, without the window's acks.
+        let r = {
+            let core = lock(&self.core);
+            if core.closed || core.paused || core.generation != generation {
+                return;
+            }
+            core.r
+        };
+        if r && let Some(rtc) = lock(&self.rtc).clone() {
+            let len = data.len();
+            rtc.push_video(data, key);
+            lock(&self.core).stats.encoded(mono_ms(), Some((len, key)));
+            return;
+        }
         let mut writer = lock(&self.writer);
         let (seq, ms) = {
             let mut core = lock(&self.core);
@@ -181,6 +218,17 @@ impl Shared {
 
     /// An Opus packet from the audio thread's encoder.
     fn on_audio(&self, packet: &[u8]) {
+        let r = {
+            let core = lock(&self.core);
+            if core.closed || core.paused {
+                return;
+            }
+            core.r
+        };
+        if r && let Some(rtc) = lock(&self.rtc).clone() {
+            rtc.push_audio(packet);
+            return;
+        }
         let mut writer = lock(&self.writer);
         let seq = {
             let mut core = lock(&self.core);
@@ -211,6 +259,107 @@ impl Shared {
                 }
             }),
         );
+    }
+
+    /// An input event from the server or the window's `input` channel.
+    fn on_input(&self, value: &Value) {
+        let Some(event) = input::parse(value) else {
+            return;
+        };
+        let now = mono_ms();
+        if event.shows() {
+            lock(&self.core).stats.input(now);
+        }
+        let result = lock(&self.env.input).handle(&event, now);
+        if let Err(e) = result
+            && self.input_errors.fetch_add(1, Ordering::Relaxed) < INPUT_ERRORS_LOGGED
+        {
+            log(&format!("input failed: {e}"));
+        }
+    }
+
+    /// Picture and sound go back to the WebSocket (W), with a key frame.
+    fn back_to_w(&self) {
+        let mut core = lock(&self.core);
+        if core.r {
+            core.r = false;
+            if let Some(flow) = core.flow.as_mut() {
+                flow.restart();
+            }
+            core.want_key = true;
+            core.dirty = true;
+            self.wake.notify_all();
+        }
+    }
+
+    /// Ends R: the pipeline is dropped here, outside every lock.
+    fn stop_rtc(&self) {
+        self.back_to_w();
+        let rtc = lock(&self.rtc).take();
+        drop(rtc);
+    }
+
+    /// What R's pipeline tells (on its own threads: no call back into it).
+    fn on_rtc(&self, event: rtc::Event) {
+        match event {
+            rtc::Event::Offer(sdp) => self.send_json(&json!({"type": "rtc.offer", "sdp": sdp})),
+            rtc::Event::Candidate { mline, candidate } => self.send_json(
+                &json!({"type": "rtc.candidate", "candidate": candidate, "sdpMLineIndex": mline}),
+            ),
+            rtc::Event::State(state) => {
+                if matches!(state, "failed" | "closed") {
+                    self.back_to_w();
+                }
+                self.send_json(&json!({"type": "rtc.state", "state": state}));
+            }
+            rtc::Event::ChannelOpen => {
+                self.send_json(&json!({"type": "rtc.channel", "open": true}));
+            }
+            rtc::Event::ChannelClosed => {
+                self.back_to_w();
+                if let Err(e) = lock(&self.env.input).release_all() {
+                    log(&format!("input reset failed: {e}"));
+                }
+                self.send_json(&json!({"type": "rtc.channel", "open": false}));
+            }
+            rtc::Event::PeerRefused => {
+                // Someone other than the window finished DTLS: no input.
+                log("rtc: the peer's certificate does not match the answer");
+                self.back_to_w();
+                self.send_json(&json!({"type": "rtc.state", "state": "failed"}));
+            }
+            rtc::Event::Input(value) => {
+                // Only a checked peer's (rtc.rs), and only while R is in use.
+                if lock(&self.core).r && value.get("type").and_then(Value::as_str) == Some("input")
+                {
+                    self.on_input(&value);
+                }
+            }
+            rtc::Event::KeyFrame => {
+                let mut core = lock(&self.core);
+                let now = secs();
+                if core.r && core.r_key_at.is_none_or(|at| now - at >= KEY_GAP_SECS) {
+                    core.r_key_at = Some(now);
+                    core.want_key = true;
+                    self.wake.notify_all();
+                }
+            }
+            rtc::Event::Report { rtt_ms, lost } => {
+                let mut core = lock(&self.core);
+                core.r_report = (rtt_ms, lost);
+                if !core.r {
+                    return;
+                }
+                let max = core.config.map_or(R_START_KBPS, |c| c.max_kbps);
+                let rate = core
+                    .r_rate
+                    .get_or_insert_with(|| RateCtl::new(R_START_KBPS.min(max), max));
+                let lost = lost.unwrap_or(0.0);
+                if rate.tick(secs(), lost > 0.03, lost < 0.01) {
+                    core.r_kbps = Some(core.r_rate.as_ref().map_or(R_START_KBPS, RateCtl::kbps));
+                }
+            }
+        }
     }
 
     fn on_encoder_error(&self, generation: u64, text: String) {
@@ -405,15 +554,41 @@ fn capture_thread(shared: Arc<Shared>, cfg: Config) {
         if now >= next_tick {
             next_tick = now + TICK;
             if !core.paused {
-                let tick = core.flow.as_mut().map(|flow| flow.tick(now));
-                let line = core.flow.as_ref().map(|f| (f.kbps(), f.counters()));
+                let tick = if core.r {
+                    None
+                } else {
+                    core.flow.as_mut().map(|flow| flow.tick(now))
+                };
+                if core.r
+                    && let (Some(kbps), Some(enc)) = (core.r_kbps.take(), enc.as_ref())
+                {
+                    enc.set_bitrate(kbps);
+                }
+                let r_kbps = core
+                    .r
+                    .then(|| core.r_rate.as_ref().map(RateCtl::kbps))
+                    .flatten();
+                let line = core
+                    .flow
+                    .as_ref()
+                    .map(|f| (r_kbps.unwrap_or_else(|| f.kbps()), f.counters()));
+                let transport = if core.r {
+                    let (rtt, lost) = core.r_report;
+                    format!(
+                        "R (rtt {} ms, lost {})",
+                        rtt.map_or("-".to_string(), |r| format!("{r:.0}")),
+                        lost.map_or("-".to_string(), |l| format!("{:.1}%", l * 100.0))
+                    )
+                } else {
+                    "W".to_string()
+                };
                 let line = line.and_then(|(kbps, counters)| core.stats.line(now, kbps, counters));
                 if let Some(line) = line {
                     // Written without the lock: a slow journal holds up
                     // nothing else.
                     drop(core);
                     log(&format!(
-                        "{line}, {}",
+                        "{line}, {transport}, {}",
                         enc.as_ref().map_or("no encoder", |e| e.element().name())
                     ));
                     core = lock(&shared.core);
@@ -435,7 +610,7 @@ fn capture_thread(shared: Arc<Shared>, cfg: Config) {
         let active = enc.is_some() && !core.paused;
         if active && wants && now >= next_frame {
             let key = core.want_key;
-            let held = !key && core.flow.as_ref().is_some_and(Flow::holding);
+            let held = !key && !core.r && core.flow.as_ref().is_some_and(Flow::holding);
             let crowded = enc
                 .as_ref()
                 .is_some_and(|e| e.backlog() > 2 * e.frame_len());
@@ -535,7 +710,6 @@ fn on_message(
     shared: &Arc<Shared>,
     value: &Value,
     capture: &mut Option<std::thread::JoinHandle<()>>,
-    input_errors: &mut u32,
 ) {
     match value.get("type").and_then(Value::as_str) {
         Some("config") => on_config(shared, value, capture),
@@ -556,7 +730,57 @@ fn on_message(
             shared.env.audio.clear(shared.id);
             lock(&shared.core).paused = true;
             shared.wake.notify_all();
+            shared.stop_rtc();
         }
+        Some("rtc.start") => {
+            shared.stop_rtc();
+            let weak = Arc::downgrade(shared);
+            let events: rtc::Events = Arc::new(move |event| {
+                if let Some(shared) = weak.upgrade() {
+                    shared.on_rtc(event);
+                }
+            });
+            match Rtc::start(events) {
+                Ok(started) => *lock(&shared.rtc) = Some(Arc::new(started)),
+                Err(e) => {
+                    log(&format!("rtc: {e}"));
+                    shared.send_json(&json!({"type": "rtc.state", "state": "failed"}));
+                }
+            }
+        }
+        Some("rtc.answer") => {
+            let rtc = lock(&shared.rtc).clone();
+            let sdp = value.get("sdp").and_then(Value::as_str);
+            if let (Some(rtc), Some(sdp)) = (rtc, sdp)
+                && let Err(e) = rtc.answer(sdp)
+            {
+                log(&format!("rtc: {e}"));
+                shared.send_json(&json!({"type": "rtc.state", "state": "failed"}));
+            }
+        }
+        Some("rtc.use") => {
+            let on = value.get("on").and_then(Value::as_bool) == Some(true);
+            let rtc = lock(&shared.rtc).clone();
+            let trusted = rtc.is_some_and(|rtc| rtc.peer() == rtc::Verdict::Trusted);
+            if on && !trusted {
+                shared.back_to_w();
+                shared.send_json(&json!({"type": "rtc.state", "state": "failed"}));
+            } else if on {
+                let mut core = lock(&shared.core);
+                if !core.r {
+                    core.r = true;
+                    core.r_rate = None;
+                    let max = core.config.map_or(R_START_KBPS, |c| c.max_kbps);
+                    core.r_kbps = Some(R_START_KBPS.min(max));
+                    core.want_key = true;
+                    core.dirty = true;
+                    shared.wake.notify_all();
+                }
+            } else {
+                shared.back_to_w();
+            }
+        }
+        Some("rtc.stop") => shared.stop_rtc(),
         Some("ack") => {
             let seq = value
                 .get("seq")
@@ -579,21 +803,7 @@ fn on_message(
             lock(&shared.core).want_key = true;
             shared.wake.notify_all();
         }
-        Some("input") => {
-            if let Some(event) = input::parse(value) {
-                let now = mono_ms();
-                if event.shows() {
-                    lock(&shared.core).stats.input(now);
-                }
-                let result = lock(&shared.env.input).handle(&event, now);
-                if let Err(e) = result
-                    && *input_errors < 3
-                {
-                    *input_errors += 1;
-                    log(&format!("input failed: {e}"));
-                }
-            }
-        }
+        Some("input") => shared.on_input(value),
         _ => {}
     }
 }
@@ -610,6 +820,8 @@ pub fn serve(env: Arc<Env>, stream: UnixStream) {
     let shared = Arc::new(Shared {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         env: env.clone(),
+        rtc: Mutex::new(None),
+        input_errors: AtomicU32::new(0),
         writer: Mutex::new(writer),
         core: Mutex::new(Core {
             closed: false,
@@ -622,6 +834,11 @@ pub fn serve(env: Arc<Env>, stream: UnixStream) {
             encoder_error: None,
             audio_seq: 0,
             stats: Stats::new(secs()),
+            r: false,
+            r_rate: None,
+            r_kbps: None,
+            r_report: (None, None),
+            r_key_at: None,
         }),
         wake: Condvar::new(),
         closers: Mutex::new(vec![closer]),
@@ -638,7 +855,6 @@ pub fn serve(env: Arc<Env>, stream: UnixStream) {
             .ok()
     };
     let mut capture = None;
-    let mut input_errors = 0;
     let mut framer = Framer::new();
     let mut reader = stream;
     let mut buf = vec![0u8; 64 * 1024];
@@ -651,7 +867,7 @@ pub fn serve(env: Arc<Env>, stream: UnixStream) {
             match framer.next() {
                 Ok(Some((frame::KIND_JSON, payload))) => {
                     if let Ok(value) = serde_json::from_slice::<Value>(&payload) {
-                        on_message(&shared, &value, &mut capture, &mut input_errors);
+                        on_message(&shared, &value, &mut capture);
                     }
                 }
                 Ok(Some(_)) => {}
@@ -664,6 +880,7 @@ pub fn serve(env: Arc<Env>, stream: UnixStream) {
         }
     }
     shared.close();
+    shared.stop_rtc();
     for handle in [events, capture].into_iter().flatten() {
         let _ = handle.join();
     }

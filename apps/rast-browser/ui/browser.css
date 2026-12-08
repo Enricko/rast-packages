@@ -120,7 +120,25 @@
   position: absolute;
   inset: 0;
 }
+/* R's picture plays under the canvas, which keeps the pointer and keys. */
+.rbr-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  visibility: hidden;
+  background: #000;
+}
+.rbr-screen.r .rbr-video {
+  visibility: visible;
+}
+.rbr-screen.r .rbr-canvas {
+  opacity: 0;
+}
 .rbr-canvas {
+  position: relative;
   display: block;
   width: 100%;
   height: 100%;

@@ -22,6 +22,13 @@ const PLUGINS: &[&str] = &[
     "libgstnvcodec.so",           // nvh264enc
     "libgstva.so",                // vapostproc, vah264enc
     "libgstopus.so",              // opusenc
+    "libgstwebrtc.so",            // webrtcbin
+    "libgstnice.so",              // ICE (libnice)
+    "libgstdtls.so",              // DTLS
+    "libgstsrtp.so",              // SRTP
+    "libgstsctp.so",              // data channels
+    "libgstrtp.so",               // rtph264pay, rtpopuspay
+    "libgstrtpmanager.so",        // rtpbin, RTX
 ];
 
 /// Without these nothing can run: the full folder is kept instead.

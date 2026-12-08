@@ -20,6 +20,10 @@ export interface CursorMessage {
 export interface Picture {
   /** The canvas and the hidden text box that takes the keys. */
   element: HTMLElement;
+  /** R's picture and sound, under the canvas (which keeps the input). */
+  video: HTMLVideoElement;
+  /** Shows R's video instead of the canvas's frames. */
+  useVideo(on: boolean): void;
   /** A binary message from the server. */
   frame(buffer: ArrayBuffer): void;
   cursor(message: CursorMessage): void;
@@ -47,7 +51,11 @@ export function createPicture(send: Send, opts: { onDrawn: () => void; onCommand
   const keys = h("textarea", { class: "rbr-keys", ariaLabel: "Browser page", spellcheck: false, autocomplete: "off" }) as HTMLTextAreaElement;
   keys.setAttribute("autocapitalize", "off");
   keys.setAttribute("autocorrect", "off");
-  const element = h("div", { class: "rbr-screen" }, canvas, keys);
+  const video = h("video", { class: "rbr-video" }) as HTMLVideoElement;
+  video.autoplay = true;
+  video.playsInline = true;
+  video.disablePictureInPicture = true;
+  const element = h("div", { class: "rbr-screen" }, video, canvas, keys);
   const draw = canvas.getContext("2d", { alpha: false, desynchronized: true }) as CanvasRenderingContext2D | null;
   const mac = isMac(navigator.platform || navigator.userAgent);
 
@@ -279,6 +287,11 @@ export function createPicture(send: Send, opts: { onDrawn: () => void; onCommand
 
   return {
     element,
+    video,
+    useVideo(on: boolean) {
+      element.classList.toggle("r", on);
+      if (!on) askKey();
+    },
     frame,
     cursor,
     setScreen(width: number, height: number) {
@@ -300,6 +313,7 @@ export function createPicture(send: Send, opts: { onDrawn: () => void; onCommand
       destroyed = true;
       cancelAnimationFrame(moveFrame);
       closeDecoder();
+      video.srcObject = null;
     },
   };
 }

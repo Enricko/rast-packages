@@ -108,6 +108,51 @@ sends them (Cmd+C → Ctrl+C, …). Unknown codes are dropped.
 | `viewer` | `active` (bool): whether this window gets the video. |
 | `cursor` | `serial`, and the first time a shape is sent `width`, `height`, `xhot`, `yhot`, `rgba` (base64 of `width × height × 4` bytes, straight alpha; at most 128 × 128). A `cursor` with only `serial` names a shape sent before. |
 
+## WebRTC (R)
+
+A window that has `RTCPeerConnection` and is the shown viewer asks for R.
+The stream program offers H.264 video (NACK, PLI, FIR), Opus sound and an
+ordered data channel `input`. Its candidates are UDP host candidates on
+real interfaces only (LAN, Tailscale; no loopback, link-local or container
+bridges). The window answers over this socket. The window's candidates are
+never sent or added (nor `a=candidate` lines in its answer): the path forms
+from the window's own checks (peer-reflexive).
+
+GStreamer accepts any DTLS certificate, so the stream program checks the
+window's certificate itself. The answer must carry exactly one SHA-256
+`a=fingerprint` (the same on every line), and the certificate must match it.
+Until it does, no input from the channel is taken and `rtc.use` stays off.
+A mismatch ends R (`rtc.state failed`). When the channel opens, the window compares the
+round trip of R's candidate pair with the socket's (`ping`/`pong`). R is
+used only when it takes at most 80 % of the socket's time, as on a LAN or
+over Tailscale. Through the Tunnel alone, ICE finds no path and W stays.
+
+| `type` | Direction | Fields | Means |
+| --- | --- | --- | --- |
+| `rtc.start` | window → server | — | Make an offer (a new one replaces the old). Viewer only, not while paused. |
+| `rtc.offer` | server → window | `sdp` | The stream program's offer (at most 64 KiB). |
+| `rtc.answer` | window → server | `sdp` | The window's answer (at most 64 KiB, one per offer). |
+| `rtc.candidate` | server → window | `candidate`, `sdpMLineIndex` | One of the stream program's ICE candidates (at most 1 KiB). |
+| `rtc.state` | server → window | `state` | The ICE state: `new`, `checking`, `connected`, `completed`, `failed`, `disconnected`, `closed`. |
+| `rtc.channel` | server → window | `open` | The `input` channel opened or closed. |
+| `rtc.use` | window → server | `on` | Picture and sound go over R (`true`, starting with a key frame; refused with `rtc.state failed` before the certificate check passes), or back over this socket (`false`). |
+| `rtc.stop` | window → server | — | End R. |
+| `ping` | window → server | `t` | Answered at once with `pong {t}`. |
+
+While R is in use, input events go on the `input` channel as the socket's
+`input` messages (the stream program holds coordinates to the screen
+itself). Channel input is taken only while R is in use. The window's key
+frame requests (PLI, FIR) are taken at most every 0.5 s. Typed text, acks and everything else stay on the socket. The
+picture plays in a `<video>` under the canvas, which keeps the pointer and
+the keys, with `jitterBufferTarget` 0.
+
+R ends, and W takes over with a key frame, when:
+- the ICE connection fails or closes, or the channel closes;
+- no picture comes within 3 s of the switch;
+- the window is hidden, or another window becomes the viewer.
+
+A failed try is repeated after 30 s, three times at most.
+
 ## Stream socket (server ↔ stream program)
 
 `stream.sock` in the session's `stream/` folder (RAST waits for it; mode
@@ -132,6 +177,7 @@ Server → stream program (JSON):
 | `ack` | `seq`, `queued` (bytes the server still holds for the viewer) | A frame was decoded. |
 | `keyframe` | — | The next frame is a key frame. |
 | `input` | as the window's, coordinates already clamped | XTest event. |
+| `rtc.start`, `rtc.answer`, `rtc.use`, `rtc.stop` | as the window's, with only the known fields | R (see "WebRTC (R)"). `pause` ends R too. |
 
 Stream program → server (JSON):
 
@@ -140,6 +186,7 @@ Stream program → server (JSON):
 | `hello` | `version`, `width`, `height` (the X screen) | Sent once after the client is accepted. |
 | `cursor` | as the window's | The pointer's shape changed (XFixes), relayed to the viewer as is. |
 | `error` | `code`, `message` | The encoder or the capture failed; the program goes on with input. |
+| `rtc.offer`, `rtc.candidate`, `rtc.state`, `rtc.channel` | as the window's | R, relayed to the viewer only. |
 
 Flow control lives in the stream program: it holds frames before the
 encoder while too many are unacknowledged, and moves the bitrate (AIMD) by
@@ -159,6 +206,6 @@ Numbers only.
 
 ## Later
 
-R's audio track, `clipboard {text}` both ways, `rtc.*`,
+`clipboard {text}` both ways, TURN for R,
 `upload.*`, `download.*`, `chooser`, `dialog` and `dialog.answer` arrive
 with tasks 20 to 23.

@@ -129,7 +129,7 @@ installed on the server.
 
 ## The stream program (`bin/rast-browser-stream`)
 
-53 crates, built for `x86_64-unknown-linux-gnu`.
+57 crates, built for `x86_64-unknown-linux-gnu`.
 
 | Crate | Version | Licence | Source |
 | --- | --- | --- | --- |
@@ -155,9 +155,13 @@ installed on the server.
 | `gstreamer-app-sys` | 0.25.4 | MIT | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
 | `gstreamer-base` | 0.25.4 | MIT OR Apache-2.0 | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
 | `gstreamer-base-sys` | 0.25.4 | MIT | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
+| `gstreamer-sdp` | 0.25.3 | MIT OR Apache-2.0 | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
+| `gstreamer-sdp-sys` | 0.25.4 | MIT | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
 | `gstreamer-sys` | 0.25.4 | MIT | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
 | `gstreamer-video` | 0.25.4 | MIT OR Apache-2.0 | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
 | `gstreamer-video-sys` | 0.25.4 | MIT | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
+| `gstreamer-webrtc` | 0.25.4 | MIT OR Apache-2.0 | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
+| `gstreamer-webrtc-sys` | 0.25.4 | MIT | <https://gitlab.freedesktop.org/gstreamer/gstreamer-rs> |
 | `heck` | 0.5.0 | MIT OR Apache-2.0 | <https://github.com/withoutboats/heck> |
 | `itertools` | 0.15.0 | MIT OR Apache-2.0 | <https://github.com/rust-itertools/itertools> |
 | `itoa` | 1.0.19 | MIT OR Apache-2.0 | <https://github.com/dtolnay/itoa> |

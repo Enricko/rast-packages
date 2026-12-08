@@ -9,6 +9,7 @@ import { h } from "../../core/dom";
 import { iconEl } from "../../core/icons";
 import { audioSupported, createAudio, isAudioFrame } from "./audio";
 import { canDecode, createPicture } from "./picture";
+import { createRtc, type RtcLink, type RtcMessage } from "./rtc";
 import { endedText, initialState, parseServerMessage, reduce, retryDelay, rastStart, socketUrl, startMessage, tabLabel, type SessionState } from "./session";
 import type { WindowCommand } from "./video";
 
@@ -65,7 +66,12 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   const noticeText = h("span", { class: "rbr-notice-text" });
   const noticeClose = h("button", { class: "rbr-tab-close", type: "button", title: "Dismiss", ariaLabel: "Dismiss", onClick: () => closeNotice() }, iconEl("close", 12));
   const noticeBar = h("div", { class: "rbr-notice", role: "status", hidden: true }, noticeText, noticeClose);
-  const picture = createPicture((message) => send(message), {
+  // Input goes over R while the window uses it, else over the socket.
+  let rtc: RtcLink | null = null;
+  const picture = createPicture((message) => {
+    if (message.type === "input" && rtc?.input(message)) return;
+    send(message);
+  }, {
     onDrawn: () => {
       render();
       // The keys come to the page only when this window has them already:
@@ -79,9 +85,15 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   });
   const view = h("div", { class: "rbr-view" }, picture.element, stage);
   const root = h("div", { class: "app-rbr" }, tabStrip, toolbar, noticeBar, view);
+  rtc = createRtc((message) => send(message), picture.video, (on) => picture.useVideo(on));
+  /** Whether this window asked for R (it is the shown viewer). */
+  let rtcWanted = false;
   // Sound starts with the first click or key in the window.
   const audio = createAudio();
-  const unlockAudio = () => audio.unlock();
+  const unlockAudio = () => {
+    audio.unlock();
+    rtc?.unlock();
+  };
   root.addEventListener("pointerdown", unlockAudio, { capture: true });
   root.addEventListener("keydown", unlockAudio, { capture: true });
   ctx.root.replaceChildren(root);
@@ -116,6 +128,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   function onVisibility(): void {
     if (state.phase !== "running" || !state.viewer) return;
     send({ type: document.visibilityState === "hidden" ? "pause" : "resume" });
+    syncRtc();
   }
   document.addEventListener("visibilitychange", onVisibility);
 
@@ -148,6 +161,17 @@ export function mountBrowser(ctx: AppContext): AppInstance {
         }
         return;
       }
+      if (event.data.includes('"type":"rtc.') || event.data.includes('"type":"pong"')) {
+        try {
+          const raw = JSON.parse(event.data) as RtcMessage;
+          if (typeof raw.type === "string" && (raw.type.startsWith("rtc.") || raw.type === "pong")) {
+            rtc?.message(raw);
+            return;
+          }
+        } catch {
+          return;
+        }
+      }
       const message = parseServerMessage(event.data);
       if (!message) return;
       if (message.type === "error" && message.code === "no_session" && known) {
@@ -164,6 +188,9 @@ export function mountBrowser(ctx: AppContext): AppInstance {
       state = reduce(state, message);
       if (message.type === "error" && state.phase === "running") openNotice();
       if (message.type === "ready") {
+        // A new session: its WebRTC starts afresh.
+        rtc?.stop();
+        rtcWanted = false;
         known = message.sessionId;
         sessionStorage.setItem(SESSION_KEY, known);
         picture.reset();
@@ -179,6 +206,8 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     ws.addEventListener("close", () => {
       if (socket !== ws || disposed) return;
       socket = null;
+      rtc?.stop();
+      rtcWanted = false;
       picture.reset();
       if (state.phase === "ended") return;
       state = { ...state, phase: "connecting" };
@@ -218,7 +247,16 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   }
 
   // ------------------------------------------------------------- drawing
+  /** R runs while this window is the shown viewer of a running browser. */
+  function syncRtc(): void {
+    const want = state.phase === "running" && state.viewer && document.visibilityState !== "hidden" && socket?.readyState === WebSocket.OPEN;
+    if (want && !rtcWanted) rtc?.start();
+    if (!want && rtcWanted) rtc?.stop();
+    rtcWanted = want;
+  }
+
   function render(): void {
+    syncRtc();
     const running = state.phase === "running";
     backButton.disabled = !running || !state.canGoBack;
     forwardButton.disabled = !running || !state.canGoForward;
@@ -288,6 +326,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
       document.removeEventListener("visibilitychange", onVisibility);
       picture.destroy();
       audio.destroy();
+      rtc?.destroy();
       socket?.close();
       socket = null;
     },

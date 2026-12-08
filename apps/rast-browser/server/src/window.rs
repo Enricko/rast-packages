@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use crate::hub::{Hub, OpenError};
 use crate::live::{CmdError, Live};
 use crate::protocol::{Incoming, Outgoing, StartParams};
-use crate::video::{FRAME_QUEUE, ViewerSink};
+use crate::video::{FRAME_QUEUE, SDP_CAP, ViewerSink};
 
 /// Numbers the window connections of this process (the viewer's name in
 /// [`crate::video::Video`]).
@@ -167,6 +167,22 @@ impl Conn {
                     video.input(self.sink.id, &event);
                 }
             }
+            Incoming::Ping { t } => {
+                if t.is_finite() {
+                    self.say(Outgoing::Pong { t }).await;
+                }
+            }
+            rtc @ (Incoming::RtcStart
+            | Incoming::RtcAnswer { .. }
+            | Incoming::RtcUse { .. }
+            | Incoming::RtcStop) => {
+                if let (Some(video), Some(message)) = (
+                    self.live.as_ref().and_then(|l| l.video()),
+                    rtc_message(&rtc),
+                ) {
+                    video.rtc(self.sink.id, message);
+                }
+            }
             Incoming::Text { text } => {
                 let Some(live) = self.live.clone() else {
                     return;
@@ -303,6 +319,21 @@ impl Conn {
     }
 }
 
+/// A window's WebRTC message for the stream program, with only its known
+/// fields; `None` when a field is too long.
+fn rtc_message(message: &Incoming) -> Option<serde_json::Value> {
+    use serde_json::json;
+    match message {
+        Incoming::RtcStart => Some(json!({"type": "rtc.start"})),
+        Incoming::RtcAnswer { sdp } => {
+            (sdp.len() <= SDP_CAP).then(|| json!({"type": "rtc.answer", "sdp": sdp}))
+        }
+        Incoming::RtcUse { on } => Some(json!({"type": "rtc.use", "on": on})),
+        Incoming::RtcStop => Some(json!({"type": "rtc.stop"})),
+        _ => None,
+    }
+}
+
 /// One control command of the window.
 async fn run(live: &Live, command: Incoming) -> Result<(), CmdError> {
     match command {
@@ -324,6 +355,11 @@ async fn run(live: &Live, command: Incoming) -> Result<(), CmdError> {
         | Incoming::Pause
         | Incoming::Resume
         | Incoming::Input(_)
+        | Incoming::Ping { .. }
+        | Incoming::RtcStart
+        | Incoming::RtcAnswer { .. }
+        | Incoming::RtcUse { .. }
+        | Incoming::RtcStop
         | Incoming::Text { .. } => Ok(()),
     }
 }

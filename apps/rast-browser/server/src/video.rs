@@ -45,6 +45,19 @@ const CONTROL_RESERVE: usize = 64;
 const CURSOR_CACHE: usize = 64;
 /// Messages to the stream program waiting to be written.
 const OUT_QUEUE: usize = 1024;
+/// The longest SDP and ICE candidate passed either way.
+pub const SDP_CAP: usize = 64 * 1024;
+pub const CANDIDATE_CAP: usize = 1024;
+/// ICE states the stream program reports.
+const RTC_STATES: [&str; 7] = [
+    "new",
+    "checking",
+    "connected",
+    "completed",
+    "failed",
+    "disconnected",
+    "closed",
+];
 
 /// Where one window takes the video: its frames, its notes (`viewer`,
 /// `cursor`), and the bytes it still holds.
@@ -226,8 +239,11 @@ impl Video {
             send_cursor(&mut state, serial);
         }
         // Under the lock, so the old viewer's last input goes before it.
+        // A WebRTC connection belongs to one window: the new viewer makes
+        // its own. (A viewer that left paused the program, which ends it.)
         if replaced {
             self.send(release());
+            self.send(json!({"type": "rtc.stop"}));
         }
         self.send(json!({"type": "resume"}));
         self.send(json!({"type": "keyframe"}));
@@ -334,6 +350,22 @@ impl Video {
         drop(state);
     }
 
+    /// A WebRTC message of the viewer, built by the caller with only its
+    /// known fields. Dropped from other windows and while paused.
+    pub fn rtc(&self, id: u64, message: Value) {
+        let state = self.state.lock().unwrap();
+        if !state
+            .viewer
+            .as_ref()
+            .is_some_and(|v| v.sink.id == id && !v.paused)
+            || self.out.capacity() < CONTROL_RESERVE
+        {
+            return;
+        }
+        self.send(message);
+        drop(state);
+    }
+
     // ------------------------------------------------- from the program
 
     fn on_message(&self, kind: u8, payload: Vec<u8>) {
@@ -409,6 +441,14 @@ impl Video {
                     "the stream program is ready"
                 );
             }
+            Some("rtc.offer" | "rtc.candidate" | "rtc.state" | "rtc.channel") => {
+                if let Some(note) = rtc_note(&value) {
+                    let state = self.state.lock().unwrap();
+                    if let Some(viewer) = state.viewer.as_ref().filter(|v| !v.paused) {
+                        let _ = viewer.sink.notes.try_send(note);
+                    }
+                }
+            }
             Some("error") => {
                 let code = value["code"].as_str().unwrap_or("unknown");
                 let code: String = code
@@ -441,6 +481,39 @@ impl Video {
         }
         state.last_cursor = Some(cursor.serial);
         send_cursor(&mut state, cursor.serial);
+    }
+}
+
+/// A WebRTC note of the stream program as the window gets it; `None` when
+/// a field is missing, too long or unknown.
+fn rtc_note(value: &Value) -> Option<Outgoing> {
+    match value["type"].as_str()? {
+        "rtc.offer" => {
+            let sdp = value["sdp"].as_str().filter(|s| s.len() <= SDP_CAP)?;
+            Some(Outgoing::RtcOffer {
+                sdp: sdp.to_string(),
+            })
+        }
+        "rtc.candidate" => {
+            let candidate = value["candidate"]
+                .as_str()
+                .filter(|c| c.len() <= CANDIDATE_CAP)?;
+            let mline = u32::try_from(value["sdpMLineIndex"].as_u64()?).ok()?;
+            Some(Outgoing::RtcCandidate {
+                candidate: candidate.to_string(),
+                sdp_m_line_index: mline,
+            })
+        }
+        "rtc.state" => {
+            let state = value["state"].as_str()?;
+            RTC_STATES.contains(&state).then(|| Outgoing::RtcState {
+                state: state.to_string(),
+            })
+        }
+        "rtc.channel" => Some(Outgoing::RtcChannel {
+            open: value["open"].as_bool()?,
+        }),
+        _ => None,
     }
 }
 
@@ -663,11 +736,12 @@ mod tests {
         program.next().await;
         program.next().await;
         video.set_viewer(second.sink.clone());
-        // What the first window held down is let go.
+        // What the first window held down is let go, and its WebRTC ends.
         assert_eq!(
             program.next().await,
             json!({"type": "input", "kind": "release"})
         );
+        assert_eq!(program.next().await, json!({"type": "rtc.stop"}));
         program.next().await;
         program.next().await;
         assert!(matches!(
@@ -722,6 +796,7 @@ mod tests {
         video.input(2, &InputEvent::Move { x: 2.0, y: 2.0 });
         assert_eq!(program.next().await, json!({"type": "keyframe"}));
         assert_eq!(program.next().await["kind"], "release");
+        assert_eq!(program.next().await, json!({"type": "rtc.stop"}));
         assert_eq!(program.next().await, json!({"type": "resume"}));
         assert_eq!(program.next().await, json!({"type": "keyframe"}));
         assert_eq!(program.next().await["x"], 2);
@@ -838,6 +913,71 @@ mod tests {
         assert_eq!(sink.queued.load(Ordering::SeqCst), got.len());
         video.ack(1, 0);
         assert_eq!(program.next().await["type"], "ack");
+    }
+
+    #[tokio::test]
+    async fn webrtc_goes_between_the_viewer_and_the_program_only() {
+        let (video, mut program) = link("nvh264enc");
+        program.next().await; // config
+        let mut a = window(1);
+        let mut b = window(2);
+        video.set_viewer(a.sink.clone());
+        program.next().await; // resume
+        program.next().await; // keyframe
+        let _ = note_in(&mut a).await; // viewer
+        // Only the viewer's messages pass.
+        video.rtc(2, json!({"type": "rtc.start"}));
+        video.rtc(1, json!({"type": "rtc.start"}));
+        assert_eq!(program.next().await, json!({"type": "rtc.start"}));
+        // The program's offer and candidates reach the viewer as notes.
+        program
+            .note(json!({"type": "rtc.offer", "sdp": "v=0\r\n"}))
+            .await;
+        program
+            .note(json!({"type": "rtc.candidate", "candidate": "candidate:1 1 udp 1 100.64.0.1 5000 typ host", "sdpMLineIndex": 0}))
+            .await;
+        program
+            .note(json!({"type": "rtc.state", "state": "connected"}))
+            .await;
+        program
+            .note(json!({"type": "rtc.state", "state": "odd"}))
+            .await;
+        program
+            .note(json!({"type": "rtc.offer", "sdp": "x".repeat(SDP_CAP + 1)}))
+            .await;
+        program
+            .note(json!({"type": "rtc.channel", "open": true}))
+            .await;
+        assert!(
+            matches!(note_in(&mut a).await, Some(Outgoing::RtcOffer { sdp }) if sdp == "v=0\r\n")
+        );
+        assert!(matches!(
+            note_in(&mut a).await,
+            Some(Outgoing::RtcCandidate {
+                sdp_m_line_index: 0,
+                ..
+            })
+        ));
+        assert!(
+            matches!(note_in(&mut a).await, Some(Outgoing::RtcState { state }) if state == "connected")
+        );
+        assert!(matches!(
+            note_in(&mut a).await,
+            Some(Outgoing::RtcChannel { open: true })
+        ));
+        assert!(b.notes.try_recv().is_err());
+        // Another window takes the picture: the program ends R first.
+        video.set_viewer(b.sink.clone());
+        assert_eq!(program.next().await["kind"], "release");
+        assert_eq!(program.next().await, json!({"type": "rtc.stop"}));
+        assert_eq!(program.next().await, json!({"type": "resume"}));
+        // A paused viewer's WebRTC messages are dropped.
+        program.next().await; // keyframe
+        video.pause(2);
+        assert_eq!(program.next().await, json!({"type": "pause"}));
+        video.rtc(2, json!({"type": "rtc.start"}));
+        video.resume(b.sink.clone());
+        assert_eq!(program.next().await, json!({"type": "resume"}));
     }
 
     #[tokio::test]

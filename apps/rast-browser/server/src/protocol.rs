@@ -73,7 +73,22 @@ pub enum Incoming {
     /// The window is shown (and becomes the viewer).
     #[serde(rename = "resume")]
     Resume,
-    // TODO(tasks 20-23): `clipboard`, `rtc.*`, `upload.*` and
+    /// The viewer can take WebRTC (R): the stream program makes an offer.
+    #[serde(rename = "rtc.start")]
+    RtcStart,
+    /// The window's answer. Its own ICE candidates are never sent: the
+    /// path forms from its checks (PROTOCOL.md, "WebRTC (R)").
+    #[serde(rename = "rtc.answer")]
+    RtcAnswer { sdp: String },
+    /// Picture, sound and input over R (`on`), or back over this socket.
+    #[serde(rename = "rtc.use")]
+    RtcUse { on: bool },
+    #[serde(rename = "rtc.stop")]
+    RtcStop,
+    /// The window times this socket's round trip; `pong` answers at once.
+    #[serde(rename = "ping")]
+    Ping { t: f64 },
+    // TODO(tasks 22-23): `clipboard`, `upload.*` and
     // `dialog.answer`. Accepted and dropped until then, so a newer window
     // works with this server.
     #[serde(rename = "clipboard")]
@@ -101,6 +116,11 @@ impl Incoming {
             Self::Keyframe => "keyframe",
             Self::Pause => "pause",
             Self::Resume => "resume",
+            Self::RtcStart => "rtc.start",
+            Self::RtcAnswer { .. } => "rtc.answer",
+            Self::RtcUse { .. } => "rtc.use",
+            Self::RtcStop => "rtc.stop",
+            Self::Ping { .. } => "ping",
             Self::Later => "later",
         }
     }
@@ -327,6 +347,22 @@ pub enum Outgoing {
     /// by `serial` alone after.
     #[serde(rename = "cursor")]
     Cursor(Cursor),
+    /// WebRTC from the stream program, for the viewer only.
+    #[serde(rename = "rtc.offer")]
+    RtcOffer { sdp: String },
+    #[serde(rename = "rtc.candidate")]
+    RtcCandidate {
+        candidate: String,
+        sdp_m_line_index: u32,
+    },
+    /// The ICE connection's state.
+    #[serde(rename = "rtc.state")]
+    RtcState { state: String },
+    /// The `input` channel opened or closed.
+    #[serde(rename = "rtc.channel")]
+    RtcChannel { open: bool },
+    #[serde(rename = "pong")]
+    Pong { t: f64 },
 }
 
 /// A pointer shape from the stream program (`PROTOCOL.md`).
@@ -395,6 +431,43 @@ mod tests {
 
     fn parse(value: serde_json::Value) -> Result<Incoming, serde_json::Error> {
         serde_json::from_value(value)
+    }
+
+    #[test]
+    fn webrtc_messages_parse_and_serialize_with_the_browsers_names() {
+        assert_eq!(
+            parse(json!({"type": "rtc.start"})).unwrap(),
+            Incoming::RtcStart
+        );
+        assert!(
+            parse(json!({"type": "rtc.candidate", "candidate": "c", "sdpMLineIndex": 1})).is_err(),
+            "the window's candidates are not taken"
+        );
+        assert_eq!(
+            parse(json!({"type": "rtc.use", "on": true})).unwrap(),
+            Incoming::RtcUse { on: true }
+        );
+        assert!(parse(json!({"type": "rtc.answer"})).is_err());
+        assert_eq!(
+            parse(json!({"type": "ping", "t": 12.5})).unwrap(),
+            Incoming::Ping { t: 12.5 }
+        );
+        let out: serde_json::Value = serde_json::from_str(
+            &Outgoing::RtcCandidate {
+                candidate: "c".into(),
+                sdp_m_line_index: 0,
+            }
+            .text(),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            json!({"type": "rtc.candidate", "candidate": "c", "sdpMLineIndex": 0})
+        );
+        assert_eq!(
+            Outgoing::Pong { t: 1.0 }.text(),
+            r#"{"type":"pong","t":1.0}"#
+        );
     }
 
     #[test]

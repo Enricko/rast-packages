@@ -26,6 +26,7 @@ mod frame;
 mod input;
 mod keys;
 mod plugins;
+mod rtc;
 mod sps;
 mod stats;
 mod xconn;
@@ -103,6 +104,20 @@ fn main() {
     }
     // Before any thread: the environment changes here.
     plugins::narrow(&std::env::temp_dir());
+    // GStreamer, libnice and GLib print SDP and ICE candidates at debug
+    // levels: they stay out of every log (§5).
+    for var in [
+        "GST_DEBUG",
+        "GST_DEBUG_FILE",
+        "GST_TRACERS",
+        "GST_DEBUG_DUMP_DOT_DIR",
+        "NICE_DEBUG",
+        "G_MESSAGES_DEBUG",
+        "G_DEBUG",
+    ] {
+        // SAFETY: first thing in `main`, while no other thread runs.
+        unsafe { std::env::remove_var(var) };
+    }
     // The program's memory holds what X shows: closed to debuggers.
     // SAFETY: plain prctl and signal calls with valid arguments.
     unsafe {
