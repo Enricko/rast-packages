@@ -20,6 +20,16 @@
 //! Input is taken, and the picture may go over R, only after they match
 //! ([`Verdict::Trusted`]).
 //!
+//! webrtcbin runs its callbacks (data channel messages, promises, signals)
+//! on its own thread while holding its lock. A callback here therefore never
+//! calls back into webrtcbin (an action signal or a property): it would wait
+//! for itself forever. The certificate check runs on the `rtc-stats` thread
+//! and on the connection's reader (`Rtc::peer`). Callbacks only read the
+//! verdict.
+//!
+//! libnice's UPnP is turned off: it would ask the router to open our ports
+//! to the internet.
+//!
 //! The offer, the candidates and the answer travel over the window's checked
 //! WebSocket (through the server program), never in a log.
 
@@ -40,6 +50,8 @@ pub const CHANNEL_CAP: usize = 4096;
 pub const SDP_CAP: usize = 64 * 1024;
 /// How often the sender's statistics are read.
 const STATS_EVERY: Duration = Duration::from_secs(1);
+/// How often the certificate is looked at until it is known.
+const CHECK_EVERY: Duration = Duration::from_millis(100);
 /// What the browser needs when the payloader has seen no SPS yet.
 const H264_FMTP: &str =
     "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n";
@@ -428,6 +440,22 @@ impl Rtc {
         }
         ice.set_property("ice-tcp", false);
 
+        // libnice maps each candidate's port on the router (UPnP) unless told
+        // not to. Its agent shows on the nicesrc/nicesink webrtcbin adds,
+        // before gathering. Our candidates go out only once it is off.
+        let upnp_off = Arc::new(AtomicBool::new(false));
+        {
+            let upnp_off = upnp_off.clone();
+            pipeline.connect_deep_element_added(move |_, _, element| {
+                if let Some(agent) = object_property(element.upcast_ref(), "agent")
+                    && agent.has_property_with_type("upnp", bool::static_type())
+                {
+                    agent.set_property("upnp", false);
+                    upnp_off.store(!agent.property::<bool>("upnp"), Ordering::SeqCst);
+                }
+            });
+        }
+
         // PLI and FIR come up from the payloader as a key unit request.
         if let Some(pad) = vsrc.static_pad("src") {
             let events = events.clone();
@@ -445,10 +473,12 @@ impl Rtc {
         {
             let events = events.clone();
             let offered = offered_addresses();
+            let upnp_off = upnp_off.clone();
             webrtc.connect("on-ice-candidate", false, move |values| {
                 let mline = values.get(1).and_then(|v| v.get::<u32>().ok());
                 let candidate = values.get(2).and_then(|v| v.get::<String>().ok());
                 if let (Some(mline), Some(candidate)) = (mline, candidate)
+                    && upnp_off.load(Ordering::SeqCst)
                     && offered_candidate(&candidate, &offered)
                 {
                     events(Event::Candidate { mline, candidate });
@@ -504,16 +534,13 @@ impl Rtc {
         {
             let events = events.clone();
             let check = check.clone();
-            let element = webrtc.downgrade();
             channel.connect_on_message_string(move |_, text| {
                 let Some(text) = text.filter(|t| t.len() <= CHANNEL_CAP) else {
                     return;
                 };
                 // Nothing from a peer whose certificate is not the answer's.
-                let Some(element) = element.upgrade() else {
-                    return;
-                };
-                match check.check(&element) {
+                // On webrtcbin's thread: only the verdict found elsewhere.
+                match check.verdict() {
                     Verdict::Trusted => {}
                     Verdict::Refused => {
                         check.refuse(&events);
@@ -545,6 +572,7 @@ impl Rtc {
 
         let offer_events = events.clone();
         let element = webrtc.clone();
+        let offer_upnp_off = upnp_off.clone();
         let promise = gst::Promise::with_change_func(move |reply| {
             let offer = reply
                 .ok()
@@ -567,6 +595,12 @@ impl Rtc {
                 gst_webrtc::WebRTCSDPType::Offer,
                 message,
             );
+            // Gathering starts with the local description: never with UPnP
+            // still on (a GStreamer that hides the agent ends R here).
+            if !offer_upnp_off.load(Ordering::SeqCst) {
+                offer_events(Event::State("failed"));
+                return;
+            }
             element.emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
             offer_events(Event::Offer(text));
         });
@@ -578,14 +612,19 @@ impl Rtc {
         rtc.stats = std::thread::Builder::new()
             .name("rtc-stats".into())
             .spawn(move || {
+                let mut last_stats = std::time::Instant::now();
                 while !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(STATS_EVERY);
+                    std::thread::sleep(CHECK_EVERY);
                     let Some(element) = element.upgrade() else {
                         break;
                     };
                     if check.check(&element) == Verdict::Refused {
                         check.refuse(&events);
                     }
+                    if last_stats.elapsed() < STATS_EVERY {
+                        continue;
+                    }
+                    last_stats = std::time::Instant::now();
                     let events = events.clone();
                     let promise = gst::Promise::with_change_func(move |reply| {
                         if let Ok(Some(stats)) = reply {
@@ -827,8 +866,14 @@ FYYSFMfyG7ZsAiBlOqU8J66Hjn43Eg9zJVtxm+E+6AhvfDCKGZRBVCdzPQ==
         };
         let events_log = log.clone();
         let out_dir = dir.clone();
+        let inputs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = inputs.clone();
         let rtc = Arc::new(
             Rtc::start(Arc::new(move |event| match event {
+                Event::Input(_) => {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    write(&events_log, format!("{event:?}"));
+                }
                 Event::Offer(sdp) => std::fs::write(out_dir.join("offer.sdp"), sdp).unwrap(),
                 Event::Candidate { mline, candidate } => {
                     let mut f = std::fs::OpenOptions::new()
@@ -880,6 +925,8 @@ FYYSFMfyG7ZsAiBlOqU8J66Hjn43Eg9zJVtxm+E+6AhvfDCKGZRBVCdzPQ==
         let mut opus = crate::audio::Opus::start(move |p| to_rtc.push_audio(p)).unwrap();
         let mut answered = false;
         let mut used = false;
+        let mut verdict_seen = None;
+        let mangled = std::env::var_os("RTC_E2E_MANGLE").is_some();
         let start = std::time::Instant::now();
         let mut next_audio = std::time::Instant::now();
         let mut phase = 0.0f64;
@@ -887,7 +934,7 @@ FYYSFMfyG7ZsAiBlOqU8J66Hjn43Eg9zJVtxm+E+6AhvfDCKGZRBVCdzPQ==
             if !answered && let Ok(mut sdp) = std::fs::read_to_string(dir.join("answer.sdp")) {
                 // RTC_E2E_MANGLE=1: an answer whose fingerprint is not the
                 // window's certificate must end in PeerRefused, no Input.
-                if std::env::var_os("RTC_E2E_MANGLE").is_some() {
+                if mangled {
                     // The same wrong value on every line (one certificate).
                     let starts: Vec<usize> = sdp
                         .match_indices("a=fingerprint:sha-256 ")
@@ -906,9 +953,26 @@ FYYSFMfyG7ZsAiBlOqU8J66Hjn43Eg9zJVtxm+E+6AhvfDCKGZRBVCdzPQ==
                 answered = true;
                 write(&log, "answered".to_string());
             }
-            if answered && !used && rtc.peer() == Verdict::Trusted {
+            // As in production, the channel's input comes before anyone
+            // asks for the verdict. Then the reader asks, as `rtc.use` does:
+            // it must answer (webrtcbin's lock is not held for ever).
+            if answered && !used && start.elapsed() > Duration::from_secs(12) {
                 used = true;
-                write(&log, "peer trusted".to_string());
+                let (tx, rx) = std::sync::mpsc::channel();
+                let asking = rtc.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(asking.peer());
+                });
+                match rx.recv_timeout(Duration::from_secs(3)) {
+                    Ok(verdict) => {
+                        write(&log, format!("peer: {verdict:?}"));
+                        verdict_seen = Some(verdict);
+                    }
+                    Err(_) => {
+                        write(&log, "peer() BLOCKED".to_string());
+                        panic!("peer() blocked: webrtcbin's lock is held");
+                    }
+                }
             }
             if std::time::Instant::now() >= next_audio {
                 next_audio += Duration::from_millis(20);
@@ -926,6 +990,15 @@ FYYSFMfyG7ZsAiBlOqU8J66Hjn43Eg9zJVtxm+E+6AhvfDCKGZRBVCdzPQ==
         opus.stop();
         let _ = video.set_state(gst::State::Null);
         write(&log, "done".to_string());
+        assert!(answered, "Chrome gave no answer (run scripts/rtc-e2e.py)");
+        let inputs = inputs.load(Ordering::SeqCst);
+        if mangled {
+            assert_eq!(verdict_seen, Some(Verdict::Refused));
+            assert_eq!(inputs, 0, "input from a peer that is not the answer's");
+        } else {
+            assert_eq!(verdict_seen, Some(Verdict::Trusted));
+            assert!(inputs > 0, "no input over the channel");
+        }
     }
 
     #[test]

@@ -20,6 +20,18 @@
   - Checked against Chrome 158 with the narrowed plugin set:
     - the picture decodes, and sound and input arrive;
     - an answer with a wrong fingerprint ends with no input taken.
+- preview.10 fixes:
+  - The first input over R no longer stalls the stream program.
+    - The certificate check ran inside webrtcbin's own callback, which
+      waits on its own lock. It now runs on the stats thread and the
+      reader. Callbacks only read the verdict.
+    - The window sends input over R only once R's picture shows.
+    - The hand-run check now sends input before the verdict exists, and
+      asks for the verdict from another thread.
+  - libnice's UPnP is turned off before any candidate goes out, so the
+    router is never asked to open ports.
+  - A closed window ends its socket, sound and WebRTC. RAST calls
+    `onDispose`, not the instance `mount` gives back.
 - Sound (W): the window asks for sound when its browser has WebCodecs'
   `AudioDecoder`; the session's PulseAudio pipe is encoded to Opus (48 kHz
   stereo, 96 kbit/s, 20 ms) while the window watches and played through Web

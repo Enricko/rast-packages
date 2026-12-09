@@ -3,7 +3,9 @@
 // the `input` channel opens, the round trips of both paths are compared
 // and R is used when it is quicker (LAN, Tailscale). The picture then
 // plays in a <video> under the canvas (the canvas keeps the pointer and the
-// keys), and input goes over the channel. Any failure goes back to the
+// keys). Input follows onto the channel once R's first picture shows. That
+// picture means the stream program took `rtc.use`; before it, channel input
+// would be dropped. Any failure goes back to the
 // WebSocket (W); a later try follows.
 
 type Send = (message: Record<string, unknown>) => void;
@@ -88,6 +90,8 @@ export function createRtc(send: Send, video: HTMLVideoElement, onActive: (active
   let pc: RTCPeerConnection | null = null;
   let channel: RTCDataChannel | null = null;
   let active = false;
+  /** R's picture shows: the stream program took `rtc.use`. */
+  let flowing = false;
   let running = false;
   let tries = 0;
   let retryTimer = 0;
@@ -104,6 +108,7 @@ export function createRtc(send: Send, video: HTMLVideoElement, onActive: (active
 
   function close(): void {
     window.clearTimeout(giveUpTimer);
+    flowing = false;
     if (active) {
       active = false;
       onActive(false);
@@ -156,6 +161,10 @@ export function createRtc(send: Send, video: HTMLVideoElement, onActive: (active
           let seen = false;
           const mark = () => {
             seen = true;
+            // Frames come over R only after the stream program took
+            // `rtc.use` (and checked this window's certificate): input
+            // follows the picture onto the channel from here.
+            flowing = active;
           };
           const v = video as HTMLVideoElement & { requestVideoFrameCallback?: (cb: () => void) => number };
           if (typeof v.requestVideoFrameCallback === "function") v.requestVideoFrameCallback(mark);
@@ -268,7 +277,7 @@ export function createRtc(send: Send, video: HTMLVideoElement, onActive: (active
       }
     },
     input(event) {
-      if (!active || !channel || channel.readyState !== "open") return false;
+      if (!active || !flowing || !channel || channel.readyState !== "open") return false;
       try {
         channel.send(JSON.stringify(event));
         return true;

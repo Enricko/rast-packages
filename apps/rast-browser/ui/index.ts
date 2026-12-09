@@ -318,17 +318,21 @@ export function mountBrowser(ctx: AppContext): AppInstance {
 
   render();
   connect();
-  return {
-    destroy() {
-      disposed = true;
-      window.clearTimeout(retryTimer);
-      window.clearTimeout(noticeTimer);
-      document.removeEventListener("visibilitychange", onVisibility);
-      picture.destroy();
-      audio.destroy();
-      rtc?.destroy();
-      socket?.close();
-      socket = null;
-    },
-  };
+  function destroy(): void {
+    if (disposed) return;
+    disposed = true;
+    window.clearTimeout(retryTimer);
+    window.clearTimeout(noticeTimer);
+    document.removeEventListener("visibilitychange", onVisibility);
+    picture.destroy();
+    audio.destroy();
+    rtc?.destroy();
+    socket?.close();
+    socket = null;
+  }
+  // RAST ends a window through `onDispose` (what `mount` gives back is not
+  // kept): its socket, sound and WebRTC end with it.
+  ctx.onDispose(destroy);
+  if (ctx.window.isClosed()) destroy();
+  return { destroy };
 }

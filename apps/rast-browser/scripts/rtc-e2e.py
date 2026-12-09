@@ -64,7 +64,11 @@ answer = js("""(async () => {
   pc.onconnectionstatechange = () => window.events.push("pc " + pc.connectionState);
   pc.ondatachannel = (e) => { window.events.push("channel " + e.channel.label);
     e.channel.onopen = () => { window.events.push("channel open");
-      e.channel.send(JSON.stringify({type: "input", kind: "move", x: 12, y: 34})); }; };
+      // At once and then on, as a moving pointer does.
+      let n = 0;
+      const tick = () => { if (e.channel.readyState !== "open") return;
+        e.channel.send(JSON.stringify({type: "input", kind: "move", x: 12 + (n++ %% 50), y: 34})); setTimeout(tick, 200); };
+      tick(); }; };
   await pc.setRemoteDescription({type: "offer", sdp: %s});
   const a = await pc.createAnswer(); await pc.setLocalDescription(a); return a.sdp;
 })()""" % json.dumps(offer), s)

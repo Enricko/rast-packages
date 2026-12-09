@@ -140,8 +140,9 @@ over Tailscale. Through the Tunnel alone, ICE finds no path and W stays.
 | `ping` | window → server | `t` | Answered at once with `pong {t}`. |
 
 While R is in use, input events go on the `input` channel as the socket's
-`input` messages (the stream program holds coordinates to the screen
-itself). Channel input is taken only while R is in use. The window's key
+`input` messages, from the first picture R shows (before it, the stream
+program has not taken `rtc.use` yet and drops channel input). The stream
+program holds coordinates to the screen itself. Channel input is taken only while R is in use. The window's key
 frame requests (PLI, FIR) are taken at most every 0.5 s. Typed text, acks and everything else stay on the socket. The
 picture plays in a `<video>` under the canvas, which keeps the pointer and
 the keys, with `jitterBufferTarget` 0.
