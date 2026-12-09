@@ -10,6 +10,7 @@ import { iconEl } from "../../core/icons";
 import { audioSupported, createAudio, isAudioFrame } from "./audio";
 import { canDecode, createPicture } from "./picture";
 import { createRtc, type RtcLink, type RtcMessage } from "./rtc";
+import { createClipboardWriter, GESTURE_MS, pasteMessage } from "./clipboard";
 import { endedText, initialState, parseServerMessage, reduce, retryDelay, rastStart, socketUrl, startMessage, tabLabel, type SessionState } from "./session";
 import type { WindowCommand } from "./video";
 
@@ -68,10 +69,27 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   const noticeBar = h("div", { class: "rbr-notice", role: "status", hidden: true }, noticeText, noticeClose);
   // Input goes over R while the window uses it, else over the socket.
   let rtc: RtcLink | null = null;
+  // The page's copied text goes to the device's clipboard, right after the
+  // person's own click or key here (or on the next one).
+  let lastGesture = -Infinity;
+  const copier = createClipboardWriter(navigator.clipboard?.writeText ? (text) => navigator.clipboard.writeText(text) : null, () => {
+    const activation = (navigator as Navigator & { userActivation?: { isActive: boolean } }).userActivation;
+    return performance.now() - lastGesture < GESTURE_MS && activation?.isActive !== false;
+  });
   const picture = createPicture((message) => {
     if (message.type === "input" && rtc?.input(message)) return;
     send(message);
   }, {
+    onPaste: (text) => {
+      const message = pasteMessage(text);
+      if (message) {
+        send(message);
+        return;
+      }
+      state = { ...state, notice: "The copied text is too long to paste here (over 1 MB).", noticeCode: "clipboard_too_long" };
+      openNotice();
+      render();
+    },
     onDrawn: () => {
       render();
       // The keys come to the page only when this window has them already:
@@ -91,8 +109,10 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   // Sound starts with the first click or key in the window.
   const audio = createAudio();
   const unlockAudio = () => {
+    lastGesture = performance.now();
     audio.unlock();
     rtc?.unlock();
+    copier.gesture();
   };
   root.addEventListener("pointerdown", unlockAudio, { capture: true });
   root.addEventListener("keydown", unlockAudio, { capture: true });
@@ -183,6 +203,10 @@ export function mountBrowser(ctx: AppContext): AppInstance {
       }
       if (message.type === "cursor") {
         picture.cursor(message);
+        return;
+      }
+      if (message.type === "clipboard") {
+        copier.write(message.text);
         return;
       }
       state = reduce(state, message);

@@ -88,11 +88,15 @@ pub enum Incoming {
     /// The window times this socket's round trip; `pong` answers at once.
     #[serde(rename = "ping")]
     Ping { t: f64 },
-    // TODO(tasks 22-23): `clipboard`, `upload.*` and
-    // `dialog.answer`. Accepted and dropped until then, so a newer window
-    // works with this server.
+    /// The device's text for the page's clipboard (at most
+    /// [`CLIPBOARD_CAP`] bytes); `paste` types Ctrl+V after it.
     #[serde(rename = "clipboard")]
-    Later,
+    Clipboard {
+        text: String,
+        #[serde(default)]
+        paste: bool,
+    },
+    // TODO(task 23): `upload.*` and `dialog.answer`.
 }
 
 impl Incoming {
@@ -121,7 +125,7 @@ impl Incoming {
             Self::RtcUse { .. } => "rtc.use",
             Self::RtcStop => "rtc.stop",
             Self::Ping { .. } => "ping",
-            Self::Later => "later",
+            Self::Clipboard { .. } => "clipboard",
         }
     }
 }
@@ -159,6 +163,9 @@ pub enum InputEvent {
 const WHEEL_CAP: f64 = 10_000.0;
 /// The most text one `text` message types.
 pub const TEXT_CAP: usize = 4096;
+/// The longest clipboard text either way (bytes of UTF-8; RAST's socket
+/// takes at most 1 MiB from the window, so the window keeps a little under).
+pub const CLIPBOARD_CAP: usize = 1024 * 1024;
 
 impl InputEvent {
     /// The event as the stream program takes it (`PROTOCOL.md`, "Stream
@@ -363,6 +370,9 @@ pub enum Outgoing {
     RtcChannel { open: bool },
     #[serde(rename = "pong")]
     Pong { t: f64 },
+    /// Text the page copied, for the device's clipboard.
+    #[serde(rename = "clipboard")]
+    Clipboard { text: String },
 }
 
 /// A pointer shape from the stream program (`PROTOCOL.md`).
@@ -552,11 +562,21 @@ mod tests {
             parse(json!({"type": "input", "kind": "release"})).unwrap(),
             Incoming::Input(InputEvent::Release)
         );
-        // Later messages are taken and dropped.
         assert_eq!(
             parse(json!({"type": "clipboard", "text": "x"})).unwrap(),
-            Incoming::Later
+            Incoming::Clipboard {
+                text: "x".into(),
+                paste: false
+            }
         );
+        assert_eq!(
+            parse(json!({"type": "clipboard", "text": "é", "paste": true})).unwrap(),
+            Incoming::Clipboard {
+                text: "é".into(),
+                paste: true
+            }
+        );
+        assert!(parse(json!({"type": "clipboard"})).is_err());
         // Odd input is refused.
         assert!(parse(json!({"type": "input", "kind": "teleport"})).is_err());
         assert!(parse(json!({"type": "input", "kind": "key", "code": "KeyA"})).is_err());

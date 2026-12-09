@@ -201,6 +201,33 @@ impl Translator {
         ops
     }
 
+    /// Ctrl+V for a paste. Control is pressed and let go here unless a
+    /// Control key is already held (a PC's Ctrl+V; a Mac's Cmd+V sends no
+    /// key). Other held keys stay: Shift gives Ctrl+Shift+V.
+    pub fn paste(&mut self, now_ms: f64) -> Vec<Op> {
+        let held = ["ControlLeft", "ControlRight"]
+            .iter()
+            .filter_map(|code| keys::keycode(code))
+            .any(|keycode| self.keys.contains(&keycode));
+        let key = |code: &str, down: bool| InputEvent::Key {
+            code: code.to_string(),
+            down,
+        };
+        let mut events = Vec::new();
+        if !held {
+            events.push(key("ControlLeft", true));
+        }
+        events.push(key("KeyV", true));
+        events.push(key("KeyV", false));
+        if !held {
+            events.push(key("ControlLeft", false));
+        }
+        events
+            .iter()
+            .flat_map(|event| self.translate(event, now_ms))
+            .collect()
+    }
+
     /// Lets go of every key and button held.
     pub fn release_all(&mut self) -> Vec<Op> {
         self.wheel_x.clear();
@@ -238,6 +265,36 @@ mod tests {
 
     fn translator() -> Translator {
         Translator::new(1280, 720)
+    }
+
+    #[test]
+    fn a_paste_presses_control_only_when_none_is_held() {
+        let (ctrl, v) = (
+            keys::keycode("ControlLeft").unwrap(),
+            keys::keycode("KeyV").unwrap(),
+        );
+        let key = |keycode, press| Op::Key { keycode, press };
+        let mut t = translator();
+        assert_eq!(
+            t.paste(0.0),
+            vec![
+                key(ctrl, true),
+                key(v, true),
+                key(v, false),
+                key(ctrl, false)
+            ]
+        );
+        assert_eq!(t.held(), (0, 0));
+        // A PC's Ctrl+V: Control is already down and stays down.
+        t.translate(
+            &InputEvent::Key {
+                code: "ControlLeft".into(),
+                down: true,
+            },
+            0.0,
+        );
+        assert_eq!(t.paste(0.0), vec![key(v, true), key(v, false)]);
+        assert_eq!(t.held(), (1, 0));
     }
 
     fn ev(value: serde_json::Value) -> InputEvent {

@@ -154,6 +154,27 @@ R ends, and W takes over with a key frame, when:
 
 A failed try is repeated after 30 s, three times at most.
 
+## Clipboard
+
+Plain text both ways, from and to the shown viewer only, never logged.
+
+| `type` | Direction | Fields | Means |
+| --- | --- | --- | --- |
+| `clipboard` | window → server | `text` (at most 1 MiB of UTF-8; the whole message stays under RAST's 1 MiB limit), `paste` (default `false`) | The device's text. The stream program owns X's `CLIPBOARD` with it and, with `paste`, types Ctrl+V (pressing Control only when no Control key is held). |
+| `clipboard` | server → window | `text` (at most 1 MiB) | The page copied this text. The window writes it to the device's clipboard at once only within 5 s of the person's click or key in the window; otherwise, or when the browser refuses or asks first, on the next click or key there. A text that waits over 60 s is dropped. |
+
+Paste starts from the device's shortcut: Cmd+V on a Mac, and Ctrl+V or
+Shift+Insert elsewhere. The window lets the browser fire its own `paste`
+event on the hidden text box. The device's text comes from that event, so
+no clipboard permission is asked for. Copy needs nothing from the window:
+the page's Ctrl+C (Cmd+C on a Mac) reaches Chrome as usual, and the stream
+program sees the new `CLIPBOARD` owner (XFixes).
+
+The stream program answers `TARGETS`, `UTF8_STRING`, `TEXT` and
+`text/plain;charset=utf-8` for its own text. It reads the page's text as
+`UTF8_STRING` in one piece and passes over an `INCR` transfer, which Chrome
+uses only far above 1 MiB.
+
 ## Stream socket (server ↔ stream program)
 
 `stream.sock` in the session's `stream/` folder (RAST waits for it; mode
@@ -179,6 +200,7 @@ Server → stream program (JSON):
 | `keyframe` | — | The next frame is a key frame. |
 | `input` | as the window's, coordinates already clamped | XTest event. |
 | `rtc.start`, `rtc.answer`, `rtc.use`, `rtc.stop` | as the window's, with only the known fields | R (see "WebRTC (R)"). `pause` ends R too. |
+| `clipboard` | `text`, `paste` | The viewer's text (see "Clipboard"). |
 
 Stream program → server (JSON):
 
@@ -188,6 +210,7 @@ Stream program → server (JSON):
 | `cursor` | as the window's | The pointer's shape changed (XFixes), relayed to the viewer as is. |
 | `error` | `code`, `message` | The encoder or the capture failed; the program goes on with input. |
 | `rtc.offer`, `rtc.candidate`, `rtc.state`, `rtc.channel` | as the window's | R, relayed to the viewer only. |
+| `clipboard` | `text` | The page copied text, relayed to the shown viewer only. |
 
 Flow control lives in the stream program: it holds frames before the
 encoder while too many are unacknowledged, and moves the bitrate (AIMD) by
@@ -207,6 +230,5 @@ Numbers only.
 
 ## Later
 
-`clipboard {text}` both ways, TURN for R,
-`upload.*`, `download.*`, `chooser`, `dialog` and `dialog.answer` arrive
-with tasks 20 to 23.
+TURN for R, `upload.*`, `download.*`, `chooser`, `dialog` and
+`dialog.answer` arrive with task 23 and phase 5.

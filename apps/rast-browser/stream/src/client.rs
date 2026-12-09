@@ -10,6 +10,7 @@
 //! the other way round.
 
 use crate::audio::Tap;
+use crate::clipboard::{self, Clipboard};
 use crate::config::{self, Config, Element, SessionFile};
 use crate::encoder::{self, Encoder};
 use crate::flow::{Flow, RateCtl, TICK};
@@ -116,6 +117,8 @@ struct Shared {
     /// any call into it, and never dropped from one of its callbacks.
     rtc: Mutex<Option<Arc<Rtc>>>,
     input_errors: AtomicU32,
+    /// This connection's clipboard once its X connection is up.
+    clipboard: Mutex<Option<Arc<Clipboard>>>,
     writer: Mutex<UnixStream>,
     core: Mutex<Core>,
     wake: Condvar,
@@ -428,6 +431,37 @@ fn events_thread(shared: Arc<Shared>) {
         && !lock(&shared.core).closed
     {
         shared.send_error("capture", &format!("the screen watcher stopped: {e}"));
+    }
+}
+
+/// The clipboard's X connection: answers for the window's text and passes
+/// what the page copies to the window (`clipboard {text}`).
+fn clipboard_thread(shared: Arc<Shared>) {
+    let started =
+        XSock::connect(&shared.env.x11_dir, shared.env.session.browser_uid).and_then(|sock| {
+            let closer = sock.closer()?;
+            Ok((Clipboard::new(sock)?, closer))
+        });
+    let clipboard = match started {
+        Ok((clipboard, closer)) => {
+            shared.add_closer(closer);
+            Arc::new(clipboard)
+        }
+        Err(e) => {
+            log(&format!("the clipboard is unavailable: {e}"));
+            return;
+        }
+    };
+    *lock(&shared.clipboard) = Some(clipboard.clone());
+    let copied = shared.clone();
+    let result = clipboard.watch(&mut |text| {
+        copied.send_json(&json!({"type": "clipboard", "text": text}));
+    });
+    *lock(&shared.clipboard) = None;
+    if let Err(e) = result
+        && !lock(&shared.core).closed
+    {
+        log(&format!("the clipboard stopped: {e}"));
     }
 }
 
@@ -781,6 +815,29 @@ fn on_message(
             }
         }
         Some("rtc.stop") => shared.stop_rtc(),
+        Some("clipboard") => {
+            // The device's text, for a paste when `paste` is set. Never logged.
+            let Some(text) = value
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty() && t.len() <= clipboard::CAP)
+            else {
+                return;
+            };
+            let paste = value.get("paste").and_then(Value::as_bool) == Some(true);
+            let Some(clipboard) = lock(&shared.clipboard).clone() else {
+                return;
+            };
+            match clipboard.own(text) {
+                Ok(()) if paste => {
+                    if let Err(e) = lock(&shared.env.input).paste(mono_ms()) {
+                        log(&format!("the paste keys failed: {e}"));
+                    }
+                }
+                Ok(()) => {}
+                Err(e) => log(&format!("the clipboard was not taken: {e}")),
+            }
+        }
         Some("ack") => {
             let seq = value
                 .get("seq")
@@ -822,6 +879,7 @@ pub fn serve(env: Arc<Env>, stream: UnixStream) {
         env: env.clone(),
         rtc: Mutex::new(None),
         input_errors: AtomicU32::new(0),
+        clipboard: Mutex::new(None),
         writer: Mutex::new(writer),
         core: Mutex::new(Core {
             closed: false,
@@ -854,6 +912,13 @@ pub fn serve(env: Arc<Env>, stream: UnixStream) {
             .spawn(move || events_thread(shared))
             .ok()
     };
+    let clipboard = {
+        let shared = shared.clone();
+        std::thread::Builder::new()
+            .name("clipboard".into())
+            .spawn(move || clipboard_thread(shared))
+            .ok()
+    };
     let mut capture = None;
     let mut framer = Framer::new();
     let mut reader = stream;
@@ -881,7 +946,7 @@ pub fn serve(env: Arc<Env>, stream: UnixStream) {
     }
     shared.close();
     shared.stop_rtc();
-    for handle in [events, capture].into_iter().flatten() {
+    for handle in [events, clipboard, capture].into_iter().flatten() {
         let _ = handle.join();
     }
     // Keys and buttons the window held are let go.

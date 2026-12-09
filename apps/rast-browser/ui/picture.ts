@@ -4,7 +4,7 @@
 // screen's pixels and key codes.
 
 import { h } from "../../core/dom";
-import { codecFromAnnexB, cursorPixels, fitRect, isMac, keyDown, keyUp, parseFrame, serverButton, toScreen, wheelPixels, type WindowCommand } from "./video";
+import { codecFromAnnexB, cursorPixels, fitRect, isMac, isPaste, keyDown, keyUp, parseFrame, serverButton, toScreen, wheelPixels, type WindowCommand } from "./video";
 
 type Send = (message: Record<string, unknown>) => void;
 
@@ -42,7 +42,7 @@ export function canDecode(): boolean {
   return typeof VideoDecoder === "function" && typeof EncodedVideoChunk === "function";
 }
 
-export function createPicture(send: Send, opts: { onDrawn: () => void; onCommand: (command: WindowCommand) => void }): Picture {
+export function createPicture(send: Send, opts: { onDrawn: () => void; onCommand: (command: WindowCommand) => void; onPaste: (text: string) => void }): Picture {
   const canvas = h("canvas", { class: "rbr-canvas", tabIndex: -1 }) as HTMLCanvasElement;
   canvas.width = 1;
   canvas.height = 1;
@@ -239,6 +239,9 @@ export function createPicture(send: Send, opts: { onDrawn: () => void; onCommand
   keys.addEventListener("keydown", (e) => {
     // An input method is composing: its text arrives when it ends.
     if (e.isComposing || e.key === "Process" || e.key === "Dead" || e.keyCode === 229) return;
+    // The paste shortcut goes on to the browser: its `paste` event below
+    // brings the device's text (no key reaches the page from here).
+    if (isPaste(e, mac)) return;
     const action = keyDown(e, mac, down.has("AltLeft") || down.has("AltRight"));
     e.preventDefault();
     if (action.command) {
@@ -267,6 +270,11 @@ export function createPicture(send: Send, opts: { onDrawn: () => void; onCommand
     const chars = Array.from(text).filter((c) => c >= " " && c !== "\u007f");
     for (let i = 0; i < chars.length; i += 1000) send({ type: "text", text: chars.slice(i, i + 1000).join("") });
   };
+  keys.addEventListener("paste", (e) => {
+    e.preventDefault();
+    const text = e.clipboardData?.getData("text/plain") ?? "";
+    if (text) opts.onPaste(text);
+  });
   keys.addEventListener("compositionend", (e) => {
     if (e.data) sendText(e.data);
     keys.value = "";

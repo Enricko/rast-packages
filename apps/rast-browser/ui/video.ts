@@ -183,6 +183,14 @@ export function keyDown(e: KeyLike, mac: boolean, altHeld: boolean): KeyAction {
   return { events: [{ code: e.code, down: true }], chord: false };
 }
 
+/** The paste shortcut (Cmd+V on a Mac, Ctrl+V or Shift+Insert elsewhere):
+ * the browser's own `paste` event brings the device's text. */
+export function isPaste(e: KeyLike, mac: boolean): boolean {
+  if (e.altKey) return false;
+  if (e.code === "KeyV") return mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+  return !mac && e.code === "Insert" && e.shiftKey && !e.ctrlKey && !e.metaKey;
+}
+
 /** A key going up: its release, unless it was a Meta key or a chord. */
 export function keyUp(code: string, chorded: boolean): Array<{ code: string; down: boolean }> {
   if (META.has(code) || chorded) return [];

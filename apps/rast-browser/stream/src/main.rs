@@ -19,6 +19,7 @@
 
 mod audio;
 mod client;
+mod clipboard;
 mod config;
 mod encoder;
 mod flow;

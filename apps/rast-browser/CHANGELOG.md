@@ -2,6 +2,18 @@
 
 ## 0.1.0
 
+- Clipboard (task 22), plain text both ways, at most 1 MiB, from and to the
+  shown viewer only:
+  - Paste: Cmd+V on a Mac, Ctrl+V or Shift+Insert elsewhere. The window
+    takes the device's text from the browser's own `paste` event, so no
+    permission is asked for. The stream program owns X's `CLIPBOARD` with
+    the text and types Ctrl+V.
+  - Copy: the page's copied text reaches the device's clipboard, at once
+    within 5 s of the person's click or key in the window, otherwise on the
+    next one (a text that waits over 60 s is dropped). RAST's session policy
+    refuses pages' clipboard reads and gesture-less writes.
+  - Checked against Xvfb with xclip, and against Chrome 158 on Xvfb
+    (`scripts/clipboard-e2e.py`).
 - WebRTC (R, task 20) for windows with a direct path to the server (LAN,
   Tailscale). The stream program offers H.264 with NACK/PLI/FIR, Opus sound
   and an `input` data channel over UDP host candidates.

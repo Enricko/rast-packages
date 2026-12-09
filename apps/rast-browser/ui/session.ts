@@ -45,7 +45,8 @@ export type ServerMessage =
   | { type: "ended"; reason: string; detail?: string }
   | { type: "error"; code: string; message: string }
   | { type: "viewer"; active: boolean }
-  | { type: "cursor"; serial: number; width?: number; height?: number; xhot?: number; yhot?: number; rgba?: string };
+  | { type: "cursor"; serial: number; width?: number; height?: number; xhot?: number; yhot?: number; rgba?: string }
+  | { type: "clipboard"; text: string };
 
 const str = (v: unknown, max = 4096): string => (typeof v === "string" ? v.slice(0, max) : "");
 
@@ -100,6 +101,9 @@ export function parseServerMessage(text: string): ServerMessage | null {
       const rgba = typeof v.rgba === "string" && v.rgba.length <= 90_000 ? v.rgba : undefined;
       return { type: "cursor", serial, width: n(v.width), height: n(v.height), xhot: n(v.xhot), yhot: n(v.yhot), rgba };
     }
+    case "clipboard":
+      // The page's copied text: at most 1 MiB from the server.
+      return typeof v.text === "string" && v.text.length > 0 && v.text.length <= 1024 * 1024 ? { type: "clipboard", text: v.text } : null;
     default:
       return null;
   }
@@ -127,6 +131,7 @@ export function reduce(state: SessionState, m: ServerMessage): SessionState {
     case "viewer":
       return { ...state, viewer: m.active };
     case "cursor":
+    case "clipboard":
       return state;
     case "error": {
       // A start that failed leaves the window waiting to try again.

@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::hub::{Hub, OpenError};
 use crate::live::{CmdError, Live};
-use crate::protocol::{Incoming, Outgoing, StartParams};
+use crate::protocol::{CLIPBOARD_CAP, Incoming, Outgoing, StartParams};
 use crate::video::{FRAME_QUEUE, SDP_CAP, ViewerSink};
 
 /// Numbers the window connections of this process (the viewer's name in
@@ -139,8 +139,14 @@ impl Conn {
             Incoming::Close => {
                 self.hub.stop(self.user).await;
             }
-            Incoming::Later => {
-                // TODO(tasks 20-23): clipboard, WebRTC, uploads, dialogs.
+            Incoming::Clipboard { text, paste } => {
+                // From the viewer only (Video checks), never logged.
+                if !text.is_empty()
+                    && text.len() <= CLIPBOARD_CAP
+                    && let Some(video) = self.live.as_ref().and_then(|l| l.video())
+                {
+                    video.clipboard(self.sink.id, &text, paste);
+                }
             }
             Incoming::Ack { seq } => {
                 if let Some(video) = self.live.as_ref().and_then(|l| l.video()) {
@@ -349,7 +355,7 @@ async fn run(live: &Live, command: Incoming) -> Result<(), CmdError> {
         Incoming::Start(_)
         | Incoming::Attach { .. }
         | Incoming::Close
-        | Incoming::Later
+        | Incoming::Clipboard { .. }
         | Incoming::Ack { .. }
         | Incoming::Keyframe
         | Incoming::Pause

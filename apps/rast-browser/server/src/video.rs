@@ -21,7 +21,7 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::protocol::{Cursor, InputEvent, Outgoing};
+use crate::protocol::{CLIPBOARD_CAP, Cursor, InputEvent, Outgoing};
 
 /// The longest message either side sends, kind byte included.
 pub const MESSAGE_CAP: usize = 8 * 1024 * 1024;
@@ -350,6 +350,24 @@ impl Video {
         drop(state);
     }
 
+    /// The viewer's clipboard text for the page (`paste`: then Ctrl+V).
+    /// Dropped from other windows and while paused.
+    pub fn clipboard(&self, id: u64, text: &str, paste: bool) {
+        let state = self.state.lock().unwrap();
+        if text.is_empty()
+            || text.len() > CLIPBOARD_CAP
+            || !state
+                .viewer
+                .as_ref()
+                .is_some_and(|v| v.sink.id == id && !v.paused)
+            || self.out.capacity() < CONTROL_RESERVE
+        {
+            return;
+        }
+        self.send(json!({"type": "clipboard", "text": text, "paste": paste}));
+        drop(state);
+    }
+
     /// A WebRTC message of the viewer, built by the caller with only its
     /// known fields. Dropped from other windows and while paused.
     pub fn rtc(&self, id: u64, message: Value) {
@@ -440,6 +458,20 @@ impl Video {
                     height = value["height"].as_u64().unwrap_or(0),
                     "the stream program is ready"
                 );
+            }
+            Some("clipboard") => {
+                // What the page copied: to the shown viewer only.
+                if let Some(text) = value["text"]
+                    .as_str()
+                    .filter(|t| !t.is_empty() && t.len() <= CLIPBOARD_CAP)
+                {
+                    let state = self.state.lock().unwrap();
+                    if let Some(viewer) = state.viewer.as_ref().filter(|v| !v.paused) {
+                        let _ = viewer.sink.notes.try_send(Outgoing::Clipboard {
+                            text: text.to_string(),
+                        });
+                    }
+                }
             }
             Some("rtc.offer" | "rtc.candidate" | "rtc.state" | "rtc.channel") => {
                 if let Some(note) = rtc_note(&value) {
@@ -978,6 +1010,51 @@ mod tests {
         video.rtc(2, json!({"type": "rtc.start"}));
         video.resume(b.sink.clone());
         assert_eq!(program.next().await, json!({"type": "resume"}));
+    }
+
+    #[tokio::test]
+    async fn the_clipboard_goes_between_the_viewer_and_the_program_only() {
+        let (video, mut program) = link("nvh264enc");
+        program.next().await; // config
+        let mut a = window(1);
+        let mut b = window(2);
+        video.set_viewer(a.sink.clone());
+        program.next().await; // resume
+        program.next().await; // keyframe
+        let _ = note_in(&mut a).await; // viewer
+        video.clipboard(2, "not the viewer", true);
+        video.clipboard(1, "", true);
+        video.clipboard(1, &"x".repeat(CLIPBOARD_CAP + 1), false);
+        video.clipboard(1, "from the device", true);
+        assert_eq!(
+            program.next().await,
+            json!({"type": "clipboard", "text": "from the device", "paste": true})
+        );
+        program
+            .note(json!({"type": "clipboard", "text": "x".repeat(CLIPBOARD_CAP + 1)}))
+            .await;
+        program.note(json!({"type": "clipboard", "text": 5})).await;
+        program
+            .note(json!({"type": "clipboard", "text": "from the page"}))
+            .await;
+        assert!(
+            matches!(note_in(&mut a).await, Some(Outgoing::Clipboard { text }) if text == "from the page")
+        );
+        assert!(b.notes.try_recv().is_err());
+        // A paused viewer gets nothing and sends nothing.
+        video.pause(1);
+        assert_eq!(program.next().await, json!({"type": "pause"}));
+        video.clipboard(1, "hidden", false);
+        program
+            .note(json!({"type": "clipboard", "text": "copied"}))
+            .await;
+        // The note is read while the viewer is still paused.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        video.resume(a.sink.clone());
+        assert_eq!(program.next().await, json!({"type": "resume"}));
+        while let Ok(note) = a.notes.try_recv() {
+            assert!(!matches!(note, Outgoing::Clipboard { .. }), "{note:?}");
+        }
     }
 
     #[tokio::test]

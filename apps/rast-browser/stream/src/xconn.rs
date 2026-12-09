@@ -174,6 +174,16 @@ impl XSock {
         Ok(Self { conn, closer })
     }
 
+    /// A connection to a test X server started with `-ac` (no cookie).
+    #[cfg(test)]
+    pub fn open_unauthenticated(socket: &Path) -> XResult<Self> {
+        let stream = UnixStream::connect(socket)?;
+        let closer = stream.try_clone()?;
+        let (stream, _) = DefaultStream::from_unix_stream(stream)?;
+        let conn = RustConnection::connect_to_stream(stream, 0)?;
+        Ok(Self { conn, closer })
+    }
+
     /// A handle that ends the connection (a blocked `wait_for_event` fails).
     pub fn closer(&self) -> XResult<UnixStream> {
         Ok(self.closer.try_clone()?)
@@ -219,6 +229,12 @@ impl XInput {
 
     pub fn release_all(&mut self) -> XResult<()> {
         let ops = self.translator.release_all();
+        self.run(&ops)
+    }
+
+    /// Ctrl+V (see [`Translator::paste`]).
+    pub fn paste(&mut self, now_ms: f64) -> XResult<()> {
+        let ops = self.translator.paste(now_ms);
         self.run(&ops)
     }
 
