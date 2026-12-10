@@ -112,6 +112,16 @@ jobs:
         run: |
           rustup toolchain install "${{ needs.prepare.outputs.toolchain }}" \
             --profile minimal --component clippy --component rustfmt
+      - name: GStreamer for the stream program
+        # Headers to build it; the plugins its tests run (Opus, webrtcbin
+        # with libnice, RTP, x264).
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends pkg-config \
+            libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-bad1.0-dev gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-ugly gstreamer1.0-nice
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/rast-browser
@@ -175,6 +185,12 @@ jobs:
       - uses: actions/checkout@v5
       - name: Install Rust toolchain
         run: rustup toolchain install "${{ needs.prepare.outputs.toolchain }}" --profile minimal
+      - name: GStreamer headers for the stream program
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends pkg-config \
+            libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-bad1.0-dev
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/rast-browser
