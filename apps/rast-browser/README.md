@@ -5,19 +5,23 @@ namespace and under its own user, shown in a RAST window. RAST starts the
 browser (host API 13, `docs/BROWSER-DESIGN.md` §18 in the RAST repository);
 this package controls it and brings it to the window.
 
-**Status: first scaffold (0.1.0, not published).** The server program starts
-and stops sessions and controls tabs; the window shows the state and an
-address bar; the stream program is a placeholder. The video, input, sound,
-clipboard, downloads and uploads follow in later versions.
+**Status: 0.1.0 previews, not published (phase 4, tasks 15–23 done).**
+Sessions per account with tabs and an address bar, the page's picture and
+input over the WebSocket (W) or WebRTC (R), sound, the clipboard both ways,
+downloads into Home → Downloads and file choosers fed from the device or
+from RAST files. Next: reconnect and screen size (task 24), the gate B
+review, these docs, then the live check on the server. Where the work
+stands and how to go on: `docs/BROWSER-HANDOFF.md` in the RAST repository.
 
 ## Parts
 
 | Folder | What |
 | --- | --- |
 | `server/` | `bin/rast-browser`: the app's server program (host API client, sessions per account, DevTools control, the window's WebSocket) |
-| `stream/` | `bin/rast-browser-stream`: runs in a session's stream unit (a placeholder in 0.1.0) |
+| `stream/` | `bin/rast-browser-stream`: runs in a session's stream unit (screen capture and encoding, input through XTest, sound, the clipboard) |
 | `ui/` | the window (built with RAST's frontend by `scripts/build.sh`) |
 | `PROTOCOL.md` | the window's messages |
+| `scripts/` | build, package, notices, hand-run end-to-end checks and `install-preview.sh` (hand-installed previews) |
 
 ## Needs
 
