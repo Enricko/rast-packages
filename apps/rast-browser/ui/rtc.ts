@@ -23,6 +23,17 @@ const QUICKER = 0.8;
 /** After the switch a picture must come this soon, or W takes over again. */
 const FIRST_FRAME_MS = 3000;
 
+/** While R is in use, the window pings over its channel this often (ms)… */
+export const CHANNEL_PING_MS = 500;
+/** …and goes back to W when no pong came for this long (ms). */
+export const CHANNEL_STALL_MS = 2000;
+
+/** Whether R stalled: no pong since `lastPong` (or since R took over at
+ * `since`, when none came yet) for [CHANNEL_STALL_MS]. Times in ms. */
+export function rStalled(since: number, lastPong: number | null, now: number): boolean {
+  return now - Math.max(since, lastPong ?? since) >= CHANNEL_STALL_MS;
+}
+
 export function rtcSupported(): boolean {
   return typeof RTCPeerConnection === "function";
 }
@@ -100,6 +111,9 @@ export function createRtc(send: Send, video: HTMLVideoElement, onActive: (active
   let pending: RTCIceCandidateInit[] = [];
   let remoteSet = false;
   let destroyed = false;
+  /** Pings over the channel while R's picture shows; a stall ends R. */
+  let watchTimer = 0;
+  let lastPong: number | null = null;
 
   function clearTimers(): void {
     window.clearTimeout(retryTimer);
@@ -108,6 +122,8 @@ export function createRtc(send: Send, video: HTMLVideoElement, onActive: (active
 
   function close(): void {
     window.clearTimeout(giveUpTimer);
+    window.clearInterval(watchTimer);
+    lastPong = null;
     flowing = false;
     if (active) {
       active = false;
@@ -165,6 +181,7 @@ export function createRtc(send: Send, video: HTMLVideoElement, onActive: (active
             // `rtc.use` (and checked this window's certificate): input
             // follows the picture onto the channel from here.
             flowing = active;
+            if (flowing) watch();
           };
           const v = video as HTMLVideoElement & { requestVideoFrameCallback?: (cb: () => void) => number };
           if (typeof v.requestVideoFrameCallback === "function") v.requestVideoFrameCallback(mark);
@@ -185,6 +202,34 @@ export function createRtc(send: Send, video: HTMLVideoElement, onActive: (active
       await new Promise((r) => window.setTimeout(r, 250));
     }
     if (running && !active) fail();
+  }
+
+  /** From R's first picture on: a ping over the channel every 0.5 s. When
+   * the pongs stop for 2 s (the path broke, or the picture stalled with
+   * it), W takes over with a key frame. ICE alone would say so only after
+   * many seconds. */
+  function watch(): void {
+    window.clearInterval(watchTimer);
+    const since = performance.now();
+    lastPong = null;
+    watchTimer = window.setInterval(() => {
+      if (!active) {
+        window.clearInterval(watchTimer);
+        return;
+      }
+      const now = performance.now();
+      if (rStalled(since, lastPong, now)) {
+        fail();
+        return;
+      }
+      if (channel?.readyState === "open") {
+        try {
+          channel.send(JSON.stringify({ type: "ping", t: now }));
+        } catch {
+          /* the stall check decides */
+        }
+      }
+    }, CHANNEL_PING_MS);
   }
 
   async function onOffer(sdp: string): Promise<void> {
@@ -211,6 +256,15 @@ export function createRtc(send: Send, video: HTMLVideoElement, onActive: (active
       };
       channel.onclose = () => {
         if (pc === peer) fail();
+      };
+      channel.onmessage = (m) => {
+        if (pc !== peer || typeof m.data !== "string" || m.data.length > 256) return;
+        try {
+          const v = JSON.parse(m.data) as { type?: unknown };
+          if (v.type === "pong") lastPong = performance.now();
+        } catch {
+          /* not ours */
+        }
       };
     };
     // This window's candidates stay here: the server takes none, and the

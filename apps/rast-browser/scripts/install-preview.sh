@@ -60,24 +60,28 @@ sql() { sudo -u "$owner" sqlite3 -cmd ".timeout 10000" "$db" "$@"; }
 have=$(sql "SELECT group_concat(version) FROM package_versions WHERE package_id='$id' AND version NOT LIKE '0.1.0-preview.%'")
 if [[ -n "$have" ]]; then echo "$id $have is already installed; stopping" >&2; exit 1; fi
 
-rm -rf "$dir.new"
-mkdir -p "$dir.new"
-tar -xzf "$archive" -C "$dir.new" --strip-components=1 --no-same-owner
+# The package folder is RAST's user's: everything in it is done as that
+# user, so a link put there never leads root's writes elsewhere. Root only
+# reads the archive (it may sit where that user cannot read).
+as_owner() { sudo -u "$owner" sh -c 'umask 022; exec "$@"' as-owner "$@"; }
+as_owner mkdir -p "$root"
+as_owner rm -rf "$dir.new"
+as_owner mkdir "$dir.new"
+as_owner tar -xzf - -C "$dir.new" --strip-components=1 --no-same-owner <"$archive"
 now=$(date +%s%3N)
 files=$(tar -tzf "$archive" | grep -vc "/$")
-python3 -I - "$dir.new/.rast-install.json" "$V" "$sha" "$size" "$url" "$now" "$files" <<'PY'
-import json, sys
+as_owner python3 -I - "$dir.new/.rast-install.json" "$V" "$sha" "$size" "$url" "$now" "$files" <<'PY'
+import json, os, sys
 path, v, sha, size, url, now, files = sys.argv[1:]
-json.dump({"archives": [{"format": "tar.gz", "name": None, "sha256": sha, "size": int(size), "url": url}],
-           "files": int(files), "id": "rast-browser", "installedAt": int(now), "revision": 1, "sha256": sha,
-           "target": "linux-x86_64", "url": url, "version": v}, open(path, "w"), indent=2, sort_keys=True)
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
+with os.fdopen(fd, "w") as out:
+    json.dump({"archives": [{"format": "tar.gz", "name": None, "sha256": sha, "size": int(size), "url": url}],
+               "files": int(files), "id": "rast-browser", "installedAt": int(now), "revision": 1, "sha256": sha,
+               "target": "linux-x86_64", "url": url, "version": v}, out, indent=2, sort_keys=True)
 PY
-chmod 0640 "$dir.new/.rast-install.json"
-chown -R "$owner:$owner" "$root"
-rm -rf "$dir"
-mv "$dir.new" "$dir"
-ln -sfn "$V" "$root/current"
-chown -h "$owner:$owner" "$root/current"
+as_owner rm -rf "$dir"
+as_owner mv "$dir.new" "$dir"
+as_owner ln -sfn "$V" "$root/current"
 
 by=$(sql "SELECT username FROM users WHERE role = 'admin' ORDER BY id LIMIT 1" | sed "s/'/''/g")
 q=$(python3 -I -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))))' "$manifest" | sed "s/'/''/g")

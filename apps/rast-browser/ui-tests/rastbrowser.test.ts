@@ -91,6 +91,6 @@ test("every end has words, and none uses the words the wording rule leaves out",
   assert.match(endedText("revoked"), /administrator/);
 });
 
-test("reconnects wait a little longer each time, up to 10 seconds", () => {
-  assert.deepEqual([0, 1, 2, 3, 4, 5, 20].map(retryDelay), [1, 3, 5, 7, 9, 10, 10]);
+test("reconnects wait a little longer each time, up to 8 seconds", () => {
+  assert.deepEqual([0, 1, 2, 20].map(retryDelay), [0, 0.25, 0.5, 8]);
 });

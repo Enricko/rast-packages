@@ -2,6 +2,34 @@
 
 ## 0.1.0
 
+- Security review of the whole package (gate B, task 25): approved. Two
+  hardening fixes came with it:
+  - `install-preview.sh` unpacks and writes the package folder as RAST's
+    user instead of root, so a link placed in that folder never leads
+    root's writes elsewhere.
+  - A release by hand (`workflow_dispatch`) runs on `main` only; other
+    releases come from a `rast-browser-v*` tag.
+- Docs (task 26): the README says what the browser does, how to set it up,
+  what the window's refusals mean, and what stays private.
+- Fallbacks and the screen (task 24):
+  - A WebSocket that drops is opened again at once (then after 0.25 s,
+    doubling up to 8 s), and the server sends the window that attaches a
+    key frame first, so the page shows again within about 2 s. A socket that
+    stays quiet is pinged after 1 s and dropped after 3 s, for cuts the
+    device does not notice.
+  - R is watched over its `input` channel: a ping every 0.5 s, and W takes
+    over with a key frame when the stream program's pongs stop for 2 s.
+  - W's bitrate thresholds follow the ack delay's jitter (RFC 3550's
+    estimate: 4 and 8 times it, 25 to 150 ms and 60 to 300 ms). A noisy path
+    (Wi-Fi, the Tunnel) no longer steps the bitrate down by itself; a queue
+    that builds still does.
+  - The picture stays letterboxed when the window's size differs from the
+    browser's screen (Xvfb cannot change size in place). From 16 px of
+    difference the toolbar offers "Fit to window": after a word on what it
+    means, the browser restarts at the window's size, its other windows
+    follow, and Chrome brings the tabs back.
+  - "Start the browser" after an end works on the same socket again (the
+    window's start was ignored while it still held the ended session).
 - Downloads and uploads (task 23):
   - Downloads move into the account's Home → Downloads as they finish,
     up to 4 GiB each, with a line per download under the page (progress,

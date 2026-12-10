@@ -386,6 +386,11 @@ impl Live {
         }
     }
 
+    /// Windows on this session now.
+    pub fn viewer_count(&self) -> usize {
+        self.viewers.load(Ordering::SeqCst)
+    }
+
     /// Returns true when no window is left.
     pub fn viewer_left(&self) -> bool {
         self.viewers

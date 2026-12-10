@@ -82,6 +82,12 @@ jobs:
             exit 1
           }
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            # A release by hand only from reviewed code: main, whose tag the
+            # release then creates at that commit.
+            if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+              echo "a release by hand runs on main only, not $GITHUB_REF" >&2
+              exit 1
+            fi
             version="$INPUT_VERSION"
           elif [[ "$GITHUB_REF" == refs/tags/rast-browser-v* ]]; then
             version="${GITHUB_REF_NAME#rast-browser-v}"

@@ -144,6 +144,8 @@ export function reduce(state: SessionState, m: ServerMessage): SessionState {
     case "nav":
       return m.tabId === state.active ? { ...state, canGoBack: m.canGoBack, canGoForward: m.canGoForward } : state;
     case "ended":
+      // Ended for "Fit to window": the browser comes back at the new size.
+      if (m.reason === "resized") return { ...state, phase: "starting", notice: "", noticeCode: "" };
       return { ...state, phase: "ended", reason: m.reason, detail: m.detail ?? "" };
     case "viewer":
       return { ...state, viewer: m.active };
@@ -156,6 +158,9 @@ export function reduce(state: SessionState, m: ServerMessage): SessionState {
       return state;
     case "error": {
       // A start that failed leaves the window waiting to try again.
+      // A restart for a new size that could not stop the browser leaves it
+      // running as it was.
+      if (m.code === "resize_failed" && state.sessionId) return { ...state, phase: "running", notice: m.message, noticeCode: m.code };
       const failedStart = state.phase === "starting" || state.phase === "connecting";
       return { ...state, phase: failedStart ? "ended" : state.phase, reason: failedStart ? "refused" : state.reason, notice: m.message, noticeCode: m.code };
     }
@@ -198,6 +203,8 @@ export function endedText(reason: string, detail = ""): string {
       }
     case "refused":
       return "The browser did not start.";
+    case "resized":
+      return "The browser restarted to fit the window.";
     default:
       return "The browser ended.";
   }
@@ -238,7 +245,46 @@ export function startMessage(size: { width: number; height: number }, scale = 1,
   });
 }
 
-/** Seconds to wait before reconnecting after the `attempt`th drop. */
+/** Seconds to wait before reconnecting after the `attempt`th drop: at once
+ * first, so a cut socket shows the page again within 2 s, then doubling
+ * from 0.25 s up to 8 s while the server stays away. */
 export function retryDelay(attempt: number): number {
-  return Math.min(10, 1 + attempt * 2);
+  if (attempt <= 0) return 0;
+  return Math.min(8, 0.25 * 2 ** (attempt - 1));
+}
+
+/** A socket that has said nothing this long is pinged (ms). */
+export const PING_AFTER_MS = 1000;
+/** A socket that has said nothing this long, pings included, is dropped (ms). */
+export const DEAD_AFTER_MS = 3000;
+
+/** What a quiet socket needs: `lastHeard` and `now` in ms. */
+export function socketCheck(lastHeard: number, now: number): "ok" | "ping" | "dead" {
+  const quiet = now - lastHeard;
+  if (quiet >= DEAD_AFTER_MS) return "dead";
+  if (quiet >= PING_AFTER_MS) return "ping";
+  return "ok";
+}
+
+/** The screen size RAST takes for a window of `size` CSS pixels: even,
+ * 320 to 3840 by 240 to 2160 (the server cuts the same way). */
+export function fitSize(size: { width: number; height: number }): { width: number; height: number } {
+  const even = (n: number, min: number, max: number) => Math.min(max, Math.max(min, Math.round(n))) & ~1;
+  return { width: even(size.width, 320, 3840), height: even(size.height, 240, 2160) };
+}
+
+/** A difference smaller than this (px) stays letterboxed. */
+const FIT_SLACK = 16;
+
+/** Whether "Fit to window" is offered: this window shows the running
+ * browser, and its size differs from the screen's by 16 px or more. */
+export function fitWanted(state: SessionState, size: { width: number; height: number }): boolean {
+  if (state.phase !== "running" || !state.viewer || !state.width || !state.height) return false;
+  const want = fitSize(size);
+  return Math.abs(want.width - state.width) >= FIT_SLACK || Math.abs(want.height - state.height) >= FIT_SLACK;
+}
+
+/** The window's "Fit to window": its size, as a start would say it. */
+export function fitMessage(size: { width: number; height: number }, scale = 1, audio = false): string {
+  return JSON.stringify({ ...JSON.parse(startMessage(size, scale, audio)), type: "fit" });
 }
