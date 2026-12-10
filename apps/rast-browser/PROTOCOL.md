@@ -25,6 +25,20 @@ built against the same page.
 - Addresses, titles and searches travel in these messages and are never
   written to a log.
 
+### Reconnect
+
+A socket that closes is opened again at once, then after 0.25 s, doubling
+up to 8 s while the server stays away; a window that reaches `rast.ready`
+starts the count again. The window sends `attach` with the session id it
+knew, and the server answers `ready`, makes it the viewer and asks the
+stream program for a key frame first, so the page shows again within about
+2 s. Input typed while the socket was away is dropped.
+
+A socket can also go quiet without closing (a cut the device does not
+notice). The shown window sends `ping` when it heard nothing for 1 s, and
+drops the socket and opens another when it heard nothing for 3 s. A hidden
+window does neither.
+
 ## Window → server
 
 | `type` | Fields | Does |
@@ -37,6 +51,7 @@ built against the same page.
 | `navigate` | `url`, `tabId?` | Opens an address or searches for words in the tab (the front tab without `tabId`). Only `http` and `https` addresses, bare host names (`example.org`) and searches open; other schemes answer `error` `bad_address`. |
 | `back`, `forward`, `reload`, `stop` | `tabId?` | History and loading of the tab (the front tab without `tabId`). |
 | `close` | — | Stops the account's browser (RAST ends the session and its encoder lease). |
+| `fit` | as `start` | "Fit to window": stops the account's browser and starts it again at this size (see "Screen size"). Nothing happens when the size, cut as `start` cuts it, is the screen's already. Taken from the viewer only (from any window when the session has no picture), and at most once every 5 s per account (`resize_failed` otherwise). |
 
 A `tabId` is a tab's id from a `tabs` message; the server refuses any other
 id with `unknown_tab`.
@@ -49,7 +64,7 @@ id with `unknown_tab`.
 | `ready` | `sessionId`, `browser {name, version}`, `encoder {api, element}`, `width`, `height`, `scale`, `audio` | The browser runs. Sent first to every window that starts or attaches. |
 | `tabs` | `tabs [{id, title, url}]`, `active` | The tabs in the order Chrome created them, and the one in front. Sent on every change, and after `ready`. |
 | `nav` | `tabId`, `canGoBack`, `canGoForward` | What Back and Forward offer for the front tab. |
-| `ended` | `reason`, `detail?` | The browser ended. `reason` is RAST's (`stopped`, `revoked`, `ended-by-admin`, `access-lost`, `device-gone`, `server-stopped`, `exited` with `detail` `sandbox`, `uplink`, `display`, `crashed`, `disconnected` or `missing`, `rast-stopped`) or `idle` (no window for 30 minutes). |
+| `ended` | `reason`, `detail?` | The browser ended. `reason` is RAST's (`stopped`, `revoked`, `ended-by-admin`, `access-lost`, `device-gone`, `server-stopped`, `exited` with `detail` `sandbox`, `uplink`, `display`, `crashed`, `disconnected` or `missing`, `rast-stopped`), `idle` (no window for 30 minutes) or `resized` (a window asked for `fit`: the browser comes back at the new size, and a window's `start` picks it up). |
 | `error` | `code`, `message` | A request failed. `message` is for people. |
 
 The window's state follows from these: `starting` → starting, `ready` →
@@ -60,7 +75,21 @@ Error codes: `bad_message`, `not_started`, `no_session`, `unknown_tab`,
 `browser_slow`, `browser_refused`, and the start's refusals `not_granted`,
 `no_access`, `not_ready`, `too_many_sessions`, `low_memory`, `busy`,
 `encoder_busy`, `helper`, `start_failed`, `control_failed`,
-`rast_unreachable`.
+`rast_unreachable`, and `fit`'s `resize_failed` (RAST could not stop the
+browser: it runs on at its old size).
+
+## Screen size
+
+The browser's screen keeps the size it started with: Xvfb cannot change it
+in place. A window of another size shows the picture letterboxed. When the
+window's size, cut as `start` cuts it, differs from the screen's by 16 px or
+more, the shown viewer offers "Fit to window" in its toolbar. It says what
+follows, then sends `fit` with its size. The server ends the session
+(RAST's `DELETE /v1/sessions/{id}`; every window hears `ended` `resized`)
+and starts a new one at that size, under the same per-account turn as a
+start, so a `start` from another window waits and picks up the new session.
+Chrome brings the tabs back (`RestoreOnStartup`); a page's unsent input is
+lost.
 
 ## HTTP
 
@@ -147,8 +176,14 @@ frame requests (PLI, FIR) are taken at most every 0.5 s. Typed text, acks and ev
 picture plays in a `<video>` under the canvas, which keeps the pointer and
 the keys, with `jitterBufferTarget` 0.
 
+From R's first picture on, the window sends `{"type": "ping", "t"}` on the
+`input` channel every 0.5 s, and the stream program answers `{"type":
+"pong", "t"}` on it (at most every 0.1 s, only while R is in use, from a
+thread of its own: webrtcbin's callbacks never call into webrtcbin).
+
 R ends, and W takes over with a key frame, when:
 - the ICE connection fails or closes, or the channel closes;
+- no pong came for 2 s (the path broke, or stalled);
 - no picture comes within 3 s of the switch;
 - the window is hidden, or another window becomes the viewer.
 
@@ -269,7 +304,11 @@ Stream program → server (JSON):
 
 Flow control lives in the stream program: it holds frames before the
 encoder while too many are unacknowledged, and moves the bitrate (AIMD) by
-the ack delay and `queued` (`docs/BROWSER-DESIGN.md` §6 and §18.9).
+the ack delay and `queued` (`docs/BROWSER-DESIGN.md` §6 and §18.9). The ack
+delay counts as rising, and as late, past the best of the last 30 s plus a
+margin that follows its jitter (RFC 3550's estimate over consecutive
+delays): 4 and 8 times the jitter, at least 25 and 60 ms, at most 150 and
+300 ms.
 
 Sound: with `audio` in the session, the stream program reads PulseAudio's
 pipe all the time and encodes it to Opus only while a viewer watches

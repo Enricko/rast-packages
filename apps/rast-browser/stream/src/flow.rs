@@ -20,6 +20,23 @@ pub const ACK_TIMEOUT: f64 = 3.0;
 pub const ACK_HARD_TIMEOUT: f64 = 10.0;
 /// The bitrate never goes below this (kbit/s).
 pub const RATE_FLOOR: u32 = 500;
+/// How far over the best ack delay the smoothed one may go before it counts
+/// as rising and as late (seconds), for the measured ack jitter: 4 and 8
+/// times the jitter, never under the steady path's 25 and 60 ms and never
+/// over 150 and 300 ms. On a jittery path (Wi-Fi, the Tunnel) the smoothed
+/// delay sits about 2.7 jitters over the best without any queue; a queue
+/// that builds still crosses the margins within a second or so.
+pub fn margins(jitter: f64) -> (f64, f64) {
+    let jitter = if jitter.is_finite() {
+        jitter.max(0.0)
+    } else {
+        0.0
+    };
+    (
+        (4.0 * jitter).clamp(0.025, 0.15),
+        (8.0 * jitter).clamp(0.060, 0.30),
+    )
+}
 /// How often [`Flow::tick`] runs (seconds).
 pub const TICK: f64 = 0.5;
 
@@ -112,6 +129,10 @@ pub struct Flow {
     ack_delays: Vec<(f64, f64)>,
     ack_ewma: Option<f64>,
     ack_min: Option<f64>,
+    /// RFC 3550's interarrival jitter over consecutive ack delays: a queue
+    /// that grows slowly moves it little, a noisy path a lot.
+    jitter: f64,
+    last_delay: Option<f64>,
     hold: bool,
     hold_bytes: bool,
     hold_n: u64,
@@ -145,6 +166,8 @@ impl Flow {
             ack_delays: Vec::new(),
             ack_ewma: None,
             ack_min: None,
+            jitter: 0.0,
+            last_delay: None,
             hold: false,
             hold_bytes: false,
             hold_n: 0,
@@ -163,6 +186,11 @@ impl Flow {
 
     pub fn kbps(&self) -> u32 {
         self.rate.kbps()
+    }
+
+    /// The ack delay's jitter (seconds).
+    pub fn ack_jitter(&self) -> f64 {
+        self.jitter
     }
 
     /// Whether frames wait before the encoder.
@@ -234,6 +262,8 @@ impl Flow {
     /// next access unit to go out is a key frame. The bitrate stays.
     pub fn restart(&mut self) {
         self.reset_window();
+        // The next viewer may be on another path: its first delay is no step.
+        self.last_delay = None;
         self.need_key = false;
     }
 
@@ -326,6 +356,10 @@ impl Flow {
                     Some(e) => 0.8 * e + 0.2 * delay,
                 });
                 self.ack_min = Some(self.ack_min.map_or(delay, |m| m.min(delay)));
+                if let Some(last) = self.last_delay {
+                    self.jitter += ((delay - last).abs() - self.jitter) / 16.0;
+                }
+                self.last_delay = Some(delay);
             }
         }
         self.update_hold();
@@ -376,7 +410,10 @@ impl Flow {
         let _held = self.hold_n - self.hold_tick;
         self.hold_tick = self.hold_n;
         let (rising, late) = match (base, self.ack_ewma) {
-            (Some(b), Some(e)) => (e > b + 0.025, e > b + 0.06),
+            (Some(b), Some(e)) => {
+                let (rising, late) = margins(self.ack_jitter());
+                (e > b + rising, e > b + late)
+            }
             _ => (false, false),
         };
         // More than 10 % of the tick's frames waited for the network while
@@ -658,5 +695,70 @@ mod tests {
             "a window drop alone is no proof of congestion"
         );
         assert_eq!(f.kbps(), 3000);
+    }
+
+    /// 30 frames a second for `secs` seconds, each acknowledged `delay(t)`
+    /// after it went out, with nothing queued at the server; the tick runs
+    /// every 0.5 s. Returns the flow.
+    fn run(secs: f64, delay: impl Fn(f64, u32) -> f64) -> Flow {
+        let mut f = flow();
+        let mut acks: Vec<(f64, u32)> = Vec::new();
+        let mut n = 0u32;
+        let mut next_tick = TICK;
+        let step = 1.0 / 30.0;
+        let mut t = 0.0;
+        while t < secs {
+            acks.sort_by(|a, b| b.0.total_cmp(&a.0));
+            while acks.last().is_some_and(|a| a.0 <= t) {
+                let (_, seq) = acks.pop().unwrap();
+                f.ack(t, seq, 0);
+            }
+            if t >= next_tick {
+                f.tick(t);
+                next_tick += TICK;
+            }
+            if f.holding() {
+                f.note_held();
+            } else if f.admit(t, n == 0) == Admit::Send {
+                let seq = f.sent(t, 8000);
+                acks.push((t + delay(t, n), seq));
+            }
+            n += 1;
+            t += step;
+        }
+        f
+    }
+
+    /// Spread evenly over [0, 1): a small fixed sequence for the tests.
+    fn noise(n: u32) -> f64 {
+        f64::from(n.wrapping_mul(2_654_435_761) >> 8) / f64::from(1u32 << 24)
+    }
+
+    #[test]
+    fn jittery_acks_without_a_queue_keep_the_bitrate() {
+        // Wi-Fi through a tunnel: 30 ms at best, up to 150 ms, no queue.
+        let f = run(20.0, |_, n| 0.03 + 0.12 * noise(n));
+        assert_eq!(f.rate.downs, 0, "jitter alone is no congestion");
+        assert!(f.kbps() > 3000, "calm acks step it up: {}", f.kbps());
+    }
+
+    #[test]
+    fn a_queue_that_builds_on_a_jittery_path_still_steps_down() {
+        // The same path, then a queue that grows by 100 ms a second.
+        let f = run(16.0, |t, n| {
+            0.03 + 0.12 * noise(n) + (t - 10.0).max(0.0) * 0.1
+        });
+        assert!(f.rate.downs > 0, "a growing queue is congestion");
+    }
+
+    #[test]
+    fn the_thresholds_follow_the_jitter_between_a_floor_and_a_cap() {
+        assert_eq!(margins(0.0), (0.025, 0.060), "a steady path: as before");
+        let (rising, late) = margins(0.03);
+        assert!((rising - 0.12).abs() < 1e-9 && (late - 0.24).abs() < 1e-9);
+        assert_eq!(margins(1.0), (0.15, 0.30), "never looser than this");
+        // Steady acks measure no jitter.
+        let f = run(5.0, |_, _| 0.01);
+        assert!(f.ack_jitter() < 1e-9, "{}", f.ack_jitter());
     }
 }

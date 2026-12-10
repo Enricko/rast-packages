@@ -13,7 +13,7 @@ import { audioSupported, createAudio, isAudioFrame } from "./audio";
 import { canDecode, createPicture } from "./picture";
 import { createRtc, type RtcLink, type RtcMessage } from "./rtc";
 import { createClipboardWriter, GESTURE_MS, pasteMessage } from "./clipboard";
-import { endedText, initialState, parseServerMessage, reduce, retryDelay, rastStart, socketUrl, startMessage, tabLabel, type SessionState } from "./session";
+import { endedText, fitMessage, fitWanted, initialState, parseServerMessage, reduce, retryDelay, rastStart, socketCheck, socketUrl, startMessage, tabLabel, PING_AFTER_MS, type SessionState } from "./session";
 import type { WindowCommand } from "./video";
 
 const SESSION_KEY = "rast.browser.session";
@@ -27,6 +27,10 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   let disposed = false;
   let attempts = 0;
   let retryTimer = 0;
+  /** When the socket last said anything (ms); it is pinged when quiet. */
+  let lastHeard = 0;
+  let lastPing = 0;
+  let heartbeat = 0;
   /** A command's error shows over the page for a while. */
   let noticeOpen = false;
   let noticeTimer = 0;
@@ -40,6 +44,10 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   const forwardButton = button("chevron-right", "Forward", () => send({ type: "forward" }));
   const reloadButton = button("refresh", "Reload", () => send({ type: "reload" }));
   const stopButton = button("power", "Stop the browser", () => send({ type: "close" }));
+  // Offered when the window's size differs from the browser's screen; the
+  // picture is letterboxed until then (Xvfb cannot change size in place).
+  const fitButton = button("maximize", "Fit to window", () => askFit());
+  fitButton.hidden = true;
   const address = h("input", {
     class: "rbr-address",
     type: "text",
@@ -57,7 +65,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   address.addEventListener("focus", () => address.select());
   const addressBox = h("form", { class: "rbr-address-box" }, address);
   addressBox.addEventListener("submit", (event) => event.preventDefault());
-  const toolbar = h("div", { class: "rbr-toolbar" }, backButton, forwardButton, reloadButton, addressBox, stopButton);
+  const toolbar = h("div", { class: "rbr-toolbar" }, backButton, forwardButton, reloadButton, addressBox, fitButton, stopButton);
   const tabStrip = h("div", { class: "rbr-tabs", role: "tablist" });
   const titleLine = h("div", { class: "rbr-title" });
   const detailLine = h("div", { class: "rbr-detail" });
@@ -104,6 +112,15 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     onCommand: (command) => windowCommand(command),
   });
   const view = h("div", { class: "rbr-view" }, picture.element, stage);
+  // The window's size decides whether "Fit to window" is offered.
+  let resizeFrame = 0;
+  const resizes = typeof ResizeObserver === "function"
+    ? new ResizeObserver(() => {
+        window.cancelAnimationFrame(resizeFrame);
+        resizeFrame = window.requestAnimationFrame(() => render());
+      })
+    : null;
+  resizes?.observe(view);
   // A file chooser's upload, under the notice.
   const uploadText = h("span", { class: "rbr-notice-text" });
   const uploadStop = h("button", { class: "btn", type: "button" }, "Stop");
@@ -331,6 +348,8 @@ export function mountBrowser(ctx: AppContext): AppInstance {
 
   // A hidden window pauses its picture; shown again, it goes on.
   function onVisibility(): void {
+    // A hidden window's timers run late: the quiet time starts afresh.
+    lastHeard = performance.now();
     if (state.phase !== "running" || !state.viewer) return;
     send({ type: document.visibilityState === "hidden" ? "pause" : "resume" });
     syncRtc();
@@ -344,11 +363,34 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     ws.binaryType = "arraybuffer";
     socket = ws;
     let ready = false;
+    lastHeard = performance.now();
+    window.clearInterval(heartbeat);
+    // A socket that goes quiet is pinged; one that stays quiet (a cut the
+    // device did not notice) is dropped and opened again.
+    heartbeat = window.setInterval(() => {
+      if (socket !== ws) {
+        window.clearInterval(heartbeat);
+        return;
+      }
+      const now = performance.now();
+      if (document.visibilityState === "hidden") {
+        lastHeard = now;
+        return;
+      }
+      const check = socketCheck(lastHeard, now);
+      if (check === "dead") dropped(ws);
+      else if (check === "ping" && ready && now - lastPing >= PING_AFTER_MS) {
+        lastPing = now;
+        send({ type: "ping", t: now });
+      }
+    }, 500);
     ws.addEventListener("open", () => {
+      lastHeard = performance.now();
       if (socket === ws) ws.send(rastStart(ctx.api.getCsrfToken()));
     });
     ws.addEventListener("message", (event) => {
       if (socket !== ws) return;
+      lastHeard = performance.now();
       if (event.data instanceof ArrayBuffer) {
         if (ready && state.phase === "running" && state.viewer) {
           if (isAudioFrame(event.data)) audio.packet(event.data);
@@ -444,19 +486,59 @@ export function mountBrowser(ctx: AppContext): AppInstance {
       if (message.type === "ended") {
         known = "";
         sessionStorage.removeItem(SESSION_KEY);
+        if (message.reason === "resized") {
+          // The browser restarts at another window's size: this window
+          // follows it (its start waits for that one and picks it up).
+          rtc?.stop();
+          rtcWanted = false;
+          picture.reset();
+          ws.send(startMessage(size(), 1, audioSupported()));
+        }
       }
       render();
     });
-    ws.addEventListener("close", () => {
-      if (socket !== ws || disposed) return;
-      socket = null;
-      rtc?.stop();
-      rtcWanted = false;
-      picture.reset();
-      if (state.phase === "ended") return;
-      state = { ...state, phase: "connecting" };
-      render();
-      retryTimer = window.setTimeout(connect, retryDelay(attempts++) * 1000);
+    ws.addEventListener("close", () => dropped(ws));
+  }
+
+  /** The socket closed, or went quiet for good: open another at once (then
+   * a little later each time). The server sends a key frame to the window
+   * that attaches, so the page shows again within about 2 s. */
+  function dropped(ws: WebSocket): void {
+    if (socket !== ws || disposed) return;
+    socket = null;
+    window.clearInterval(heartbeat);
+    try {
+      ws.close();
+    } catch {
+      /* closed already */
+    }
+    rtc?.stop();
+    rtcWanted = false;
+    picture.reset();
+    if (state.phase === "ended") return;
+    state = { ...state, phase: "connecting" };
+    render();
+    retryTimer = window.setTimeout(connect, retryDelay(attempts++) * 1000);
+  }
+
+  /** "Fit to window": the browser restarts at this window's size, after a
+   * word on what that means. */
+  function askFit(): void {
+    if (!fitWanted(state, size())) return;
+    modal({
+      title: "Fit the browser to this window?",
+      body: "RAST Browser restarts Chrome at this window's size. Your tabs come back, but anything typed into a page and not yet sent is lost.",
+      within: ctx.root,
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: () => undefined },
+        {
+          label: "Fit to window",
+          variant: "primary",
+          onClick: () => {
+            if (fitWanted(state, size())) send(JSON.parse(fitMessage(size(), 1, audioSupported())) as Record<string, unknown>);
+          },
+        },
+      ],
     });
   }
 
@@ -506,6 +588,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     forwardButton.disabled = !running || !state.canGoForward;
     reloadButton.disabled = !running || state.tabs.length === 0;
     stopButton.disabled = !running;
+    fitButton.hidden = !fitWanted(state, size());
     address.disabled = !running;
     drawTabs();
     const front = state.tabs.find((t) => t.id === state.active);
@@ -523,7 +606,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     view.classList.toggle("showing", showing);
     switch (state.phase) {
       case "connecting":
-        titleLine.textContent = "Connecting…";
+        titleLine.textContent = known ? "Reconnecting…" : "Connecting…";
         detailLine.textContent = "";
         break;
       case "starting":
@@ -567,6 +650,9 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     disposed = true;
     window.clearTimeout(retryTimer);
     window.clearTimeout(noticeTimer);
+    window.clearInterval(heartbeat);
+    window.cancelAnimationFrame(resizeFrame);
+    resizes?.disconnect();
     document.removeEventListener("visibilitychange", onVisibility);
     endChooser();
     picture.destroy();

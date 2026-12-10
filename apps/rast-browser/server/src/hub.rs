@@ -22,6 +22,9 @@ use crate::video::Video;
 /// How long a session runs with no window (§18.16 #8): 30 minutes.
 pub const IDLE_STOP: Duration = Duration::from_secs(30 * 60);
 
+/// The least time between two restarts for a new size, per account.
+const REFIT_GAP: Duration = Duration::from_secs(5);
+
 /// How long the stream socket may take to answer.
 const STREAM_WAIT: Duration = Duration::from_secs(5);
 
@@ -46,6 +49,8 @@ pub struct Hub {
     lives: Mutex<HashMap<i64, Arc<Live>>>,
     /// One start at a time per account.
     starting: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    /// When each account's browser last restarted for a new size.
+    refits: Mutex<HashMap<i64, Instant>>,
     idle_stop: Duration,
     me: Weak<Hub>,
     /// What RAST last said about the app's grant. A window refused for it
@@ -66,6 +71,7 @@ impl Hub {
             host,
             lives: Mutex::new(HashMap::new()),
             starting: Mutex::new(HashMap::new()),
+            refits: Mutex::new(HashMap::new()),
             idle_stop,
             me: me.clone(),
             granted: tokio::sync::watch::channel(false).0,
@@ -108,14 +114,22 @@ impl Hub {
 
     /// The account's session: the one that runs, or a new one for `params`.
     pub async fn open(&self, user: i64, params: &StartParams) -> Result<Arc<Live>, OpenError> {
-        let turn = self
-            .starting
+        let turn = self.turn(user);
+        let _turn = turn.lock().await;
+        self.open_held(user, params).await
+    }
+
+    /// The account's turn: one start (or restart) at a time.
+    fn turn(&self, user: i64) -> Arc<tokio::sync::Mutex<()>> {
+        self.starting
             .lock()
             .unwrap()
             .entry(user)
             .or_default()
-            .clone();
-        let _turn = turn.lock().await;
+            .clone()
+    }
+
+    async fn open_held(&self, user: i64, params: &StartParams) -> Result<Arc<Live>, OpenError> {
         if let Some(live) = self.current(user) {
             return Ok(live);
         }
@@ -123,6 +137,55 @@ impl Hub {
         let live = self.connect(info).await?;
         self.lives.lock().unwrap().insert(user, live.clone());
         Ok(live)
+    }
+
+    /// "Fit to window": ends session `id` (when it is still the account's)
+    /// and starts the account's browser again at `params`' size. Its
+    /// windows hear `ended` `resized`, and a start of theirs waits for this
+    /// one and picks up the new session. Chrome brings the tabs back
+    /// (`RestoreOnStartup`).
+    pub async fn refit(
+        &self,
+        user: i64,
+        id: &str,
+        params: &StartParams,
+    ) -> Result<Arc<Live>, OpenError> {
+        let turn = self.turn(user);
+        let _turn = turn.lock().await;
+        if let Some(live) = self.attach(user, id) {
+            let recent = self
+                .refits
+                .lock()
+                .unwrap()
+                .get(&user)
+                .is_some_and(|at| at.elapsed() < REFIT_GAP);
+            if recent {
+                return Err(OpenError::new(
+                    "resize_failed",
+                    "The browser just restarted. Wait a few seconds before fitting it again.",
+                ));
+            }
+            // Out of the table first: an end heard while the stop runs (RAST's
+            // poll, the control socket closing) finds nothing to end, so the
+            // windows hear `resized` and follow.
+            self.remove(user, &live);
+            let reason = match self.host.stop_session(id).await {
+                Ok(Stopped::Already(rast_reason)) => rast_reason,
+                Ok(Stopped::Ended) => "resized".to_string(),
+                Err(error) if error.status == 404 => "resized".to_string(),
+                Err(error) => {
+                    tracing::warn!(session = %id, "stop for a new size: {}", error.code);
+                    self.lives.lock().unwrap().entry(user).or_insert(live);
+                    return Err(OpenError::new(
+                        "resize_failed",
+                        "The browser could not restart at the new size. Try again in a moment.",
+                    ));
+                }
+            };
+            self.refits.lock().unwrap().insert(user, Instant::now());
+            live.finish(&reason, None);
+        }
+        self.open_held(user, params).await
     }
 
     /// RAST's session for the account: its running one (after a package
@@ -267,12 +330,24 @@ impl Hub {
         live.viewer_joined();
     }
 
+    /// A session started for a window that left before it joined: with no
+    /// window on it, it stops after [`IDLE_STOP`] as any other.
+    pub fn unwatched(&self, live: &Arc<Live>) {
+        if live.viewer_count() == 0 && !live.ended() {
+            self.arm_idle(live);
+        }
+    }
+
     /// A window left. With none left the session stops after
     /// [`IDLE_STOP`].
     pub fn viewer_left(&self, live: &Arc<Live>) {
         if !live.viewer_left() || live.ended() {
             return;
         }
+        self.arm_idle(live);
+    }
+
+    fn arm_idle(&self, live: &Arc<Live>) {
         let me = self.me.clone();
         let (user, id, wait) = (
             live.info.user_id,
@@ -282,6 +357,14 @@ impl Hub {
         live.set_idle_timer(tokio::spawn(async move {
             tokio::time::sleep(wait).await;
             if let Some(hub) = me.upgrade() {
+                // A window that joined while this timer was set (between the
+                // count and the arming) keeps the session.
+                if hub
+                    .attach(user, &id)
+                    .is_some_and(|live| live.viewer_count() > 0)
+                {
+                    return;
+                }
                 hub.stop_if(user, &id, "idle").await;
             }
         }));
@@ -584,6 +667,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refit_that_cannot_stop_the_browser_keeps_it() {
+        let f = fixture(7).await;
+        f.mock
+            .state
+            .lock()
+            .unwrap()
+            .answers
+            .remove(&format!("DELETE /v1/sessions/{ID}"));
+        f.mock.answer(
+            &format!("DELETE /v1/sessions/{ID}"),
+            503,
+            json!({"error": {"code": "busy", "message": "m"}}),
+        );
+        let hub = Hub::new(f.mock.host.clone());
+        let live = hub.open(7, &params()).await.unwrap();
+        let mut wider = params();
+        wider.width = 1600;
+        let error = hub.refit(7, ID, &wider).await.unwrap_err();
+        assert_eq!(error.code, "resize_failed");
+        assert!(!live.ended());
+        assert!(Arc::ptr_eq(&hub.current(7).unwrap(), &live));
+    }
+
+    #[tokio::test]
     async fn a_second_window_gets_the_same_session() {
         let f = fixture(7).await;
         let hub = Hub::new(f.mock.host.clone());
@@ -808,6 +915,70 @@ mod tests {
         assert!(
             matches!(live.welcome().await.last(), Some(crate::protocol::Outgoing::Ended { reason, .. }) if reason == "revoked")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_whose_window_left_before_it_started_stops_when_idle() {
+        let f = fixture(7).await;
+        let hub = Hub::with_idle(f.mock.host.clone(), Duration::from_secs(60));
+        let live = hub.open(7, &params()).await.unwrap();
+        // The window that asked is gone: nobody joins.
+        hub.unwatched(&live);
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(live.ended());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unwatched_session_that_a_window_joined_keeps_running() {
+        let f = fixture(7).await;
+        let hub = Hub::with_idle(f.mock.host.clone(), Duration::from_secs(60));
+        let live = hub.open(7, &params()).await.unwrap();
+        hub.viewer_joined(&live);
+        hub.unwatched(&live);
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert!(!live.ended());
+    }
+
+    #[tokio::test]
+    async fn refits_wait_a_few_seconds_between_them() {
+        let f = fixture(7).await;
+        let hub = Hub::new(f.mock.host.clone());
+        hub.open(7, &params()).await.unwrap();
+        let mut wider = params();
+        wider.width = 1600;
+        hub.refit(7, ID, &wider).await.unwrap();
+        let again = hub.refit(7, ID, &params()).await.unwrap_err();
+        assert_eq!(again.code, "resize_failed");
+        assert!(again.message.contains("few seconds"), "{}", again.message);
+    }
+
+    #[tokio::test]
+    async fn a_refit_hides_the_old_session_before_it_stops_it() {
+        // Its end, heard from RAST's poll or its control socket while the
+        // stop runs, must not end it as anything but `resized`.
+        let f = fixture(7).await;
+        let hub = Hub::new(f.mock.host.clone());
+        let live = hub.open(7, &params()).await.unwrap();
+        let mut heard = live.subscribe();
+        let mut wider = params();
+        wider.width = 1600;
+        let refit = hub.refit(7, ID, &wider);
+        let racer = async {
+            // The stop is under way: the control socket closes.
+            tokio::task::yield_now().await;
+            hub.end(7, ID, "exited", Some("disconnected")).await;
+        };
+        let (result, ()) = tokio::join!(refit, racer);
+        result.unwrap();
+        loop {
+            if let crate::protocol::Outgoing::Ended { reason, .. } = heard.recv().await.unwrap() {
+                assert_eq!(reason, "resized");
+                break;
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

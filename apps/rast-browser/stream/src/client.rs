@@ -108,6 +108,8 @@ struct Core {
     r_report: (Option<f64>, Option<f64>),
     /// When R's last key frame request was taken.
     r_key_at: Option<f64>,
+    /// Pongs on the `input` channel, at most every 0.1 s.
+    r_pongs: rtc::PongGate,
 }
 
 struct Shared {
@@ -116,6 +118,10 @@ struct Shared {
     /// R's pipeline while the window has one. Taken out of the lock before
     /// any call into it, and never dropped from one of its callbacks.
     rtc: Mutex<Option<Arc<Rtc>>>,
+    /// R's outbox for the window (pongs), set and cleared with `rtc`. The
+    /// channel's callbacks use this, never `rtc`: an `Arc<Rtc>` held there
+    /// could be the last one, and dropping R on webrtcbin's thread hangs.
+    rtc_out: Mutex<Option<std::sync::mpsc::SyncSender<String>>>,
     input_errors: AtomicU32,
     /// This connection's clipboard once its X connection is up.
     clipboard: Mutex<Option<Arc<Clipboard>>>,
@@ -298,6 +304,7 @@ impl Shared {
     /// Ends R: the pipeline is dropped here, outside every lock.
     fn stop_rtc(&self) {
         self.back_to_w();
+        lock(&self.rtc_out).take();
         let rtc = lock(&self.rtc).take();
         drop(rtc);
     }
@@ -333,9 +340,17 @@ impl Shared {
             }
             rtc::Event::Input(value) => {
                 // Only a checked peer's (rtc.rs), and only while R is in use.
-                if lock(&self.core).r && value.get("type").and_then(Value::as_str) == Some("input")
-                {
+                if !lock(&self.core).r {
+                    return;
+                }
+                if value.get("type").and_then(Value::as_str) == Some("input") {
                     self.on_input(&value);
+                } else if let Some(pong) = rtc::pong_for(&value) {
+                    let allowed = lock(&self.core).r_pongs.allow(secs());
+                    // Queued for the `rtc-send` thread (rtc.rs).
+                    if allowed && let Some(out) = lock(&self.rtc_out).as_ref() {
+                        let _ = out.try_send(pong);
+                    }
                 }
             }
             rtc::Event::KeyFrame => {
@@ -775,7 +790,11 @@ fn on_message(
                 }
             });
             match Rtc::start(events) {
-                Ok(started) => *lock(&shared.rtc) = Some(Arc::new(started)),
+                Ok(started) => {
+                    *lock(&shared.rtc_out) = started.outbox();
+                    let old = lock(&shared.rtc).replace(Arc::new(started));
+                    drop(old);
+                }
                 Err(e) => {
                     log(&format!("rtc: {e}"));
                     shared.send_json(&json!({"type": "rtc.state", "state": "failed"}));
@@ -878,6 +897,7 @@ pub fn serve(env: Arc<Env>, stream: UnixStream) {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         env: env.clone(),
         rtc: Mutex::new(None),
+        rtc_out: Mutex::new(None),
         input_errors: AtomicU32::new(0),
         clipboard: Mutex::new(None),
         writer: Mutex::new(writer),
@@ -897,6 +917,7 @@ pub fn serve(env: Arc<Env>, stream: UnixStream) {
             r_kbps: None,
             r_report: (None, None),
             r_key_at: None,
+            r_pongs: rtc::PongGate::default(),
         }),
         wake: Condvar::new(),
         closers: Mutex::new(vec![closer]),

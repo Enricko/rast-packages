@@ -501,6 +501,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn after_an_end_the_same_window_starts_a_new_browser() {
+        let (addr, mock, _dir) = serve_app(7).await;
+        let mut window = connect(addr, "t0ken", r#"{"id":7}"#).await.unwrap();
+        let start = json!({"type": "start", "width": 800, "height": 600});
+        say(&mut window, start.clone()).await;
+        next_of(&mut window, "ready").await;
+        say(&mut window, json!({"type": "close"})).await;
+        assert_eq!(next_of(&mut window, "ended").await["reason"], "stopped");
+        // "Start again" on the same socket.
+        say(&mut window, start).await;
+        assert_eq!(next_of(&mut window, "ready").await["sessionId"], ID);
+        let posts = mock
+            .seen()
+            .iter()
+            .filter(|s| s.method == "POST" && s.path == "/v1/sessions")
+            .count();
+        assert_eq!(posts, 2);
+    }
+
+    const ID2: &str = "s0b1c2d3e4f5a6978";
+
+    /// RAST's next start answers with a second session.
+    fn second_session(mock: &Mock) {
+        let mut session = mock.state.lock().unwrap().answers["POST /v1/sessions"][0]
+            .1
+            .clone();
+        session["sessionId"] = json!(ID2);
+        session["width"] = json!(1000);
+        session["height"] = json!(700);
+        mock.answer("POST /v1/sessions", 200, session);
+        mock.answer(
+            &format!("DELETE /v1/sessions/{ID2}"),
+            200,
+            json!({"ended": true}),
+        );
+    }
+
+    #[tokio::test]
+    async fn fit_restarts_the_browser_at_the_windows_size_and_other_windows_follow() {
+        let (addr, mock, _dir) = serve_app(7).await;
+        second_session(&mock);
+        let mut first = connect(addr, "t0ken", r#"{"id":7}"#).await.unwrap();
+        say(
+            &mut first,
+            json!({"type": "start", "width": 800, "height": 600}),
+        )
+        .await;
+        next_of(&mut first, "ready").await;
+        let mut second = connect(addr, "t0ken", r#"{"id":7}"#).await.unwrap();
+        say(&mut second, json!({"type": "attach", "sessionId": ID})).await;
+        next_of(&mut second, "ready").await;
+        say(
+            &mut second,
+            json!({"type": "fit", "width": 1001, "height": 700, "scale": 1, "audio": false}),
+        )
+        .await;
+        assert_eq!(next_of(&mut second, "starting").await["type"], "starting");
+        let ready = next_of(&mut second, "ready").await;
+        assert_eq!(ready["sessionId"], ID2);
+        assert!(
+            mock.seen()
+                .iter()
+                .any(|s| s.method == "DELETE" && s.path == format!("/v1/sessions/{ID}"))
+        );
+        let post = mock
+            .seen()
+            .into_iter()
+            .filter(|s| s.method == "POST" && s.path == "/v1/sessions")
+            .nth(1)
+            .expect("a second start");
+        assert_eq!(
+            (post.body["width"].clone(), post.body["height"].clone()),
+            (json!(1000), json!(700))
+        );
+        // The other window hears why, and its start picks up the new one.
+        assert_eq!(next_of(&mut first, "ended").await["reason"], "resized");
+        say(
+            &mut first,
+            json!({"type": "start", "width": 800, "height": 600}),
+        )
+        .await;
+        assert_eq!(next_of(&mut first, "ready").await["sessionId"], ID2);
+        let posts = mock
+            .seen()
+            .iter()
+            .filter(|s| s.method == "POST" && s.path == "/v1/sessions")
+            .count();
+        assert_eq!(posts, 2, "the other window starts nothing new");
+    }
+
+    #[tokio::test]
+    async fn fit_at_the_same_size_changes_nothing() {
+        let (addr, mock, _dir) = serve_app(7).await;
+        let mut window = connect(addr, "t0ken", r#"{"id":7}"#).await.unwrap();
+        say(
+            &mut window,
+            json!({"type": "start", "width": 1280, "height": 720}),
+        )
+        .await;
+        next_of(&mut window, "ready").await;
+        say(
+            &mut window,
+            json!({"type": "fit", "width": 1281, "height": 721}),
+        )
+        .await;
+        say(&mut window, json!({"type": "ping", "t": 1.0})).await;
+        loop {
+            let answer = next(&mut window).await;
+            if answer["type"] == "pong" {
+                break;
+            }
+            // (The test's browser has no picture: `no_picture` is expected.)
+            assert!(
+                !["starting", "ended"].contains(&answer["type"].as_str().unwrap())
+                    && (answer["type"] != "error" || answer["code"] == "no_picture"),
+                "no restart: {answer}"
+            );
+        }
+        assert!(!mock.seen().iter().any(|s| s.method == "DELETE"));
+    }
+
+    #[tokio::test]
     async fn a_second_window_of_the_account_attaches_and_other_accounts_cannot() {
         let (addr, _mock, _dir) = serve_app(7).await;
         let mut first = connect(addr, "t0ken", r#"{"id":7}"#).await.unwrap();

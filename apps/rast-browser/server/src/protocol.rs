@@ -13,6 +13,10 @@ pub enum Incoming {
     /// Start the account's browser (or pick up the one that runs).
     #[serde(rename = "start")]
     Start(StartParams),
+    /// Restart the account's browser at this size (the window's "Fit to
+    /// window"); the tabs come back through Chrome's own restore.
+    #[serde(rename = "fit")]
+    Fit(StartParams),
     /// Pick up the account's running browser. `session_id` is a hint.
     #[serde(rename = "attach")]
     Attach { session_id: String },
@@ -151,6 +155,7 @@ impl Incoming {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Start(_) => "start",
+            Self::Fit(_) => "fit",
             Self::Attach { .. } => "attach",
             Self::TabNew { .. } => "tab.new",
             Self::TabClose { .. } => "tab.close",

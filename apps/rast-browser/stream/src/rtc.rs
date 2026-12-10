@@ -404,6 +404,9 @@ pub struct Rtc {
     check: Arc<PeerCheck>,
     stop: Arc<AtomicBool>,
     stats: Option<std::thread::JoinHandle<()>>,
+    /// Text for the window on the `input` channel, sent by the `rtc-send`
+    /// thread: a webrtcbin callback must not call into webrtcbin.
+    outbox: Mutex<Option<std::sync::mpsc::SyncSender<String>>>,
 }
 
 impl Rtc {
@@ -508,6 +511,7 @@ impl Rtc {
             check: check.clone(),
             stop: Arc::new(AtomicBool::new(false)),
             stats: None,
+            outbox: Mutex::new(None),
         };
         let channel = webrtc.emit_by_name::<Option<gst_webrtc::WebRTCDataChannel>>(
             "create-data-channel",
@@ -523,6 +527,25 @@ impl Rtc {
         let Some(channel) = channel else {
             return Err("the input channel could not be made".to_string());
         };
+        {
+            // Ends when the outbox goes with this Rtc.
+            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(8);
+            let weak = channel.downgrade();
+            std::thread::Builder::new()
+                .name("rtc-send".into())
+                .spawn(move || {
+                    while let Ok(text) = rx.recv() {
+                        let Some(channel) = weak.upgrade() else {
+                            return;
+                        };
+                        channel.send_string(Some(&text));
+                    }
+                })
+                .map_err(|e| format!("rtc-send: {e}"))?;
+            *rtc.outbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+        }
         {
             let events = events.clone();
             channel.connect_on_open(move |_| events(Event::ChannelOpen));
@@ -688,9 +711,52 @@ impl Rtc {
     }
 }
 
+/// The answer to the window's `ping {t}` on the `input` channel: it times
+/// R's path with it and goes back to W when the answers stop
+/// (PROTOCOL.md, "WebRTC (R)").
+pub fn pong_for(message: &serde_json::Value) -> Option<String> {
+    if message.get("type").and_then(serde_json::Value::as_str) != Some("ping") {
+        return None;
+    }
+    let t = message.get("t")?.as_f64().filter(|t| t.is_finite())?;
+    Some(serde_json::json!({"type": "pong", "t": t}).to_string())
+}
+
+/// Pongs go out at most every 0.1 s, whatever the window sends.
+#[derive(Debug, Default)]
+pub struct PongGate {
+    last: Option<f64>,
+}
+
+impl PongGate {
+    pub fn allow(&mut self, now: f64) -> bool {
+        if self.last.is_some_and(|last| now - last < 0.1 - 1e-9) {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
+impl Rtc {
+    /// Where text for the window on the `input` channel goes: the
+    /// `rtc-send` thread sends it (a full outbox drops it). The thread holds
+    /// the channel weakly, so it never keeps R alive.
+    pub fn outbox(&self) -> Option<std::sync::mpsc::SyncSender<String>> {
+        self.outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
 impl Drop for Rtc {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         if let Some(channel) = self
             .channel
             .lock()
@@ -708,6 +774,28 @@ impl Drop for Rtc {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_ping_on_the_channel_gets_its_pong_at_most_ten_times_a_second() {
+        let ping = serde_json::json!({"type": "ping", "t": 1234.5});
+        assert_eq!(
+            pong_for(&ping).as_deref(),
+            Some(r#"{"t":1234.5,"type":"pong"}"#)
+        );
+        assert_eq!(pong_for(&serde_json::json!({"type": "ping"})), None);
+        assert_eq!(
+            pong_for(&serde_json::json!({"type": "ping", "t": "x"})),
+            None
+        );
+        assert_eq!(
+            pong_for(&serde_json::json!({"type": "input", "t": 1})),
+            None
+        );
+        let mut gate = PongGate::default();
+        assert!(gate.allow(10.0));
+        assert!(!gate.allow(10.05), "too soon");
+        assert!(gate.allow(10.1));
+    }
     use super::*;
 
     const CERT: &str = "-----BEGIN CERTIFICATE-----

@@ -82,7 +82,14 @@ pub async fn serve(mut socket: WebSocket, hub: Arc<Hub>, user: i64) {
             Some(params) = retry.recv() => conn.start(params).await,
         }
     }
+    // A start or fit still under way answers into a closed channel, and
+    // `handed` lets its session stop when idle; one answered already waits
+    // in the channel and is handled the same way.
+    joined.close();
     conn.leave().await;
+    while let Ok(Ok(live)) = joined.try_recv() {
+        hub.unwatched(&live);
+    }
 }
 
 struct Conn {
@@ -142,8 +149,9 @@ impl Conn {
         };
         match message {
             Incoming::Start(params) => self.start(params).await,
+            Incoming::Fit(params) => self.fit(params).await,
             Incoming::Attach { session_id } => {
-                if self.live.is_some() || self.starting {
+                if self.running().is_some() || self.starting {
                     return;
                 }
                 match self.hub.attach(self.user, &session_id) {
@@ -244,7 +252,7 @@ impl Conn {
                 }
             }
             command => {
-                let Some(live) = self.live.clone() else {
+                let Some(live) = self.running().cloned() else {
                     self.say(Outgoing::error("not_started", "Start the browser first."))
                         .await;
                     return;
@@ -259,8 +267,13 @@ impl Conn {
         }
     }
 
+    /// The session this window follows, while it runs.
+    fn running(&self) -> Option<&Arc<Live>> {
+        self.live.as_ref().filter(|live| !live.ended())
+    }
+
     async fn start(&mut self, params: StartParams) {
-        if self.live.is_some() || self.starting {
+        if self.running().is_some() || self.starting {
             return; // already on its way
         }
         self.stop_waiting();
@@ -269,7 +282,38 @@ impl Conn {
         self.say(Outgoing::Starting).await;
         let (hub, user, joined) = (self.hub.clone(), self.user, self.joined.clone());
         tokio::spawn(async move {
-            let _ = joined.send(hub.open(user, &params).await).await;
+            handed(&hub, &joined, hub.open(user, &params).await).await;
+        });
+    }
+
+    /// "Fit to window": the account's browser again at this window's size.
+    /// Nothing happens when the size is the session's already.
+    async fn fit(&mut self, params: StartParams) {
+        if self.starting {
+            return;
+        }
+        let Some(live) = self.running().cloned() else {
+            self.say(Outgoing::error("not_started", "Start the browser first."))
+                .await;
+            return;
+        };
+        // The window that shows the page fits it (any window when there is
+        // no picture).
+        if live.video().is_some_and(|v| !v.is_viewer(self.sink.id)) {
+            return;
+        }
+        let screen = crate::protocol::screen(&params);
+        if (screen.width, screen.height) == (live.info.width, live.info.height) {
+            return;
+        }
+        self.stop_waiting();
+        self.starting = true;
+        self.params = Some(params.clone());
+        self.say(Outgoing::Starting).await;
+        let (hub, user, joined) = (self.hub.clone(), self.user, self.joined.clone());
+        let id = live.info.session_id.clone();
+        tokio::spawn(async move {
+            handed(&hub, &joined, hub.refit(user, &id, &params).await).await;
         });
     }
 
@@ -314,7 +358,10 @@ impl Conn {
                 }
                 self.say(Outgoing::error(&error.code, &error.message)).await;
             }
+            Ok(live) if self.live.as_ref().is_some_and(|l| Arc::ptr_eq(l, &live)) => {}
             Ok(live) => {
+                // A window that followed an ended session lets it go first.
+                self.drop_live().await;
                 self.hub.viewer_joined(&live);
                 let mut heard = live.subscribe();
                 let out = self.out.clone();
@@ -354,6 +401,11 @@ impl Conn {
     /// The window left.
     async fn leave(&mut self) {
         self.stop_waiting();
+        self.drop_live().await;
+    }
+
+    /// This window no longer follows its session.
+    async fn drop_live(&mut self) {
         if let Some(forwarder) = self.forwarder.take() {
             forwarder.abort();
         }
@@ -364,6 +416,18 @@ impl Conn {
             }
             self.hub.viewer_left(&live);
         }
+    }
+}
+
+/// Hands a start's result to its window. A window that left meanwhile
+/// leaves a session no window joined: it stops when idle, as any other.
+async fn handed(
+    hub: &Hub,
+    joined: &mpsc::Sender<Result<Arc<Live>, OpenError>>,
+    result: Result<Arc<Live>, OpenError>,
+) {
+    if let Err(mpsc::error::SendError(Ok(live))) = joined.send(result).await {
+        hub.unwatched(&live);
     }
 }
 
@@ -395,6 +459,7 @@ async fn run(live: &Live, command: Incoming) -> Result<(), CmdError> {
         Incoming::Stop { tab_id } => live.stop_loading(tab_id.as_deref()).await,
         // Handled before this call.
         Incoming::Start(_)
+        | Incoming::Fit(_)
         | Incoming::Attach { .. }
         | Incoming::Close
         | Incoming::Clipboard { .. }
