@@ -16,11 +16,14 @@
 
 mod address;
 mod cdp;
+mod downloads;
+mod files;
 mod host;
 mod hub;
 mod live;
 mod protocol;
 mod tabs;
+mod uploads;
 mod video;
 mod window;
 

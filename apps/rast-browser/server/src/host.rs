@@ -1,7 +1,8 @@
 //! RAST's host API (`RAST_HOST_SOCKET`): HTTP/1.1 over a Unix socket. This
 //! is the client for what RAST Browser uses of host API 12 and 13: the
-//! encoder lease a session holds and the `/v1/sessions` routes
-//! (`docs/BROWSER-DESIGN.md` §18.3).
+//! encoder lease a session holds, the `/v1/sessions` routes, and the file
+//! routes that move downloads and uploads (`docs/BROWSER-DESIGN.md` §18.3).
+//! No file name or path reaches a log here.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -22,6 +23,13 @@ const START_TIMEOUT: Duration = Duration::from_secs(105);
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// The long poll waits at most this long on RAST's side.
 pub const WATCH_SECS: u32 = 50;
+/// One piece of a chunked upload (RAST takes at most 8 MiB).
+pub const UPLOAD_PIECE: usize = 8 * 1024 * 1024;
+/// One read of a file in the account's RAST files (RAST answers at most
+/// 64 MiB).
+pub const READ_PIECE: u64 = 8 * 1024 * 1024;
+/// A call that moves one piece of a file.
+const FILE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// What a call to RAST came back with when it did not work out.
 #[derive(Debug, Clone, PartialEq)]
@@ -252,6 +260,26 @@ impl Host {
         path: &str,
         body: Option<&Value>,
     ) -> HostResult<(u16, Value)> {
+        let payload = body.map(|b| Bytes::from(b.to_string()));
+        let kind = payload.as_ref().map(|_| "application/json");
+        let (status, _, bytes) = self
+            .send(method, path, kind, payload.unwrap_or_default())
+            .await?;
+        Ok((
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        ))
+    }
+
+    /// One request with a body of any kind; the answer's status, headers
+    /// and bytes.
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        content_type: Option<&str>,
+        payload: Bytes,
+    ) -> HostResult<(u16, hyper::HeaderMap, Bytes)> {
         let reach = |e: &dyn std::fmt::Display| {
             HostError::unreachable(format!("RAST could not be reached: {e}"))
         };
@@ -262,30 +290,40 @@ impl Host {
             .await
             .map_err(|e| reach(&e))?;
         tokio::spawn(connection);
-        let payload = body.map(|b| Bytes::from(b.to_string()));
         let mut request = Request::builder()
             .method(method)
             .uri(path)
             .header("host", "rast")
             .header("authorization", format!("Bearer {}", self.token));
-        if payload.is_some() {
-            request = request.header("content-type", "application/json");
+        if let Some(kind) = content_type {
+            request = request.header("content-type", kind);
         }
-        let request = request
-            .body(Full::new(payload.unwrap_or_default()))
-            .map_err(|e| reach(&e))?;
+        let request = request.body(Full::new(payload)).map_err(|e| reach(&e))?;
         let response = sender.send_request(request).await.map_err(|e| reach(&e))?;
         let status = response.status().as_u16();
+        let headers = response.headers().clone();
         let bytes = response
             .into_body()
             .collect()
             .await
             .map_err(|e| reach(&e))?
             .to_bytes();
-        Ok((
-            status,
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        ))
+        Ok((status, headers, bytes))
+    }
+
+    /// [`Self::send`] within `timeout`.
+    async fn send_within(
+        &self,
+        method: Method,
+        path: &str,
+        content_type: Option<&str>,
+        payload: Bytes,
+        timeout: Duration,
+    ) -> HostResult<(u16, hyper::HeaderMap, Bytes)> {
+        match tokio::time::timeout(timeout, self.send(method, path, content_type, payload)).await {
+            Ok(done) => done,
+            Err(_) => Err(HostError::unreachable("RAST took too long to answer")),
+        }
     }
 
     /// A call whose answer is the typed body, or RAST's error.
@@ -394,6 +432,170 @@ impl Host {
     }
 }
 
+impl Host {
+    /// `POST /v1/files/mkdir`; a folder that is there already is fine (409).
+    pub async fn ensure_folder(&self, user: i64, path: &str) -> HostResult<()> {
+        let body = json!({"userId": user, "path": path});
+        let (status, answer) = self
+            .request(Method::POST, "/v1/files/mkdir", Some(&body), CALL_TIMEOUT)
+            .await?;
+        if (200..300).contains(&status) || status == 409 {
+            Ok(())
+        } else {
+            Err(HostError::from_answer(status, &answer))
+        }
+    }
+
+    /// `POST /v1/files/upload/init`: the upload's id and the name RAST
+    /// gave the file (`report (1).pdf` when the name was taken).
+    pub async fn upload_init(
+        &self,
+        user: i64,
+        dir: &str,
+        name: &str,
+        size: u64,
+    ) -> HostResult<(String, String)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Init {
+            upload_id: String,
+            name: String,
+        }
+        let body = json!({"userId": user, "dir": dir, "name": name, "size": size});
+        let init: Init = self
+            .typed(
+                Method::POST,
+                "/v1/files/upload/init",
+                Some(&body),
+                CALL_TIMEOUT,
+            )
+            .await?;
+        if !valid_upload_id(&init.upload_id) {
+            return Err(bad_answer("an upload id"));
+        }
+        Ok((init.upload_id, init.name))
+    }
+
+    /// `PUT /v1/files/upload/chunk`: the bytes RAST holds now.
+    pub async fn upload_chunk(&self, id: &str, offset: u64, bytes: Bytes) -> HostResult<u64> {
+        let path = format!(
+            "/v1/files/upload/chunk?uploadId={}&offset={offset}",
+            upload_id(id)?
+        );
+        let (status, _, answer) = self
+            .send_within(
+                Method::PUT,
+                &path,
+                Some("application/octet-stream"),
+                bytes,
+                FILE_TIMEOUT,
+            )
+            .await?;
+        let answer: Value = serde_json::from_slice(&answer).unwrap_or(Value::Null);
+        if !(200..300).contains(&status) {
+            return Err(HostError::from_answer(status, &answer));
+        }
+        answer["received"]
+            .as_u64()
+            .ok_or_else(|| bad_answer("the bytes received"))
+    }
+
+    /// `POST /v1/files/upload/complete`: the file's path in the account's
+    /// files.
+    pub async fn upload_complete(&self, id: &str) -> HostResult<String> {
+        let path = format!("/v1/files/upload/complete?uploadId={}", upload_id(id)?);
+        let answer: Value = self.typed(Method::POST, &path, None, FILE_TIMEOUT).await?;
+        answer["entry"]["path"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| bad_answer("the file's path"))
+    }
+
+    /// `DELETE /v1/files/upload`.
+    pub async fn upload_cancel(&self, id: &str) -> HostResult<()> {
+        let path = format!("/v1/files/upload?uploadId={}", upload_id(id)?);
+        let (status, answer) = self
+            .request(Method::DELETE, &path, None, CALL_TIMEOUT)
+            .await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(HostError::from_answer(status, &answer))
+        }
+    }
+
+    /// `POST /v1/files/bytes` with a range: up to `length` bytes from
+    /// `offset`, and the file's whole size.
+    pub async fn read_file(
+        &self,
+        user: i64,
+        path: &str,
+        offset: u64,
+        length: u64,
+    ) -> HostResult<(Bytes, u64)> {
+        let body = json!({"userId": user, "path": path, "offset": offset, "length": length});
+        let (status, headers, bytes) = self
+            .send_within(
+                Method::POST,
+                "/v1/files/bytes",
+                Some("application/json"),
+                Bytes::from(body.to_string()),
+                FILE_TIMEOUT,
+            )
+            .await?;
+        if !(200..300).contains(&status) {
+            let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            return Err(HostError::from_answer(status, &answer));
+        }
+        let size = headers
+            .get("x-rast-file-size")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(|| bad_answer("the file's size"))?;
+        if bytes.len() as u64 > length {
+            return Err(bad_answer("a range"));
+        }
+        Ok((bytes, size))
+    }
+
+    /// `POST /v1/audit`.
+    pub async fn audit(&self, entry: &Value) -> HostResult<()> {
+        let (status, answer) = self
+            .request(Method::POST, "/v1/audit", Some(entry), CALL_TIMEOUT)
+            .await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(HostError::from_answer(status, &answer))
+        }
+    }
+}
+
+fn valid_upload_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn upload_id(id: &str) -> HostResult<&str> {
+    if valid_upload_id(id) {
+        Ok(id)
+    } else {
+        Err(bad_id())
+    }
+}
+
+fn bad_answer(what: &str) -> HostError {
+    HostError {
+        status: 0,
+        code: "bad_answer".into(),
+        message: format!("RAST's answer lacked {what}."),
+        detail: Value::Null,
+    }
+}
+
 fn bad_id() -> HostError {
     HostError {
         status: 400,
@@ -434,6 +636,8 @@ pub mod mock {
         pub path: String,
         pub auth: String,
         pub body: Value,
+        /// The body's length in bytes.
+        pub len: usize,
     }
 
     #[derive(Default)]
@@ -442,6 +646,12 @@ pub mod mock {
         /// `"METHOD /path?query"` (the path without the query matches too)
         /// → answers, the last one repeating.
         pub answers: HashMap<String, VecDeque<(u16, Value)>>,
+        /// Answers of raw bytes with an `X-Rast-File-Size` header, by route
+        /// as `answers`: (status, size, bytes).
+        pub raw: HashMap<String, VecDeque<(u16, u64, Vec<u8>)>>,
+        /// The bytes `PUT /v1/files/upload/chunk` received, in order; that
+        /// route answers `{received}` by itself unless an answer is queued.
+        pub uploaded: Vec<u8>,
     }
 
     pub struct Mock {
@@ -477,6 +687,20 @@ pub mod mock {
                 .push_back((status, body));
         }
 
+        pub fn answer_bytes(&self, route: &str, status: u16, size: u64, bytes: &[u8]) {
+            self.state
+                .lock()
+                .unwrap()
+                .raw
+                .entry(route.to_string())
+                .or_default()
+                .push_back((status, size, bytes.to_vec()));
+        }
+
+        pub fn uploaded(&self) -> Vec<u8> {
+            self.state.lock().unwrap().uploaded.clone()
+        }
+
         pub fn seen(&self) -> Vec<Seen> {
             self.state.lock().unwrap().seen.clone()
         }
@@ -498,7 +722,7 @@ pub mod mock {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let bytes: Bytes = axum::body::to_bytes(request.into_body(), 1 << 20)
+        let bytes: Bytes = axum::body::to_bytes(request.into_body(), 16 << 20)
             .await
             .unwrap_or_default();
         let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -508,8 +732,32 @@ pub mod mock {
             path: path.clone(),
             auth,
             body,
+            len: bytes.len(),
         });
         let bare = path.split('?').next().unwrap_or("").to_string();
+        for key in [format!("{method} {path}"), format!("{method} {bare}")] {
+            if let Some(queue) = state.raw.get_mut(&key) {
+                let (status, size, bytes) = if queue.len() > 1 {
+                    queue.pop_front().unwrap()
+                } else {
+                    queue.front().cloned().unwrap()
+                };
+                return (
+                    StatusCode::from_u16(status).unwrap(),
+                    [("x-rast-file-size", size.to_string())],
+                    bytes,
+                )
+                    .into_response();
+            }
+        }
+        if method == "PUT"
+            && bare == "/v1/files/upload/chunk"
+            && !state.answers.contains_key("PUT /v1/files/upload/chunk")
+        {
+            state.uploaded.extend_from_slice(&bytes);
+            let received = state.uploaded.len();
+            return axum::Json(serde_json::json!({ "received": received })).into_response();
+        }
         for key in [format!("{method} {path}"), format!("{method} {bare}")] {
             if let Some(queue) = state.answers.get_mut(&key) {
                 let (status, body) = if queue.len() > 1 {

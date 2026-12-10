@@ -246,7 +246,7 @@ impl Hub {
         };
         let me = self.me.clone();
         let closed_id = id.clone();
-        let live = Live::start(info, cdp, events, video, move || {
+        let live = Live::start(info, cdp, events, video, self.host.clone(), move || {
             // The browser's control connection ended.
             if let Some(hub) = me.upgrade() {
                 tokio::spawn(async move {

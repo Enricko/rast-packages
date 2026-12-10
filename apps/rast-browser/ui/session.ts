@@ -2,6 +2,8 @@
 // sends (PROTOCOL.md) and the state they add up to. Pure, so the tests run
 // without a DOM.
 
+import { parseDownload, type DownloadItem } from "./files";
+
 export interface Tab {
   id: string;
   title: string;
@@ -46,9 +48,14 @@ export type ServerMessage =
   | { type: "error"; code: string; message: string }
   | { type: "viewer"; active: boolean }
   | { type: "cursor"; serial: number; width?: number; height?: number; xhot?: number; yhot?: number; rgba?: string }
-  | { type: "clipboard"; text: string };
+  | { type: "clipboard"; text: string }
+  | ({ type: "download" } & DownloadItem)
+  | { type: "chooser"; id: number; multiple: boolean; accept: string }
+  | { type: "chooser.closed"; id: number; done: boolean; code: string }
+  | { type: "upload.progress"; id: number; received: number; total: number };
 
 const str = (v: unknown, max = 4096): string => (typeof v === "string" ? v.slice(0, max) : "");
+const chooserId = (v: unknown): boolean => typeof v === "number" && Number.isInteger(v) && v > 0 && v < 2 ** 32;
 
 /** One server message, or null when the text is not one we know. */
 export function parseServerMessage(text: string): ServerMessage | null {
@@ -101,6 +108,16 @@ export function parseServerMessage(text: string): ServerMessage | null {
       const rgba = typeof v.rgba === "string" && v.rgba.length <= 90_000 ? v.rgba : undefined;
       return { type: "cursor", serial, width: n(v.width), height: n(v.height), xhot: n(v.xhot), yhot: n(v.yhot), rgba };
     }
+    case "download": {
+      const item = parseDownload(v);
+      return item ? { type: "download", ...item } : null;
+    }
+    case "chooser":
+      return chooserId(v.id) ? { type: "chooser", id: v.id as number, multiple: v.multiple === true, accept: str(v.accept, 1024) } : null;
+    case "chooser.closed":
+      return chooserId(v.id) ? { type: "chooser.closed", id: v.id as number, done: v.done === true, code: str(v.code, 32) } : null;
+    case "upload.progress":
+      return chooserId(v.id) ? { type: "upload.progress", id: v.id as number, received: Math.max(0, Number(v.received) || 0), total: Math.max(0, Number(v.total) || 0) } : null;
     case "clipboard":
       // The page's copied text: at most 1 MiB from the server.
       return typeof v.text === "string" && v.text.length > 0 && v.text.length <= 1024 * 1024 ? { type: "clipboard", text: v.text } : null;
@@ -132,6 +149,10 @@ export function reduce(state: SessionState, m: ServerMessage): SessionState {
       return { ...state, viewer: m.active };
     case "cursor":
     case "clipboard":
+    case "download":
+    case "chooser":
+    case "chooser.closed":
+    case "upload.progress":
       return state;
     case "error": {
       // A start that failed leaves the window waiting to try again.

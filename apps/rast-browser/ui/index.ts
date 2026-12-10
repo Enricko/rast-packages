@@ -7,6 +7,8 @@
 import type { AppContext, AppInstance } from "../../core/app";
 import { h } from "../../core/dom";
 import { iconEl } from "../../core/icons";
+import { modal, pickFiles } from "../../core/ui";
+import { chooserFailure, createUploadSender, deviceFilesFit, downloadActive, downloadStatus, type DownloadItem, type UploadSender } from "./files";
 import { audioSupported, createAudio, isAudioFrame } from "./audio";
 import { canDecode, createPicture } from "./picture";
 import { createRtc, type RtcLink, type RtcMessage } from "./rtc";
@@ -102,7 +104,16 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     onCommand: (command) => windowCommand(command),
   });
   const view = h("div", { class: "rbr-view" }, picture.element, stage);
-  const root = h("div", { class: "app-rbr" }, tabStrip, toolbar, noticeBar, view);
+  // A file chooser's upload, under the notice.
+  const uploadText = h("span", { class: "rbr-notice-text" });
+  const uploadStop = h("button", { class: "btn", type: "button" }, "Stop");
+  uploadStop.addEventListener("click", () => {
+    if (chooser) send({ type: "upload.cancel", id: chooser.id });
+  });
+  const uploadBar = h("div", { class: "rbr-notice rbr-upload", role: "status", hidden: true }, uploadText, uploadStop);
+  // Downloads, under the page.
+  const downloadsBar = h("div", { class: "rbr-downloads", ariaLabel: "Downloads", hidden: true });
+  const root = h("div", { class: "app-rbr" }, tabStrip, toolbar, noticeBar, uploadBar, view, downloadsBar);
   rtc = createRtc((message) => send(message), picture.video, (on) => picture.useVideo(on));
   /** Whether this window asked for R (it is the shown viewer). */
   let rtcWanted = false;
@@ -123,6 +134,180 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   // ------------------------------------------------------------- socket
   function send(message: Record<string, unknown>): void {
     if (socket?.readyState === WebSocket.OPEN && state.phase !== "connecting") socket.send(JSON.stringify(message));
+  }
+
+  function sendBinary(data: Uint8Array): boolean {
+    if (socket?.readyState !== WebSocket.OPEN || state.phase === "connecting") return false;
+    socket.send(data);
+    return true;
+  }
+
+  // ------------------------------------------------------------- files
+  interface OpenChooser {
+    id: number;
+    multiple: boolean;
+    accept: string;
+    /** Closes its dialog while it shows. */
+    closeDialog: (() => void) | null;
+    /** The person chose where the files come from. */
+    answered: boolean;
+    /** Its dialog closes because another window shows the page now. */
+    handedOver: boolean;
+    sender: UploadSender | null;
+    files: number;
+    total: number;
+  }
+  /** The page's open file chooser. */
+  let chooser: OpenChooser | null = null;
+  const downloads = new Map<string, DownloadItem>();
+
+  function showNotice(text: string, code: string): void {
+    state = { ...state, notice: text, noticeCode: code };
+    openNotice();
+    render();
+  }
+
+  function onChooser(id: number, multiple: boolean, accept: string): void {
+    endChooser();
+    chooser = { id, multiple, accept, closeDialog: null, answered: false, handedOver: false, sender: null, files: 0, total: 0 };
+    askWhere(chooser);
+  }
+
+  /** The shown window asks where the files come from. */
+  function askWhere(current: OpenChooser): void {
+    if (!state.viewer || current.answered || current.closeDialog) return;
+    const choose = (from: (c: OpenChooser) => void) => () => {
+      current.answered = true;
+      from(current);
+    };
+    current.closeDialog = modal({
+      title: current.multiple ? "Choose files for the page" : "Choose a file for the page",
+      body: current.multiple ? "The page asks for files. Choose them from this device or from your RAST files." : "The page asks for a file. Choose it from this device or from your RAST files.",
+      within: ctx.root,
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: () => undefined },
+        { label: "RAST files", onClick: choose((c) => void fromRast(c)) },
+        { label: "This device", variant: "primary", onClick: choose(fromDevice) },
+      ],
+      onClose: () => {
+        current.closeDialog = null;
+        if (!current.answered && !current.handedOver && chooser === current) send({ type: "upload.cancel", id: current.id });
+        current.handedOver = false;
+      },
+    });
+  }
+
+  function fromDevice(current: OpenChooser): void {
+    const input = h("input", { type: "file", hidden: true }) as HTMLInputElement;
+    input.multiple = current.multiple;
+    if (current.accept) input.accept = current.accept;
+    root.append(input);
+    input.addEventListener("cancel", () => {
+      input.remove();
+      if (chooser === current) send({ type: "upload.cancel", id: current.id });
+    });
+    input.addEventListener("change", () => {
+      const files = [...(input.files ?? [])];
+      input.remove();
+      if (chooser !== current) return;
+      const fit = deviceFilesFit(files, current.multiple);
+      if (fit !== "ok") {
+        send({ type: "upload.cancel", id: current.id });
+        if (files.length > 0) showNotice(chooserFailure(fit), fit);
+        return;
+      }
+      current.files = files.length;
+      current.total = files.reduce((sum, f) => sum + f.size, 0);
+      send({ type: "upload.device", id: current.id, files: files.map((f) => ({ name: f.name, size: f.size })) });
+      current.sender = createUploadSender(current.id, files, sendBinary);
+      drawUpload(current, 0, current.total);
+    });
+    input.click();
+  }
+
+  async function fromRast(current: OpenChooser): Promise<void> {
+    const picked = await pickFiles(ctx, { multiple: current.multiple, accept: current.accept || undefined, title: current.multiple ? "Choose files for the page" : "Choose a file for the page" });
+    if (chooser !== current) return;
+    if (picked.length === 0) {
+      send({ type: "upload.cancel", id: current.id });
+      return;
+    }
+    current.files = picked.length;
+    current.total = picked.reduce((sum, f) => sum + f.size, 0);
+    send({ type: "upload.rast", id: current.id, paths: picked.map((f) => f.path) });
+    drawUpload(current, 0, current.total);
+  }
+
+  function drawUpload(current: OpenChooser, received: number, total: number): void {
+    const whole = Math.max(total, current.total);
+    const percent = whole > 0 ? Math.min(100, Math.floor((received / whole) * 100)) : 0;
+    uploadText.textContent = `Sending ${current.files === 1 ? "the file" : `${current.files} files`} to the page · ${percent}%`;
+    uploadBar.hidden = false;
+  }
+
+  /** The chooser is over here: its dialog and its upload line go. */
+  function endChooser(): void {
+    if (!chooser) return;
+    const current = chooser;
+    chooser = null;
+    current.answered = true;
+    current.sender?.stop();
+    current.closeDialog?.();
+    uploadBar.hidden = true;
+  }
+
+  function onDownload(item: DownloadItem): void {
+    if (!downloads.has(item.id) && !downloadActive(item) && item.state !== "done" && item.state !== "failed") return;
+    downloads.delete(item.id);
+    downloads.set(item.id, item);
+    // The newest few stay.
+    while (downloads.size > 5) {
+      const oldest = [...downloads.values()].find((d) => !downloadActive(d));
+      if (!oldest) break;
+      downloads.delete(oldest.id);
+    }
+    drawDownloads();
+  }
+
+  function drawDownloads(): void {
+    const items = [...downloads.values()].reverse();
+    downloadsBar.hidden = items.length === 0;
+    downloadsBar.replaceChildren(
+      ...items.map((item) => {
+        const actions = h("div", { class: "rbr-download-actions" });
+        if (downloadActive(item)) {
+          actions.append(h("button", { class: "btn", type: "button", onClick: () => send({ type: "download.cancel", id: item.id }) }, "Stop"));
+        } else {
+          if (item.state === "done" && item.path) {
+            const folder = item.path.slice(0, item.path.lastIndexOf("/")) || "/";
+            actions.append(h("button", { class: "btn", type: "button", onClick: () => ctx.openApp("files", { path: folder }) }, "Show in File Station"));
+          }
+          actions.append(
+            h(
+              "button",
+              {
+                class: "rbr-tab-close",
+                type: "button",
+                title: "Dismiss",
+                ariaLabel: "Dismiss",
+                onClick: () => {
+                  downloads.delete(item.id);
+                  drawDownloads();
+                },
+              },
+              iconEl("close", 12),
+            ),
+          );
+        }
+        return h(
+          "div",
+          { class: `rbr-download rbr-download-${item.state}` },
+          iconEl("download", 16),
+          h("div", { class: "rbr-download-text" }, h("div", { class: "rbr-download-name", title: item.name }, item.name), h("div", { class: "rbr-download-status" }, downloadStatus(item))),
+          actions,
+        );
+      }),
+    );
   }
 
   function size(): { width: number; height: number } {
@@ -209,6 +394,28 @@ export function mountBrowser(ctx: AppContext): AppInstance {
         copier.write(message.text);
         return;
       }
+      if (message.type === "download") {
+        onDownload(message);
+        return;
+      }
+      if (message.type === "chooser") {
+        onChooser(message.id, message.multiple, message.accept);
+        return;
+      }
+      if (message.type === "upload.progress") {
+        if (chooser?.id === message.id) {
+          chooser.sender?.acked(message.received);
+          drawUpload(chooser, message.received, message.total);
+        }
+        return;
+      }
+      if (message.type === "chooser.closed") {
+        if (chooser?.id === message.id) {
+          endChooser();
+          if (!message.done && message.code) showNotice(chooserFailure(message.code), message.code);
+        }
+        return;
+      }
       state = reduce(state, message);
       if (message.type === "error" && state.phase === "running") openNotice();
       if (message.type === "ready") {
@@ -220,7 +427,20 @@ export function mountBrowser(ctx: AppContext): AppInstance {
         picture.reset();
         picture.setScreen(message.width, message.height);
       }
-      if (message.type === "viewer" && !message.active) picture.reset();
+      if (message.type === "viewer" && !message.active) {
+        picture.reset();
+        // Another window shows the page now: it answers the chooser.
+        if (chooser && !chooser.answered && chooser.closeDialog) {
+          chooser.handedOver = true;
+          chooser.closeDialog();
+        }
+      }
+      if (message.type === "viewer" && message.active && chooser) askWhere(chooser);
+      if (message.type === "ready") {
+        endChooser();
+        downloads.clear();
+        drawDownloads();
+      }
       if (message.type === "ended") {
         known = "";
         sessionStorage.removeItem(SESSION_KEY);
@@ -348,6 +568,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     window.clearTimeout(retryTimer);
     window.clearTimeout(noticeTimer);
     document.removeEventListener("visibilitychange", onVisibility);
+    endChooser();
     picture.destroy();
     audio.destroy();
     rtc?.destroy();

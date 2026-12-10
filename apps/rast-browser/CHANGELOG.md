@@ -2,6 +2,17 @@
 
 ## 0.1.0
 
+- Downloads and uploads (task 23):
+  - Downloads move into the account's Home → Downloads as they finish,
+    up to 4 GiB each, with a line per download under the page (progress,
+    Stop, Show in File Station) and an activity-log entry.
+  - A page's file chooser asks where the files come from: this device or
+    the account's RAST files (File Station's picker). Up to 100 files and
+    2 GiB per chooser, in frames of other sites too. RAST's policy turns
+    Chrome's own file dialogs off alongside.
+  - Checked against Chrome 158 (headless, `files_with_chrome`): a chooser
+    with `accept` and `multiple`, the device's file reaching the input, a
+    download moving out in pieces.
 - Clipboard (task 22), plain text both ways, at most 1 MiB, from and to the
   shown viewer only:
   - Paste: Cmd+V on a Mac, Ctrl+V or Shift+Insert elsewhere. The window

@@ -209,3 +209,52 @@
   font-size: 13px;
   line-height: 1.5;
 }
+/* A file chooser's upload, under the notice. */
+.rbr-upload .btn {
+  flex: none;
+}
+/* Downloads, under the page. */
+.rbr-downloads {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface);
+  max-height: 40%;
+  overflow-y: auto;
+}
+.rbr-downloads[hidden] {
+  display: none;
+}
+.rbr-download {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px 6px 12px;
+  font-size: 13px;
+  line-height: 1.35;
+}
+.rbr-download + .rbr-download {
+  border-top: 1px solid var(--border-subtle);
+}
+.rbr-download-text {
+  flex: 1;
+  min-width: 0;
+}
+.rbr-download-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rbr-download-status {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+.rbr-download-failed .rbr-download-status {
+  color: var(--danger);
+}
+.rbr-download-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}

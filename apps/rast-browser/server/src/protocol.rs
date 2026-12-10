@@ -96,7 +96,54 @@ pub enum Incoming {
         #[serde(default)]
         paste: bool,
     },
-    // TODO(task 23): `upload.*` and `dialog.answer`.
+    /// The device's files for chooser `id`, named and sized; their bytes
+    /// follow as binary messages of type [`UPLOAD_PIECE_TYPE`], in order.
+    #[serde(rename = "upload.device")]
+    UploadDevice { id: u32, files: Vec<DeviceFile> },
+    /// Files of the account's RAST files for chooser `id`.
+    #[serde(rename = "upload.rast")]
+    UploadRast { id: u32, paths: Vec<String> },
+    /// The person closed chooser `id`, or stopped its upload.
+    #[serde(rename = "upload.cancel")]
+    UploadCancel { id: u32 },
+    /// Stop download `id` (while the browser fetches it or it moves).
+    #[serde(rename = "download.cancel")]
+    DownloadCancel { id: String },
+}
+
+/// One of the device's files the person chose (`upload.device`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DeviceFile {
+    pub name: String,
+    pub size: u64,
+}
+
+/// A binary message from the window: one piece of a device upload. Byte 0
+/// is this type, bytes 1 to 4 the chooser's id (big-endian), the rest the
+/// file bytes, at most [`UPLOAD_PIECE_MAX`].
+pub const UPLOAD_PIECE_TYPE: u8 = 4;
+/// The file bytes in one piece.
+pub const UPLOAD_PIECE_MAX: usize = 512 * 1024;
+
+/// A download as the window shows it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadNote {
+    /// Chrome's id for it.
+    pub id: String,
+    pub name: String,
+    /// `downloading`, `saving` (moving into the account's files), `done`,
+    /// `failed` or `cancelled`.
+    pub state: &'static str,
+    pub received: u64,
+    /// 0 while unknown.
+    pub total: u64,
+    /// Where it is in the account's files, once `done`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Why it `failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
 }
 
 impl Incoming {
@@ -126,6 +173,10 @@ impl Incoming {
             Self::RtcStop => "rtc.stop",
             Self::Ping { .. } => "ping",
             Self::Clipboard { .. } => "clipboard",
+            Self::UploadDevice { .. } => "upload.device",
+            Self::UploadRast { .. } => "upload.rast",
+            Self::UploadCancel { .. } => "upload.cancel",
+            Self::DownloadCancel { .. } => "download.cancel",
         }
     }
 }
@@ -373,6 +424,31 @@ pub enum Outgoing {
     /// Text the page copied, for the device's clipboard.
     #[serde(rename = "clipboard")]
     Clipboard { text: String },
+    /// A download's progress (PROTOCOL.md, "Downloads").
+    #[serde(rename = "download")]
+    Download(DownloadNote),
+    /// A page opened a file chooser: the window asks where the files come
+    /// from. `accept` is the input's own (`.pdf,image/*`), at most 1024
+    /// characters.
+    #[serde(rename = "chooser")]
+    Chooser {
+        id: u32,
+        multiple: bool,
+        accept: String,
+    },
+    /// Chooser `id` is over: its files are in the page (`done`), or not
+    /// (`code` says why when something failed).
+    #[serde(rename = "chooser.closed")]
+    ChooserClosed {
+        id: u32,
+        done: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<&'static str>,
+    },
+    /// The bytes of chooser `id` written so far; for a device upload also
+    /// the acknowledgement its window paces its pieces by.
+    #[serde(rename = "upload.progress")]
+    UploadProgress { id: u32, received: u64, total: u64 },
 }
 
 /// A pointer shape from the stream program (`PROTOCOL.md`).

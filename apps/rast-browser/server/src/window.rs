@@ -13,7 +13,9 @@ use tokio::task::JoinHandle;
 
 use crate::hub::{Hub, OpenError};
 use crate::live::{CmdError, Live};
-use crate::protocol::{CLIPBOARD_CAP, Incoming, Outgoing, StartParams};
+use crate::protocol::{
+    CLIPBOARD_CAP, Incoming, Outgoing, StartParams, UPLOAD_PIECE_MAX, UPLOAD_PIECE_TYPE,
+};
 use crate::video::{FRAME_QUEUE, SDP_CAP, ViewerSink};
 
 /// Numbers the window connections of this process (the viewer's name in
@@ -59,7 +61,7 @@ pub async fn serve(mut socket: WebSocket, hub: Arc<Hub>, user: i64) {
             biased;
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Text(text))) => conn.on_text(text.as_str()).await,
-                // TODO(task 23): binary messages (uploads from the device).
+                Some(Ok(Message::Binary(bytes))) => conn.on_binary(&bytes).await,
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => {}
             },
@@ -80,7 +82,7 @@ pub async fn serve(mut socket: WebSocket, hub: Arc<Hub>, user: i64) {
             Some(params) = retry.recv() => conn.start(params).await,
         }
     }
-    conn.leave();
+    conn.leave().await;
 }
 
 struct Conn {
@@ -105,6 +107,25 @@ struct Conn {
 impl Conn {
     async fn say(&self, message: Outgoing) {
         let _ = self.out.send(message).await;
+    }
+
+    /// The live session when this window is its shown viewer.
+    fn viewing(&self) -> Option<Arc<Live>> {
+        let live = self.live.clone()?;
+        live.video()
+            .is_some_and(|v| v.is_viewer(self.sink.id))
+            .then_some(live)
+    }
+
+    /// A binary message: a piece of a device upload, from the viewer only.
+    async fn on_binary(&mut self, bytes: &[u8]) {
+        if bytes.len() < 5 || bytes[0] != UPLOAD_PIECE_TYPE || bytes.len() - 5 > UPLOAD_PIECE_MAX {
+            return;
+        }
+        let id = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        if let Some(live) = self.viewing() {
+            live.upload_piece(self.sink.id, id, &bytes[5..]).await;
+        }
     }
 
     async fn on_text(&mut self, text: &str) {
@@ -187,6 +208,26 @@ impl Conn {
                     rtc_message(&rtc),
                 ) {
                     video.rtc(self.sink.id, message);
+                }
+            }
+            Incoming::UploadDevice { id, files } => {
+                if let Some(live) = self.viewing() {
+                    live.upload_device(self.sink.id, id, &files).await;
+                }
+            }
+            Incoming::UploadRast { id, paths } => {
+                if let Some(live) = self.viewing() {
+                    live.upload_rast(id, paths).await;
+                }
+            }
+            Incoming::UploadCancel { id } => {
+                if let Some(live) = self.viewing() {
+                    live.upload_cancel(id).await;
+                }
+            }
+            Incoming::DownloadCancel { id } => {
+                if let Some(live) = &self.live {
+                    live.download_cancel(&id);
                 }
             }
             Incoming::Text { text } => {
@@ -311,12 +352,13 @@ impl Conn {
     }
 
     /// The window left.
-    fn leave(&mut self) {
+    async fn leave(&mut self) {
         self.stop_waiting();
         if let Some(forwarder) = self.forwarder.take() {
             forwarder.abort();
         }
         if let Some(live) = self.live.take() {
+            live.window_left(self.sink.id).await;
             if let Some(video) = live.video() {
                 video.leave(self.sink.id);
             }
@@ -366,6 +408,10 @@ async fn run(live: &Live, command: Incoming) -> Result<(), CmdError> {
         | Incoming::RtcAnswer { .. }
         | Incoming::RtcUse { .. }
         | Incoming::RtcStop
-        | Incoming::Text { .. } => Ok(()),
+        | Incoming::Text { .. }
+        | Incoming::UploadDevice { .. }
+        | Incoming::UploadRast { .. }
+        | Incoming::UploadCancel { .. }
+        | Incoming::DownloadCancel { .. } => Ok(()),
     }
 }

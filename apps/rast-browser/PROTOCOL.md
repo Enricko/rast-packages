@@ -175,6 +175,56 @@ The stream program answers `TARGETS`, `UTF8_STRING`, `TEXT` and
 `UTF8_STRING` in one piece and passes over an `INCR` transfer, which Chrome
 uses only far above 1 MiB.
 
+## Downloads
+
+Chrome saves every download into the session's `downloads/` folder under
+its own id (`Browser.setDownloadBehavior` `allowAndName`). A finished one is
+opened without following links and taken only as a regular file with one
+link, owned by the browser's user, at most 4 GiB. It moves into the
+account's Home → Downloads (`/Downloads`, made when missing) with RAST's
+chunked upload in 8 MiB pieces, is recorded in the activity log
+(`browser.download`, the file's path and size) and leaves the session's
+folder. RAST adds ` (1)` to a name that is taken. At most 20 downloads run
+at once.
+
+| `type` | Direction | Fields | Means |
+| --- | --- | --- | --- |
+| `download` | server → window | `id` (Chrome's), `name`, `state`, `received`, `total` (0 while unknown), `path` (once `done`), `code` (once `failed`) | `state`: `downloading` (Chrome fetches it), `saving` (it moves into the account's files), `done`, `failed` or `cancelled`. Notes come at most every 250 ms per download, and to every window of the account; a window that joins hears the downloads under way. |
+| `download.cancel` | window → server | `id` | Stops it, while Chrome fetches it or while it moves. |
+
+Failure codes: `too_large` (over 4 GiB), `quota` (the account's storage is
+full), `too_many`, `unsafe_file` (not the browser's own plain file),
+`no_access`, `unavailable` (RAST busy or unreachable), `failed`.
+
+## File choosers
+
+Every tab is attached as Chrome reports it, with `Page.enable`,
+`Page.setInterceptFileChooserDialog` and `Target.setAutoAttach` for frames of
+other sites, which get the same in turn. RAST's policy turns Chrome's own
+file dialogs off (`AllowFileSelectionDialogs` false), so a chooser opens
+only here. Page dialogs (`alert`, `confirm`, `prompt`) stay Chrome's own:
+they show in the picture and answer to the pointer and keys.
+
+| `type` | Direction | Fields | Means |
+| --- | --- | --- | --- |
+| `chooser` | server → window | `id`, `multiple`, `accept` (the input's, at most 1024 characters) | A page asks for files. The shown window asks where they come from: this device or the account's RAST files. A newer chooser closes the open one. |
+| `upload.device` | window → server | `id`, `files` (`[{name, size}]`) | The device's files, from the shown viewer; their bytes follow as binary messages. |
+| (binary) | window → server | byte 0 = 4, bytes 1–4 the chooser's `id` (big-endian), then at most 512 KiB of file bytes | The files' bytes, in order, file after file. The window keeps at most 2 MiB unacknowledged. |
+| `upload.rast` | window → server | `id`, `paths` (absolute paths in the account's files, from File Station's picker) | The server reads them through the host API in 8 MiB ranges, as the account. |
+| `upload.progress` | server → window | `id`, `received`, `total` | Bytes written so far; also the device upload's acknowledgement. |
+| `upload.cancel` | window → server | `id` | The person closed the chooser or stopped the upload. |
+| `chooser.closed` | server → window | `id`, `done`, `code` | The files are in the page (`done`), or the chooser closed without them. |
+
+One chooser takes at most 100 files (one where the input takes one) and
+2 GiB; a session's uploads take at most 4 GiB in all. Each file is written
+as `uploads/c<id>-<n>/<name>` (0640, the browser's group; the name cleaned
+of folders and control characters), so it keeps its name in the page, and
+`DOM.setFileInputFiles` hands the files to the input. They stay until the
+session ends, as the page reads them when it sends them. Failure codes:
+`too_many_files`, `too_large`, `too_many_bytes`, `write_failed`,
+`interrupted` (the sending window left), `page_gone`, `bad_path`,
+`not_found`, `no_access`, `unavailable`, `no_chooser`.
+
 ## Stream socket (server ↔ stream program)
 
 `stream.sock` in the session's `stream/` folder (RAST waits for it; mode
@@ -230,5 +280,4 @@ Numbers only.
 
 ## Later
 
-TURN for R, `upload.*`, `download.*`, `chooser`, `dialog` and
-`dialog.answer` arrive with task 23 and phase 5.
+TURN for R arrives with phase 5.

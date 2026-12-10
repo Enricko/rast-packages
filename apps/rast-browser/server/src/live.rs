@@ -1,6 +1,11 @@
 //! A running session as the package holds it: the DevTools connection, the
-//! tabs, and the channel that tells every window of the account what
-//! happens. Commands from the window become CDP commands here.
+//! tabs, its downloads and file choosers, and the channel that tells every
+//! window of the account what happens. Commands from the window become CDP
+//! commands here.
+//!
+//! Every tab is attached as soon as Chrome reports it, with its page events
+//! on (for its file choosers, no script runs) and its frames of other sites
+//! attached in turn (`Target.setAutoAttach`).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,9 +17,11 @@ use tokio::task::JoinHandle;
 
 use crate::address::{self, Opens};
 use crate::cdp::{Cdp, CdpError, Command, Event, valid_target_id};
-use crate::host::SessionInfo;
-use crate::protocol::{Browser, EncoderInfo, Outgoing, TEXT_CAP};
+use crate::downloads::{self, Downloads};
+use crate::host::{Host, SessionInfo};
+use crate::protocol::{Browser, DeviceFile, EncoderInfo, Outgoing, TEXT_CAP};
 use crate::tabs::{self, MAX_TABS, Tabs};
+use crate::uploads::{self, Uploads};
 use crate::video::Video;
 
 /// How long a change of front tab waits before Chrome hears it: a burst
@@ -87,6 +94,10 @@ pub struct Live {
     /// The tab Chrome should bring to the front, for [`bring_to_front`].
     front: watch::Sender<Option<String>>,
     fronter: Mutex<Option<JoinHandle<()>>>,
+    downloads: std::sync::Arc<Downloads>,
+    uploads: std::sync::Arc<Uploads>,
+    /// One attach at a time, so a tab never gets two sessions.
+    attaching: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for Live {
@@ -105,10 +116,31 @@ impl Live {
         cdp: Cdp,
         mut events: mpsc::Receiver<Event>,
         video: Option<std::sync::Arc<Video>>,
+        host: Host,
         on_closed: impl FnOnce() + Send + 'static,
     ) -> Result<std::sync::Arc<Self>, CmdError> {
         let (tx, _) = broadcast::channel(256);
         let (front, wanted) = watch::channel(None);
+        let downloads = Downloads::new(
+            downloads::Place {
+                host: host.clone(),
+                user: info.user_id,
+                folder: info.folders.downloads.clone(),
+                owner: info.peers.browser_uid,
+            },
+            cdp.clone(),
+            tx.clone(),
+        );
+        let uploads = Uploads::new(
+            uploads::Place {
+                host,
+                user: info.user_id,
+                folder: info.folders.uploads.clone(),
+                in_browser: info.folders.uploads_in_browser.clone(),
+            },
+            cdp.clone(),
+            tx.clone(),
+        );
         let live = std::sync::Arc::new(Self {
             info,
             born: Instant::now(),
@@ -122,6 +154,9 @@ impl Live {
             idle: Mutex::new(None),
             front,
             fronter: Mutex::new(None),
+            downloads,
+            uploads,
+            attaching: tokio::sync::Mutex::new(()),
         });
         *live.fronter.lock().unwrap() =
             Some(tokio::spawn(bring_to_front(live.cdp.clone(), wanted)));
@@ -139,6 +174,10 @@ impl Live {
         if let Err(error) = live.cdp.call(&Command::discover_targets(), None).await {
             live.stop_tasks();
             return Err(error.into());
+        }
+        let behavior = Command::download_behavior(&live.info.folders.downloads_in_browser);
+        if let Err(error) = live.cdp.call(&behavior, None).await {
+            tracing::warn!(session = %live.info.session_id, "downloads stay in the browser: {error:?}");
         }
         tracing::info!(
             session = %live.info.session_id,
@@ -207,6 +246,26 @@ impl Live {
     }
 
     async fn on_event(self: &std::sync::Arc<Self>, event: Event) {
+        match (event.method.as_str(), event.session_id.as_deref()) {
+            ("Browser.downloadWillBegin", None) => return self.downloads.will_begin(&event.params),
+            ("Browser.downloadProgress", None) => return self.downloads.progress(&event.params),
+            ("Page.fileChooserOpened", Some(session)) => {
+                return self.uploads.opened(session, &event.params);
+            }
+            ("Target.attachedToTarget", Some(_)) => {
+                // A frame of another site, attached by `attach_frames`.
+                if event.params["targetInfo"]["type"].as_str() == Some("iframe")
+                    && let Some(session) = event.params["sessionId"].as_str()
+                {
+                    let live = self.clone();
+                    let session = session.to_string();
+                    tokio::spawn(async move { live.prepare(&session).await });
+                }
+                return;
+            }
+            (_, Some(_)) => return, // a page's own events
+            _ => {}
+        }
         let mut tabs = self.tabs.lock().await;
         let was_active = tabs.active().map(str::to_string);
         let change = tabs.apply(&event);
@@ -221,7 +280,23 @@ impl Live {
         } else {
             None
         };
+        // Every tab attached at once, for its file choosers.
+        let unattached: Vec<String> = if change.changed {
+            tabs.list()
+                .iter()
+                .filter(|t| tabs.session_for(&t.id).is_none())
+                .map(|t| t.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         drop(tabs);
+        for id in unattached {
+            let live = self.clone();
+            tokio::spawn(async move {
+                let _ = live.attach(&id).await;
+            });
+        }
         for extra in change.close {
             let cdp = self.cdp.clone();
             tokio::spawn(async move {
@@ -270,6 +345,8 @@ impl Live {
             audio: info.audio,
         }];
         messages.push(tabs_message(&*self.tabs.lock().await));
+        messages.extend(self.downloads.notes());
+        messages.extend(self.uploads.welcome().await);
         if let Some(ended) = self.ended.lock().unwrap().clone() {
             messages.push(ended);
         }
@@ -321,6 +398,36 @@ impl Live {
         if let Some(old) = self.idle.lock().unwrap().replace(timer) {
             old.abort();
         }
+    }
+
+    // ------------------------------------------------------- files
+
+    /// The device's files for chooser `id`, from the viewer `window`.
+    pub async fn upload_device(&self, window: u64, id: u32, files: &[DeviceFile]) {
+        self.uploads.device(window, id, files).await;
+    }
+
+    /// One piece of a device upload from the viewer `window`.
+    pub async fn upload_piece(&self, window: u64, id: u32, bytes: &[u8]) {
+        self.uploads.piece(window, id, bytes).await;
+    }
+
+    /// Files of the account's RAST files for chooser `id`.
+    pub async fn upload_rast(&self, id: u32, paths: Vec<String>) {
+        self.uploads.rast(id, paths).await;
+    }
+
+    pub async fn upload_cancel(&self, id: u32) {
+        self.uploads.cancel(id).await;
+    }
+
+    pub fn download_cancel(&self, id: &str) {
+        self.downloads.cancel(id);
+    }
+
+    /// Window `window` left: what it was sending stops.
+    pub async fn window_left(&self, window: u64) {
+        self.uploads.viewer_left(window).await;
     }
 
     // ------------------------------------------------------------- commands
@@ -478,8 +585,9 @@ impl Live {
         }
     }
 
-    /// The CDP session for a tab, attaching once.
+    /// The CDP session for a tab, attaching (and preparing) once.
     async fn attach(&self, id: &str) -> Result<String, CmdError> {
+        let _one = self.attaching.lock().await;
         if let Some(session) = self.tabs.lock().await.session_for(id) {
             return Ok(session.to_string());
         }
@@ -488,8 +596,23 @@ impl Live {
             .as_str()
             .ok_or_else(|| CmdError::new("browser_refused", "The browser refused that request."))?
             .to_string();
+        self.prepare(&session).await;
         self.tabs.lock().await.remember_session(id, &session);
         Ok(session)
+    }
+
+    /// A page's or frame's session: page events on, file choosers to us,
+    /// its frames of other sites attached in turn.
+    async fn prepare(&self, session: &str) {
+        for command in [
+            Command::page_enable(),
+            Command::intercept_choosers(),
+            Command::attach_frames(),
+        ] {
+            if self.cdp.call(&command, Some(session)).await.is_err() {
+                return; // the page went away
+            }
+        }
     }
 }
 
@@ -553,6 +676,8 @@ pub mod tests {
     /// records them.
     pub struct FakeBrowser {
         pub log: Arc<Mutex<Vec<Value>>>,
+        /// Events the test sends as Chrome would.
+        pub events: tokio::sync::mpsc::UnboundedSender<Value>,
     }
 
     pub fn fake_browser<S>(mut peer: S) -> FakeBrowser
@@ -561,11 +686,25 @@ pub mod tests {
     {
         let log = Arc::new(Mutex::new(Vec::new()));
         let seen = log.clone();
+        let (events, mut injected) = tokio::sync::mpsc::unbounded_channel::<Value>();
         tokio::spawn(async move {
             let mut next_tab = 2;
             let mut bytes = Vec::new();
             loop {
-                let Ok(b) = peer.read_u8().await else { return };
+                let b = tokio::select! {
+                    b = peer.read_u8() => match b {
+                        Ok(b) => b,
+                        Err(_) => return,
+                    },
+                    Some(event) = injected.recv() => {
+                        let mut raw = event.to_string().into_bytes();
+                        raw.push(0);
+                        if peer.write_all(&raw).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                };
                 if b != 0 {
                     bytes.push(b);
                     continue;
@@ -615,12 +754,17 @@ pub mod tests {
                 }
             }
         });
-        FakeBrowser { log }
+        FakeBrowser { log, events }
     }
 
     fn created(tab: &str, url: &str) -> Value {
         json!({"method": "Target.targetCreated", "params": {"targetInfo":
             {"targetId": tab, "type": "page", "title": "", "url": url}}})
+    }
+
+    /// A host that is never reached (the tests that need one use the mock).
+    pub fn no_host() -> crate::host::Host {
+        crate::host::Host::new("/nonexistent/host.sock".into(), "t".into())
     }
 
     pub fn info() -> SessionInfo {
@@ -653,7 +797,9 @@ pub mod tests {
         let (ours, theirs) = tokio::io::duplex(1 << 16);
         let browser = fake_browser(theirs);
         let (cdp, events) = Cdp::over(ours);
-        let live = Live::start(info(), cdp, events, None, || {}).await.unwrap();
+        let live = Live::start(info(), cdp, events, None, no_host(), || {})
+            .await
+            .unwrap();
         // The first tab's event follows the answer.
         settle(&live).await;
         (live, browser)
@@ -678,6 +824,141 @@ pub mod tests {
             .iter()
             .map(|t| t.id.clone())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn every_tab_and_frame_is_prepared_for_file_choosers_and_downloads_are_followed() {
+        let (live, browser) = started().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let calls: Vec<String> = browser
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                format!(
+                    "{} {}",
+                    m["method"].as_str().unwrap(),
+                    m["sessionId"].as_str().unwrap_or("-")
+                )
+            })
+            .collect();
+        let behavior = calls
+            .iter()
+            .position(|c| c == "Browser.setDownloadBehavior -")
+            .unwrap();
+        let discover = calls
+            .iter()
+            .position(|c| c == "Target.setDiscoverTargets -")
+            .unwrap();
+        assert!(behavior > discover, "{calls:?}");
+        assert_eq!(
+            browser.last("Browser.setDownloadBehavior")["params"],
+            json!({"behavior": "allowAndName", "downloadPath": live.info.folders.downloads_in_browser, "eventsEnabled": true})
+        );
+        // The tab: attached once, then page events, choosers, frames.
+        let attach = calls
+            .iter()
+            .position(|c| c == "Target.attachToTarget -")
+            .unwrap();
+        assert_eq!(
+            calls[attach + 1..attach + 4],
+            [
+                "Page.enable S-A1",
+                "Page.setInterceptFileChooserDialog S-A1",
+                "Target.setAutoAttach S-A1"
+            ]
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.starts_with("Target.attachToTarget"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            browser.last("Target.setAutoAttach")["params"]["filter"],
+            json!([{"type": "iframe", "exclude": false}, {"exclude": true}])
+        );
+        // A frame of another site is prepared on its own session.
+        browser
+            .events
+            .send(json!({"method": "Target.attachedToTarget", "sessionId": "S-A1",
+                "params": {"sessionId": "F-1", "targetInfo": {"targetId": "F1", "type": "iframe"}}}))
+            .unwrap();
+        // A worker is not.
+        browser
+            .events
+            .send(json!({"method": "Target.attachedToTarget", "sessionId": "S-A1",
+                "params": {"sessionId": "W-1", "targetInfo": {"targetId": "W1", "type": "worker"}}}))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let frame: Vec<String> = browser
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m["sessionId"] == "F-1" || m["sessionId"] == "W-1")
+            .map(|m| {
+                format!(
+                    "{} {}",
+                    m["method"].as_str().unwrap(),
+                    m["sessionId"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(
+            frame,
+            [
+                "Page.enable F-1",
+                "Page.setInterceptFileChooserDialog F-1",
+                "Target.setAutoAttach F-1"
+            ]
+        );
+        // A download's start reaches the windows, with a safe name.
+        let mut heard = live.subscribe();
+        browser
+            .events
+            .send(json!({"method": "Browser.downloadWillBegin", "params": {"guid": "3144409a-d083-467a-85a8-b38b88a43f3a",
+                "suggestedFilename": "../../evil\u{1b}.pdf", "url": "https://x.example/a.pdf", "frameId": "F"}}))
+            .unwrap();
+        let note = tokio::time::timeout(Duration::from_secs(2), heard.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Outgoing::Download(note) = note else {
+            panic!("{note:?}")
+        };
+        assert_eq!(
+            (note.name.as_str(), note.state),
+            ("evil .pdf", "downloading")
+        );
+        // And a window that joins hears it too.
+        assert!(
+            live.welcome()
+                .await
+                .iter()
+                .any(|m| matches!(m, Outgoing::Download(_)))
+        );
+        // Too large: the browser is told to stop it.
+        browser
+            .events
+            .send(json!({"method": "Browser.downloadProgress", "params": {"guid": "3144409a-d083-467a-85a8-b38b88a43f3a",
+                "totalBytes": 5_000_000_000u64, "receivedBytes": 10, "state": "inProgress"}}))
+            .unwrap();
+        let note = tokio::time::timeout(Duration::from_secs(2), heard.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(note, Outgoing::Download(ref n) if n.state == "failed" && n.code == Some("too_large")),
+            "{note:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            browser.last("Browser.cancelDownload")["params"]["guid"],
+            "3144409a-d083-467a-85a8-b38b88a43f3a"
+        );
     }
 
     #[tokio::test]
@@ -852,7 +1133,9 @@ pub mod tests {
                 }
             }
         });
-        let live = Live::start(info(), cdp, events, None, || {}).await.unwrap();
+        let live = Live::start(info(), cdp, events, None, no_host(), || {})
+            .await
+            .unwrap();
         settle(&live).await;
         let methods: Vec<String> = log
             .lock()
@@ -1027,11 +1310,19 @@ pub mod tests {
         let (ours, mut theirs) = tokio::io::duplex(1 << 16);
         let (cdp, events) = Cdp::over(ours);
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-        let start = tokio::spawn(Live::start(info(), cdp, events, None, move || {
-            let _ = tx.try_send(());
-        }));
-        // The browser answers until discovery (the targets come first, as
-        // often as the start asks), then goes away.
+        let start = tokio::spawn(Live::start(
+            info(),
+            cdp,
+            events,
+            None,
+            no_host(),
+            move || {
+                let _ = tx.try_send(());
+            },
+        ));
+        // The browser answers until the downloads' behaviour (the targets
+        // come first, as often as the start asks, then discovery), then
+        // goes away.
         loop {
             let mut bytes = Vec::new();
             loop {
@@ -1046,7 +1337,7 @@ pub mod tests {
                 .write_all(format!("{answer}\0").as_bytes())
                 .await
                 .unwrap();
-            if message["method"] == "Target.setDiscoverTargets" {
+            if message["method"] == "Browser.setDownloadBehavior" {
                 break;
             }
         }
@@ -1061,9 +1352,199 @@ pub mod tests {
         let (ours, theirs) = tokio::io::duplex(1 << 16);
         let (cdp, events) = Cdp::over(ours);
         drop(theirs);
-        let error = Live::start(info(), cdp, events, None, || {})
+        let error = Live::start(info(), cdp, events, None, no_host(), || {})
             .await
             .unwrap_err();
         assert_eq!(error.code, "browser_closed");
+    }
+
+    /// Downloads and file choosers against a real Chrome (run by hand):
+    /// `FILES_E2E_CHROME=/opt/google/chrome/chrome cargo test -p rast-browser-server files_with_chrome -- --ignored --nocapture`
+    /// Chrome runs headless with its DevTools pipe; RAST is the mock host.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn files_with_chrome() {
+        use std::os::fd::{FromRawFd as _, OwnedFd};
+        use std::os::unix::process::CommandExt as _;
+        let Some(chrome) = std::env::var_os("FILES_E2E_CHROME") else {
+            return;
+        };
+        let work = tempfile::tempdir().unwrap();
+        let (downloads, uploads) = (work.path().join("downloads"), work.path().join("uploads"));
+        std::fs::create_dir(&downloads).unwrap();
+        std::fs::create_dir(&uploads).unwrap();
+        let pipe = || {
+            let mut fds = [0; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+        };
+        let (to_chrome_r, to_chrome_w) = pipe();
+        let (from_chrome_r, from_chrome_w) = pipe();
+        let (in_fd, out_fd) = (
+            std::os::fd::AsRawFd::as_raw_fd(&to_chrome_r),
+            std::os::fd::AsRawFd::as_raw_fd(&from_chrome_w),
+        );
+        let mut child = unsafe {
+            std::process::Command::new(chrome)
+                .args([
+                    "--headless=new",
+                    "--remote-debugging-pipe",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--password-store=basic",
+                ])
+                .arg(format!(
+                    "--user-data-dir={}",
+                    work.path().join("profile").display()
+                ))
+                .arg("about:blank")
+                .env("HOME", work.path())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .pre_exec(move || {
+                    if libc::dup2(in_fd, 3) < 0 || libc::dup2(out_fd, 4) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                })
+                .spawn()
+                .unwrap()
+        };
+        drop(to_chrome_r);
+        drop(from_chrome_w);
+        let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(from_chrome_r).unwrap();
+        let writer = tokio::net::unix::pipe::Sender::from_owned_fd(to_chrome_w).unwrap();
+        let (cdp, events) = Cdp::over(tokio::io::join(reader, writer));
+
+        let mock = crate::host::mock::Mock::start().await;
+        mock.answer("POST /v1/files/mkdir", 200, json!({}));
+        mock.answer(
+            "POST /v1/files/upload/init",
+            200,
+            json!({"uploadId": "up_e2e", "name": "made.pdf"}),
+        );
+        mock.answer(
+            "POST /v1/files/upload/complete",
+            200,
+            json!({"entry": {"path": "/Downloads/made.pdf"}}),
+        );
+        mock.answer("POST /v1/audit", 200, json!({}));
+        let mut session = info();
+        session.peers.browser_uid = unsafe { libc::geteuid() };
+        session.folders.downloads = downloads.clone();
+        session.folders.downloads_in_browser = downloads.display().to_string();
+        session.folders.uploads = uploads.clone();
+        session.folders.uploads_in_browser = uploads.display().to_string();
+        let live = Live::start(session, cdp.clone(), events, None, mock.host.clone(), || {})
+            .await
+            .unwrap();
+        let mut heard = live.subscribe();
+        let page = "<input type=file id=f multiple accept='.pdf'>\
+            <a id=d download='made.pdf' href='data:application/pdf;base64,JVBERi0xLjQgaGVsbG8='>d</a>\
+            <script>document.getElementById('f').onchange = e => document.title = [...e.target.files].map(f => f.name + ':' + f.size).join(',')</script>";
+        let url = format!(
+            "data:text/html,{}",
+            url::form_urlencoded::byte_serialize(page.as_bytes())
+                .collect::<String>()
+                .replace('+', "%20")
+        );
+        // Straight to the test page (the window's own addresses are http(s)).
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let tab = live.tabs.lock().await.active().unwrap().to_string();
+        let session_id = live.attach(&tab).await.unwrap();
+        cdp.call(
+            &Command::new_for_test("Page.navigate", json!({"url": url})),
+            Some(&session_id),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        // The test clicks as the person would (the package itself never
+        // runs script in a page).
+        let click = |id: &str| {
+            Command::new_for_test(
+                "Runtime.evaluate",
+                json!({"expression": format!("document.getElementById('{id}').click()"), "userGesture": true}),
+            )
+        };
+        cdp.call(&click("f"), Some(&session_id)).await.unwrap();
+        let chooser = loop {
+            match tokio::time::timeout(Duration::from_secs(5), heard.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                Outgoing::Chooser {
+                    id,
+                    multiple,
+                    accept,
+                } => break (id, multiple, accept),
+                _ => continue,
+            }
+        };
+        println!("chooser: {chooser:?}");
+        assert_eq!((chooser.1, chooser.2.as_str()), (true, ".pdf"));
+        live.upload_device(
+            1,
+            chooser.0,
+            &[crate::protocol::DeviceFile {
+                name: "a.pdf".into(),
+                size: 5,
+            }],
+        )
+        .await;
+        live.upload_piece(1, chooser.0, b"hello").await;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), heard.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                Outgoing::ChooserClosed { done, code, .. } => {
+                    assert!(done, "{code:?}");
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let title = cdp
+            .call(
+                &Command::new_for_test(
+                    "Runtime.evaluate",
+                    json!({"expression": "document.title", "returnByValue": true}),
+                ),
+                Some(&session_id),
+            )
+            .await
+            .unwrap();
+        println!("page saw: {}", title["result"]["value"]);
+        assert_eq!(title["result"]["value"], "a.pdf:5");
+
+        cdp.call(&click("d"), Some(&session_id)).await.unwrap();
+        let done = loop {
+            match tokio::time::timeout(Duration::from_secs(10), heard.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                Outgoing::Download(note) if note.state == "done" || note.state == "failed" => {
+                    break note;
+                }
+                Outgoing::Download(note) => println!("download: {} {}", note.state, note.received),
+                _ => continue,
+            }
+        };
+        println!("download: {done:?}");
+        assert_eq!(done.state, "done");
+        assert_eq!(done.path.as_deref(), Some("/Downloads/made.pdf"));
+        assert_eq!(mock.uploaded(), b"%PDF-1.4 hello");
+        assert_eq!(
+            std::fs::read_dir(&downloads).unwrap().count(),
+            0,
+            "moved out"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

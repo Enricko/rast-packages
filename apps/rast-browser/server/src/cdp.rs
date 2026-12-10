@@ -41,6 +41,66 @@ impl Command {
         Self { method, params }
     }
 
+    /// Chrome saves downloads into `path` (the browser's view of the
+    /// session's `downloads/`) under their ids and reports them
+    /// (`Browser.downloadWillBegin`, `…Progress`).
+    pub fn download_behavior(path: &str) -> Self {
+        Self::new(
+            "Browser.setDownloadBehavior",
+            json!({"behavior": "allowAndName", "downloadPath": path, "eventsEnabled": true}),
+        )
+    }
+
+    pub fn cancel_download(guid: &str) -> Self {
+        Self::new("Browser.cancelDownload", json!({"guid": guid}))
+    }
+
+    /// A page's or frame's events, for its file choosers (no script runs).
+    pub fn page_enable() -> Self {
+        Self::new("Page.enable", json!({}))
+    }
+
+    /// The page's file choosers come to us (`Page.fileChooserOpened`)
+    /// instead of a dialog.
+    pub fn intercept_choosers() -> Self {
+        Self::new(
+            "Page.setInterceptFileChooserDialog",
+            json!({"enabled": true}),
+        )
+    }
+
+    /// Frames of other sites in the page attach to us as they come
+    /// (`Target.attachedToTarget`), each with choosers of its own.
+    pub fn attach_frames() -> Self {
+        Self::new(
+            "Target.setAutoAttach",
+            json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true,
+                "filter": [{"type": "iframe", "exclude": false}, {"exclude": true}]}),
+        )
+    }
+
+    /// A chooser's `<input>`: its attributes (`accept`).
+    pub fn describe_node(backend_node_id: i64) -> Self {
+        Self::new(
+            "DOM.describeNode",
+            json!({"backendNodeId": backend_node_id}),
+        )
+    }
+
+    /// The chosen files, as the browser sees their paths, into the input.
+    pub fn set_input_files(paths: &[String], backend_node_id: i64) -> Self {
+        Self::new(
+            "DOM.setFileInputFiles",
+            json!({"files": paths, "backendNodeId": backend_node_id}),
+        )
+    }
+
+    /// Any command, for the tests that act as the person would.
+    #[cfg(test)]
+    pub fn new_for_test(method: &'static str, params: Value) -> Self {
+        Self::new(method, params)
+    }
+
     /// Learn about every tab: `Target.targetCreated`, `…InfoChanged` and
     /// `…Destroyed` events follow, the open tabs first.
     pub fn discover_targets() -> Self {
