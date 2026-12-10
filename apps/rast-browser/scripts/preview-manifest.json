@@ -1,0 +1,73 @@
+{
+  "schemaVersion": 1,
+  "kind": "rast-package",
+  "id": "rast-browser",
+  "type": "app",
+  "name": "RAST Browser",
+  "description": "RAST Browser: Chrome or Chromium on the server for each account, in a network namespace of its own and under its own user, shown in a RAST window. RAST starts and sandboxes the browser; this package controls its tabs and brings it to the window. Needs an administrator's switch under Control Panel → Hardware. Built and attested by this repository's rast-browser workflow (apps/rast-browser).",
+  "homepage": "https://github.com/Enricko/rast-packages/tree/main/apps/rast-browser",
+  "license": "AGPL-3.0-only",
+  "publisher": {
+    "id": "rast",
+    "name": "RAST",
+    "url": "https://github.com/Enricko/rast-packages"
+  },
+  "version": "0.1.0-preview.0",
+  "revision": 1,
+  "channel": "stable",
+  "minRastVersion": "0.12.0",
+  "releaseDate": "2026-01-01",
+  "app": {
+    "id": "browser",
+    "window": {
+      "entry": "ui/app.js",
+      "styles": [
+        "ui/app.css"
+      ],
+      "sdk": 1,
+      "defaultSize": {
+        "w": 1100,
+        "h": 740
+      },
+      "minSize": {
+        "w": 420,
+        "h": 320
+      }
+    },
+    "server": {
+      "executable": "bin/rast-browser",
+      "hostApi": 1,
+      "apiPrefix": "/api/browser",
+      "eventPrefix": "browser.",
+      "webSockets": [
+        "/api/browser/ws"
+      ],
+      "sessions": {
+        "kinds": [
+          "browser"
+        ],
+        "stream": "bin/rast-browser-stream"
+      }
+    }
+  },
+  "artifacts": [
+    {
+      "target": "linux-x86_64",
+      "url": "https://github.com/Enricko/rast-packages/tree/0000000/apps/rast-browser",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 0,
+      "format": "tar.gz",
+      "stripComponents": 1,
+      "requires": {
+        "glibc": "2.35",
+        "notes": "Preview: RAST runs the server program (bin/rast-browser) and opens the window (ui/); sessions need host API 13."
+      },
+      "provenance": {
+        "kind": "built",
+        "source": "https://github.com/Enricko/rast-packages/tree/0000000/apps/rast-browser",
+        "verification": "Preview built from rast-packages 0000000 on the server and installed by hand for testing; the release replaces it"
+      }
+    }
+  ],
+  "notes": "Preview of RAST Browser 0.1.0, installed by hand before the release."
+}
