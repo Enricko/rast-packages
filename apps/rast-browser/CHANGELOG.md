@@ -2,6 +2,15 @@
 
 ## 0.1.0
 
+- Security review of the whole package (gate B, task 25): approved. Two
+  hardening fixes came with it:
+  - `install-preview.sh` unpacks and writes the package folder as RAST's
+    user instead of root, so a link placed in that folder never leads
+    root's writes elsewhere.
+  - A release by hand (`workflow_dispatch`) runs on `main` only; other
+    releases come from a `rast-browser-v*` tag.
+- Docs (task 26): the README says what the browser does, how to set it up,
+  what the window's refusals mean, and what stays private.
 - Fallbacks and the screen (task 24):
   - A WebSocket that drops is opened again at once (then after 0.25 s,
     doubling up to 8 s), and the server sends the window that attaches a

@@ -1,10 +1,11 @@
 # RAST Browser window protocol
 
-Version 1, first draft (tasks 15 and 16 of `docs/BROWSER-DESIGN.md` §18.11).
-The window and the server program (`bin/rast-browser`) talk over one
-WebSocket. Tasks 17 and 18 add the video, the input and the clipboard; the
-messages they need are listed at the end so the window and the server can be
-built against the same page.
+Version 1 (tasks 15–24 of `docs/BROWSER-DESIGN.md` §18.11 in the RAST
+repository). The window and the server program (`bin/rast-browser`) talk over
+one WebSocket; the server program and the stream program
+(`bin/rast-browser-stream`) over the session's stream socket (the last
+section). Both programs and the window ship together in one package, so the
+version moves with them.
 
 ## Connection
 
