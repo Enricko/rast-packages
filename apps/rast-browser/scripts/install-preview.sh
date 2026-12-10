@@ -79,7 +79,7 @@ mv "$dir.new" "$dir"
 ln -sfn "$V" "$root/current"
 chown -h "$owner:$owner" "$root/current"
 
-by=$(sql "SELECT username FROM users WHERE role = 'admin' ORDER BY id LIMIT 1")
+by=$(sql "SELECT username FROM users WHERE role = 'admin' ORDER BY id LIMIT 1" | sed "s/'/''/g")
 q=$(python3 -I -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))))' "$manifest" | sed "s/'/''/g")
 sql <<SQL
 BEGIN;

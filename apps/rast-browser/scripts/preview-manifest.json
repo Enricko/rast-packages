@@ -4,7 +4,7 @@
   "id": "rast-browser",
   "type": "app",
   "name": "RAST Browser",
-  "description": "RAST Browser: Chrome or Chromium on the server for each account, in a network namespace of its own and under its own user, shown in a RAST window. RAST starts and sandboxes the browser; this package controls its tabs and brings it to the window. Needs an administrator's switch under Control Panel → Hardware. Built and attested by this repository's rast-browser workflow (apps/rast-browser).",
+  "description": "RAST Browser preview, built by hand from apps/rast-browser for testing: not attested or signed; the release replaces it. Chrome or Chromium on the server for each account, in a network namespace of its own and under its own user, shown in a RAST window. Needs an administrator's switch under Control Panel → Hardware.",
   "homepage": "https://github.com/Enricko/rast-packages/tree/main/apps/rast-browser",
   "license": "AGPL-3.0-only",
   "publisher": {
