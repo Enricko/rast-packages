@@ -1,0 +1,17 @@
+# RAST Browser: the server program (starts and controls a person's browser
+# session through RAST's host API 13) and the stream program (runs in the
+# session's stream unit). The window is built by scripts/build.sh.
+[workspace]
+resolver = "3"
+members = ["server", "stream"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

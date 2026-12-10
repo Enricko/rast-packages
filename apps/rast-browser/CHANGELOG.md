@@ -1,0 +1,76 @@
+# Changelog — RAST Browser
+
+## 0.1.0
+
+- Downloads and uploads (task 23):
+  - Downloads move into the account's Home → Downloads as they finish,
+    up to 4 GiB each, with a line per download under the page (progress,
+    Stop, Show in File Station) and an activity-log entry.
+  - A page's file chooser asks where the files come from: this device or
+    the account's RAST files (File Station's picker). Up to 100 files and
+    2 GiB per chooser, in frames of other sites too. RAST's policy turns
+    Chrome's own file dialogs off alongside.
+  - Chrome handles downloads its own way (`default`), so RAST's
+    `DownloadRestrictions` and Safe Browsing apply to them; the package
+    takes a finished file only right in the session's folder.
+  - Checked against Chrome 158 (headless, `files_with_chrome`): a chooser
+    with `accept` and `multiple`, the device's file reaching the input, a
+    download moving out in pieces.
+- Clipboard (task 22), plain text both ways, at most 1 MiB, from and to the
+  shown viewer only:
+  - Paste: Cmd+V on a Mac, Ctrl+V or Shift+Insert elsewhere. The window
+    takes the device's text from the browser's own `paste` event, so no
+    permission is asked for. The stream program owns X's `CLIPBOARD` with
+    the text and types Ctrl+V.
+  - Copy: the page's copied text reaches the device's clipboard, at once
+    within 5 s of the person's click or key in the window, otherwise on the
+    next one (a text that waits over 60 s is dropped). RAST's session policy
+    refuses pages' clipboard reads and gesture-less writes.
+  - Checked against Xvfb with xclip, and against Chrome 158 on Xvfb
+    (`scripts/clipboard-e2e.py`).
+- WebRTC (R, task 20) for windows with a direct path to the server (LAN,
+  Tailscale). The stream program offers H.264 with NACK/PLI/FIR, Opus sound
+  and an `input` data channel over UDP host candidates.
+  - The window switches when R's round trip is at most 80 % of the
+    WebSocket's. It falls back to the WebSocket on any failure, or when no
+    picture comes within 3 s.
+  - R's bitrate follows the window's receiver reports.
+  - The stream program checks the window's DTLS certificate against the
+    answer's SHA-256 fingerprint. GStreamer does not, so without this check
+    someone on the LAN path could take the input channel.
+  - The window's ICE candidates are never added; the path forms from its
+    own checks.
+  - Only LAN and Tailscale addresses are offered.
+  - Key frame requests come at most every 0.5 s.
+  - GStreamer and libnice debug variables are cleared at start.
+  - Checked against Chrome 158 with the narrowed plugin set:
+    - the picture decodes, and sound and input arrive;
+    - an answer with a wrong fingerprint ends with no input taken.
+- preview.10 fixes:
+  - The first input over R no longer stalls the stream program.
+    - The certificate check ran inside webrtcbin's own callback, which
+      waits on its own lock. It now runs on the stats thread and the
+      reader. Callbacks only read the verdict.
+    - The window sends input over R only once R's picture shows.
+    - The hand-run check now sends input before the verdict exists, and
+      asks for the verdict from another thread.
+  - libnice's UPnP is turned off before any candidate goes out, so the
+    router is never asked to open ports.
+  - A closed window ends its socket, sound and WebRTC. RAST calls
+    `onDispose`, not the instance `mount` gives back.
+- Sound (W): the window asks for sound when its browser has WebCodecs'
+  `AudioDecoder`; the session's PulseAudio pipe is encoded to Opus (48 kHz
+  stereo, 96 kbit/s, 20 ms) while the window watches and played through Web
+  Audio about 60 ms behind. Sound starts with the first click or key in the
+  window. Long silence sends nothing.
+- A `stats:` line every 10 s in the stream unit's journal while a window
+  watches: where a picture's time goes and how long input took to show.
+
+- First version: RAST Browser's server program starts a browser session for
+  the account that opens the window (RAST's host API 13), keeps it per
+  account, watches RAST's list of sessions for its end, and controls the
+  tabs: open, navigate, Back, Forward, Reload, Stop, close.
+- The window shows the session's state (starting, running, ended with the
+  reason), the tabs and an address bar.
+- The stream program is a placeholder that keeps the session's stream unit
+  alive; video, input, sound and the clipboard follow.
