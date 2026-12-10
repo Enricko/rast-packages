@@ -109,11 +109,11 @@ impl Conn {
         let _ = self.out.send(message).await;
     }
 
-    /// The live session when this window is its shown viewer.
+    /// The live session when this window is its shown viewer (not paused).
     fn viewing(&self) -> Option<Arc<Live>> {
         let live = self.live.clone()?;
         live.video()
-            .is_some_and(|v| v.is_viewer(self.sink.id))
+            .is_some_and(|v| v.is_active_viewer(self.sink.id))
             .then_some(live)
     }
 

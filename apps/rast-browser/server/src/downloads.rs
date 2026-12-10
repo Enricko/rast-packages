@@ -1,7 +1,9 @@
-//! Downloads (`docs/BROWSER-DESIGN.md` §8, §18.9). Chrome saves each file
-//! into the session's `downloads/` folder under its id
-//! (`Browser.setDownloadBehavior` `allowAndName`) and reports its progress.
-//! A finished one is checked ([`crate::files::open_download`]), moves into
+//! Downloads (`docs/BROWSER-DESIGN.md` §8, §18.9). Chrome handles each
+//! download its own way (`Browser.setDownloadBehavior` `default`, so RAST's
+//! `DownloadRestrictions` and Safe Browsing apply) into the session's
+//! `downloads/` folder (RAST's `DownloadDirectory`) and reports its
+//! progress. A finished one, named by the path Chrome reports and only
+//! right in that folder, is checked ([`crate::files::open_download`]), moves into
 //! the account's Home → Downloads with RAST's chunked upload, is recorded
 //! (`browser.download`) and leaves the session's folder. Names and paths
 //! reach the window and the activity log only, never this program's log.
@@ -35,6 +37,8 @@ struct Item {
     received: u64,
     total: u64,
     noted: Instant,
+    /// Its name in the session's `downloads/` once Chrome finished it.
+    file: Option<String>,
     /// The move into the account's files, while it runs.
     mover: Option<JoinHandle<()>>,
 }
@@ -60,6 +64,8 @@ pub struct Place {
     pub user: i64,
     /// The session's `downloads/` folder as the package sees it.
     pub folder: PathBuf,
+    /// The same folder as the browser sees it (the paths Chrome reports).
+    pub in_browser: String,
     /// The browser's user, the only owner a download may have.
     pub owner: u32,
 }
@@ -113,6 +119,7 @@ impl Downloads {
             received: 0,
             total: 0,
             noted: Instant::now(),
+            file: None,
             mover: None,
         };
         let mut note = item.note(id);
@@ -166,24 +173,43 @@ impl Downloads {
                 }
             }
             "completed" => {
+                let file = params["filePath"]
+                    .as_str()
+                    .and_then(|path| files::download_name(path, &self.place.in_browser));
+                let Some(file) = file else {
+                    // Not right in the session's folder: left where it is
+                    // (RAST clears the session's folders as it ends).
+                    let mut note = item.note(id);
+                    items.remove(id);
+                    drop(items);
+                    tracing::info!("a finished download is outside the session's folder");
+                    note.state = "failed";
+                    note.code = Some("unsafe_file");
+                    self.say(note);
+                    return;
+                };
                 item.state = "saving";
                 item.received = 0;
                 item.noted = Instant::now();
+                item.file = Some(file.clone());
                 let note = item.note(id);
                 let name = item.name.clone();
                 let me = self.clone();
                 let guid = id.to_string();
-                item.mover = Some(tokio::spawn(async move { me.save(&guid, &name).await }));
+                item.mover = Some(tokio::spawn(
+                    async move { me.save(&guid, &file, &name).await },
+                ));
                 drop(items);
                 self.say(note);
             }
             "canceled" => {
+                // Chrome removes what it had written (also when its policy
+                // or Safe Browsing blocks the file).
                 let mut note = item.note(id);
                 items.remove(id);
                 drop(items);
                 note.state = "cancelled";
                 self.say(note);
-                files::remove_download(&self.place.folder, id);
             }
             _ => {}
         }
@@ -202,7 +228,9 @@ impl Downloads {
             // The upload RAST holds ends with its idle drop; the file here
             // goes at once.
             mover.abort();
-            files::remove_download(&self.place.folder, id);
+            if let Some(file) = &item.file {
+                files::remove_download(&self.place.folder, file);
+            }
         } else {
             self.cancel_in_browser(id);
         }
@@ -217,7 +245,9 @@ impl Downloads {
         });
     }
 
-    async fn save(self: Arc<Self>, id: &str, name: &str) {
+    /// Moves finished download `id`, `file` in the session's folder, into
+    /// the account's files as `name`.
+    async fn save(self: Arc<Self>, id: &str, file: &str, name: &str) {
         let me = self.clone();
         let progress = move |received: u64, total: u64| {
             let mut items = me.items.lock().unwrap();
@@ -232,8 +262,8 @@ impl Downloads {
                 me.say(note);
             }
         };
-        let result = move_into_files(&self.place, id, name, progress).await;
-        files::remove_download(&self.place.folder, id);
+        let result = move_into_files(&self.place, file, name, progress).await;
+        files::remove_download(&self.place.folder, file);
         let Some(item) = self.items.lock().unwrap().remove(id) else {
             return; // cancelled meanwhile
         };
@@ -255,16 +285,17 @@ impl Downloads {
     }
 }
 
-/// Moves finished download `id` into the account's Home → Downloads as
-/// `name` (RAST adds ` (1)` when it is taken) and records it. The file's
-/// path there and its size, or the reason it failed.
+/// Moves finished download `file` (its name in the session's folder) into
+/// the account's Home → Downloads as `name` (RAST adds ` (1)` when it is
+/// taken) and records it. The file's path there and its size, or the
+/// reason it failed.
 pub async fn move_into_files(
     place: &Place,
-    id: &str,
+    file: &str,
     name: &str,
     progress: impl Fn(u64, u64),
 ) -> Result<(String, u64), &'static str> {
-    let (file, size) = files::open_download(&place.folder, id, place.owner).map_err(|e| {
+    let (file, size) = files::open_download(&place.folder, file, place.owner).map_err(|e| {
         if e.kind() == std::io::ErrorKind::FileTooLarge {
             "too_large"
         } else {
@@ -380,6 +411,7 @@ mod tests {
             host: mock.host.clone(),
             user: 7,
             folder: dir.to_path_buf(),
+            in_browser: "/run/session/downloads".into(),
             owner: unsafe { libc::geteuid() },
         }
     }

@@ -41,13 +41,16 @@ impl Command {
         Self { method, params }
     }
 
-    /// Chrome saves downloads into `path` (the browser's view of the
-    /// session's `downloads/`) under their ids and reports them
-    /// (`Browser.downloadWillBegin`, `…Progress`).
-    pub fn download_behavior(path: &str) -> Self {
+    /// Chrome handles downloads its own way (`default`) and reports them
+    /// (`Browser.downloadWillBegin`, `…Progress`): RAST's policy puts them
+    /// in the session's `downloads/` (`DownloadDirectory`), and
+    /// `DownloadRestrictions` and Safe Browsing apply, which `allow` and
+    /// `allowAndName` would skip (checked on Chrome 158: a download the
+    /// policy blocks ends `canceled`).
+    pub fn download_behavior() -> Self {
         Self::new(
             "Browser.setDownloadBehavior",
-            json!({"behavior": "allowAndName", "downloadPath": path, "eventsEnabled": true}),
+            json!({"behavior": "default", "eventsEnabled": true}),
         )
     }
 

@@ -70,20 +70,40 @@ pub fn valid_rast_path(path: &str) -> bool {
         && path.len() > 1
 }
 
-/// Opens a finished download: `dir/guid`, not followed through a link,
+/// A plain file name: one path part, not `.` or `..`, no NUL, at most 255
+/// bytes.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\0'])
+}
+
+/// The name of a finished download in the session's `downloads/` folder,
+/// out of the path Chrome reports (`filePath` of `Browser.downloadProgress`
+/// `completed`, in the browser's view): only a plain name right in
+/// `in_browser`.
+pub fn download_name(file_path: &str, in_browser: &str) -> Option<String> {
+    let (parent, name) = file_path.rsplit_once('/')?;
+    (parent == in_browser.trim_end_matches('/') && !parent.is_empty() && plain_name(name))
+        .then(|| name.to_string())
+}
+
+/// Opens a finished download: `dir/name`, not followed through a link,
 /// a regular file with one link, owned by the browser's user, at most
 /// [`MAX_DOWNLOAD`] bytes. The file and its size.
-pub fn open_download(dir: &Path, guid: &str, owner: u32) -> io::Result<(File, u64)> {
-    if !valid_guid(guid) {
+pub fn open_download(dir: &Path, name: &str, owner: u32) -> io::Result<(File, u64)> {
+    if !plain_name(name) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "not a download id",
+            "not a plain name",
         ));
     }
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(dir.join(guid))?;
+        .open(dir.join(name))?;
     let meta = file.metadata()?;
     if !meta.file_type().is_file() || meta.nlink() != 1 || meta.uid() != owner {
         return Err(io::Error::new(
@@ -97,11 +117,11 @@ pub fn open_download(dir: &Path, guid: &str, owner: u32) -> io::Result<(File, u6
     Ok((file, meta.len()))
 }
 
-/// Removes `dir/guid` (a download moved or given up); quiet when it is
+/// Removes `dir/name` (a download moved or given up); quiet when it is
 /// gone already.
-pub fn remove_download(dir: &Path, guid: &str) {
-    if valid_guid(guid) {
-        let _ = std::fs::remove_file(dir.join(guid));
+pub fn remove_download(dir: &Path, name: &str) {
+    if plain_name(name) {
+        let _ = std::fs::remove_file(dir.join(name));
     }
 }
 
@@ -144,6 +164,36 @@ mod tests {
         assert!(!valid_guid("../../etc/passwd-0000-0000-000000000000"));
         assert!(!valid_guid("3144409a-d083-467a-85a8-b38b88a43f3"));
         assert!(!valid_guid("3144409a/d083-467a-85a8-b38b88a43f3a"));
+    }
+
+    #[test]
+    fn a_finished_download_is_named_only_right_in_the_session_folder() {
+        let dir = "/run/session/downloads";
+        assert_eq!(
+            download_name("/run/session/downloads/report (1).pdf", dir).as_deref(),
+            Some("report (1).pdf")
+        );
+        assert_eq!(
+            download_name("/run/session/downloads/a.pdf", "/run/session/downloads/").as_deref(),
+            Some("a.pdf")
+        );
+        for path in [
+            "/run/session/downloads/../profile/Cookies",
+            "/run/session/downloads/sub/a.pdf",
+            "/run/session/downloadsX/a.pdf",
+            "/run/session/a.pdf",
+            "/run/session/downloads/..",
+            "/run/session/downloads/.",
+            "/run/session/downloads/",
+            "/run/session/downloads/a\0b",
+            "a.pdf",
+            "",
+        ] {
+            assert_eq!(download_name(path, dir), None, "{path:?}");
+        }
+        let long = format!("{dir}/{}", "x".repeat(256));
+        assert_eq!(download_name(&long, dir), None);
+        assert_eq!(download_name("/a.pdf", "/"), None);
     }
 
     #[test]

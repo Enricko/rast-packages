@@ -126,6 +126,7 @@ impl Live {
                 host: host.clone(),
                 user: info.user_id,
                 folder: info.folders.downloads.clone(),
+                in_browser: info.folders.downloads_in_browser.clone(),
                 owner: info.peers.browser_uid,
             },
             cdp.clone(),
@@ -175,7 +176,7 @@ impl Live {
             live.stop_tasks();
             return Err(error.into());
         }
-        let behavior = Command::download_behavior(&live.info.folders.downloads_in_browser);
+        let behavior = Command::download_behavior();
         if let Err(error) = live.cdp.call(&behavior, None).await {
             tracing::warn!(session = %live.info.session_id, "downloads stay in the browser: {error:?}");
         }
@@ -854,7 +855,7 @@ pub mod tests {
         assert!(behavior > discover, "{calls:?}");
         assert_eq!(
             browser.last("Browser.setDownloadBehavior")["params"],
-            json!({"behavior": "allowAndName", "downloadPath": live.info.folders.downloads_in_browser, "eventsEnabled": true})
+            json!({"behavior": "default", "eventsEnabled": true})
         );
         // The tab: attached once, then page events, choosers, frames.
         let attach = calls
@@ -958,6 +959,34 @@ pub mod tests {
         assert_eq!(
             browser.last("Browser.cancelDownload")["params"]["guid"],
             "3144409a-d083-467a-85a8-b38b88a43f3a"
+        );
+        // Finished, but not right in the session's folder: refused, and
+        // nothing is opened or moved.
+        const OTHER: &str = "5f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f";
+        browser
+            .events
+            .send(json!({"method": "Browser.downloadWillBegin", "params": {"guid": OTHER, "suggestedFilename": "a.pdf"}}))
+            .unwrap();
+        browser
+            .events
+            .send(json!({"method": "Browser.downloadProgress", "params": {"guid": OTHER, "totalBytes": 5,
+                "receivedBytes": 5, "state": "completed", "filePath": "/run/session/downloads/../profile/a.pdf"}}))
+            .unwrap();
+        let mut states = Vec::new();
+        while states.len() < 2 {
+            let note = tokio::time::timeout(Duration::from_secs(2), heard.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let Outgoing::Download(n) = note
+                && n.id == OTHER
+            {
+                states.push((n.state, n.code));
+            }
+        }
+        assert_eq!(
+            states,
+            [("downloading", None), ("failed", Some("unsafe_file"))]
         );
     }
 
@@ -1373,6 +1402,15 @@ pub mod tests {
         let (downloads, uploads) = (work.path().join("downloads"), work.path().join("uploads"));
         std::fs::create_dir(&downloads).unwrap();
         std::fs::create_dir(&uploads).unwrap();
+        // RAST's policy names the download folder in a session; here the
+        // profile's preferences do.
+        std::fs::create_dir_all(work.path().join("profile/Default")).unwrap();
+        std::fs::write(
+            work.path().join("profile/Default/Preferences"),
+            json!({"download": {"default_directory": downloads, "prompt_for_download": false}})
+                .to_string(),
+        )
+        .unwrap();
         let pipe = || {
             let mut fds = [0; 2];
             assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);

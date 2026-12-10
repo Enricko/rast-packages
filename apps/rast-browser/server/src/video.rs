@@ -205,6 +205,16 @@ impl Video {
         let _ = self.out.try_send(message);
     }
 
+    /// Window `id` is the viewer and shows the page (not paused).
+    pub fn is_active_viewer(&self, id: u64) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .viewer
+            .as_ref()
+            .is_some_and(|v| v.sink.id == id && !v.paused)
+    }
+
     pub fn is_viewer(&self, id: u64) -> bool {
         self.state
             .lock()

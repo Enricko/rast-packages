@@ -177,10 +177,15 @@ uses only far above 1 MiB.
 
 ## Downloads
 
-Chrome saves every download into the session's `downloads/` folder under
-its own id (`Browser.setDownloadBehavior` `allowAndName`). A finished one is
+Chrome handles every download itself (`Browser.setDownloadBehavior`
+`default`, events on) into the session's `downloads/` folder, which RAST's
+policy names (`DownloadDirectory`), so RAST's `DownloadRestrictions` and
+Safe Browsing apply; a download they block ends `cancelled`. (`allow` and
+`allowAndName` would skip both.) A finished one is taken only when the path
+Chrome reports (`filePath`) is a plain name right in that folder; it is
 opened without following links and taken only as a regular file with one
-link, owned by the browser's user, at most 4 GiB. It moves into the
+link, owned by the browser's user, at most 4 GiB. A download Chrome holds
+for a warning of its own stays `downloading` until it is stopped. It moves into the
 account's Home → Downloads (`/Downloads`, made when missing) with RAST's
 chunked upload in 8 MiB pieces, is recorded in the activity log
 (`browser.download`, the file's path and size) and leaves the session's

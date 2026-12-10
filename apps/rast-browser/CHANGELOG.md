@@ -10,6 +10,9 @@
     the account's RAST files (File Station's picker). Up to 100 files and
     2 GiB per chooser, in frames of other sites too. RAST's policy turns
     Chrome's own file dialogs off alongside.
+  - Chrome handles downloads its own way (`default`), so RAST's
+    `DownloadRestrictions` and Safe Browsing apply to them; the package
+    takes a finished file only right in the session's folder.
   - Checked against Chrome 158 (headless, `files_with_chrome`): a chooser
     with `accept` and `multiple`, the device's file reaching the input, a
     download moving out in pieces.
