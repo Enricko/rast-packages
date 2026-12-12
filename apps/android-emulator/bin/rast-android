@@ -337,7 +337,7 @@ def elements(xml: str) -> list:
     start = xml.find("<hierarchy")
     end = xml.rfind("</hierarchy>")
     if start < 0 or end < 0:
-        raise ValueError("Android could not list the screen now; take a screenshot")
+        raise ValueError("the app in front is still opening, or lists nothing: take a screenshot, or try again")
     found = []
     for node in ElementTree.fromstring(xml[start : end + 12]).iter("node"):
         place = [int(n) for n in re.findall(r"-?\d+", node.get("bounds", ""))]
@@ -429,6 +429,7 @@ class Phone:
             raise
         except Exception as error:  # noqa: BLE001 - said in the window
             log("failed:", repr(error))
+            await self.off()
             await self.set("failed", message=str(error) or type(error).__name__)
 
     async def start(self) -> None:
@@ -605,6 +606,9 @@ class Phone:
             await self.set("off")
 
     async def off(self) -> None:
+        """Turn the phone off as its power button does: Android writes what
+        apps saved in the last seconds. Ending the emulator alone loses it.
+        All of it fits in the 18 seconds RAST waits for this program."""
         emulator, self.emulator = self.emulator, None
         for task in self.watching:
             if task is not asyncio.current_task():
@@ -616,7 +620,16 @@ class Phone:
         if self.console:
             self.console[1].close()
             self.console = None
-        for process, wait in ((emulator, 8), (self.adb_server, 2)):
+        if emulator and emulator.returncode is None and self.state["state"] == "ready":
+            try:
+                await self.adb("shell", "reboot -p", limit=3)
+            except (OSError, TimeoutError):
+                pass
+            try:
+                await asyncio.wait_for(emulator.wait(), 8)
+            except asyncio.TimeoutError:
+                log("Android did not shut down in time")
+        for process, wait in ((emulator, 3), (self.adb_server, 1)):
             if process and process.returncode is None:
                 process.terminate()
                 try:
@@ -691,13 +704,22 @@ class Phone:
     async def screen(self) -> dict:
         """The app in front and the elements on the screen."""
         file = "/data/local/tmp/rast-screen.xml"
-        _, out, _ = await self.adb("exec-out", f"uiautomator dump {file} >/dev/null 2>&1; cat {file}; rm -f {file}", limit=30)
+        for more in (True, True, False):
+            _, out, _ = await self.adb("exec-out", f"uiautomator dump {file} >/dev/null 2>&1; cat {file}; rm -f {file}", limit=30)
+            try:
+                found = elements(out.decode(errors="replace"))
+                break
+            except ValueError:
+                # An app that is still opening has nothing to list yet.
+                if not more:
+                    raise
+                await asyncio.sleep(1)
         _, front, _ = await self.adb("shell", "dumpsys window | grep -m1 mCurrentFocus")
         app = re.search(r"u\d+ (\S+?)}", front.decode(errors="replace"))
         return {
             "app": app.group(1) if app else None,
             "width": self.state["width"], "height": self.state["height"],
-            "elements": elements(out.decode(errors="replace")),
+            "elements": found,
         }
 
     async def turn(self) -> str:
@@ -924,11 +946,14 @@ async def serve(socket: str) -> None:
         asyncio.get_running_loop().add_signal_handler(name, stop.set)
     log("rast-android", (PACKAGE / "VERSION").read_text().strip(), "listens")
     phone.begin(phone.start())
-    async with server:
-        await stop.wait()
-        if phone.work:
-            phone.work.cancel()
-        await phone.off()
+    await stop.wait()
+    server.close()
+    if phone.work:
+        phone.work.cancel()
+    await phone.off()
+    # An open window does not keep the program here.
+    for window in list(phone.windows):
+        window.writer.transport.abort()
     ADB_SOCKET.unlink(missing_ok=True)
 
 
