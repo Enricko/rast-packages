@@ -1,0 +1,107 @@
+name: code-server upstream releases
+
+# Looks for a newer stable code-server release every hour
+# (https://github.com/coder/code-server; drafts and pre-releases are left
+# out). A newer one is downloaded, verified against GitHub's SHA-256 for it
+# and smoke tested as RAST runs it (apps/code-server/package.py update).
+#
+# A version that passes is set in apps/code-server/upstream.json on main,
+# released by the code-server workflow (called with that commit) and listed
+# by the catalog workflow, so App Center offers it as an update of VS Code.
+# The version upstream.json already names is released the same way when it
+# has no release yet (the first release, or one that failed before).
+# A version that fails is held: App Center keeps the one before it, the
+# run's summary says why, and the next run tries again.
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: code-server-upstream
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    name: Newer upstream release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      release: ${{ steps.commit.outputs.release }}
+      ref: ${{ steps.commit.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+      - name: Try a newer release (download, verify, smoke test)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I apps/code-server/package.py update "$RUNNER_TEMP/update.json"
+      - name: Set the version that passed on main
+        id: commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          read -r released held < <(python3 -I -c '
+          import json, sys
+          result = json.load(open(sys.argv[1]))
+          print(" ".join(r["version"] for r in result["released"]) or "-",
+                " ".join(r["version"] for r in result["held"]) or "-")
+          ' "$RUNNER_TEMP/update.json")
+          if [[ "$held" != "-" ]]; then
+            echo "::warning::code-server $held is held: it did not pass its checks (see the log of the step before)"
+            echo "code-server $held is held: it did not pass its checks." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ "$released" != "-" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add apps/code-server/upstream.json
+            git commit -q -m "chore(code-server): code-server $released from upstream" \
+              -m "code-server's latest stable release, verified against GitHub's SHA-256 and smoke tested as RAST runs it by the code-server-upstream workflow ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+            for attempt in 1 2 3; do
+              if git push -q origin HEAD:main; then
+                break
+              fi
+              [[ "$attempt" == 3 ]] && exit 1
+              git pull -q --rebase origin main
+            done
+          fi
+          version=$(python3 -I -c 'import json; print(json.load(open("apps/code-server/upstream.json"))["version"])')
+          if gh release view "code-server-v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "code-server $version: releasing" >> "$GITHUB_STEP_SUMMARY"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    name: Release
+    needs: detect
+    if: needs.detect.outputs.release == 'true'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/code-server.yml
+    with:
+      ref: ${{ needs.detect.outputs.ref }}
+
+  catalog:
+    name: Publish the catalog
+    needs: [detect, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Run the catalog workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run catalog.yml -R "$GITHUB_REPOSITORY" --ref main

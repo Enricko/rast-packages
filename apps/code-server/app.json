@@ -1,0 +1,19 @@
+{
+  "id": "vscode",
+  "window": {
+    "entry": "ui/app.js",
+    "styles": [
+      "ui/app.css"
+    ],
+    "sdk": 1,
+    "singleton": true,
+    "defaultSize": {
+      "w": 1280,
+      "h": 800
+    },
+    "minSize": {
+      "w": 640,
+      "h": 420
+    }
+  }
+}
