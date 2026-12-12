@@ -75,6 +75,21 @@ class StableRelease(unittest.TestCase):
         package.version_key(package.pinned())
 
 
+class ReportedVersion(unittest.TestCase):
+    line = "4.150.0 1728082c60d40a36e4ded3a6f8e36432f4af3453 with Code 1.150.0\n"
+
+    def test_the_version_line_alone(self):
+        self.assertEqual(package.reported_version(self.line), "4.150.0")
+
+    def test_after_a_first_runs_log_line(self):
+        log = "[2026-12-12T12:05:32.281Z] info  Wrote default config file to /home/runner/.config/code-server/config.yaml\n"
+        self.assertEqual(package.reported_version(log + self.line), "4.150.0")
+
+    def test_no_output(self):
+        self.assertIsNone(package.reported_version(""))
+        self.assertIsNone(package.reported_version("\n"))
+
+
 class SafeMembers(unittest.TestCase):
     top = "code-server-4.150.0-linux-amd64"
 
