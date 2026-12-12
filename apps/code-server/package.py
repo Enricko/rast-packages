@@ -88,6 +88,15 @@ def package_version() -> str:
     return f"{pinned()}.{build}" if build else pinned()
 
 
+def script_name() -> str:
+    """The extension's script in the package, named after its contents.
+
+    Browsers keep the files of built-in extensions for a year, under an
+    address that changes only with VS Code's own build. A new `build` of this
+    package has the same VS Code, so its script needs another name."""
+    return f"extension-{sha256(EXTENSION / 'extension.js')[:16]}.js"
+
+
 def add_extension(out: Path) -> None:
     """Put RAST's extension among VS Code's built-in ones."""
     built_in = out / BUILT_IN
@@ -97,9 +106,13 @@ def add_extension(out: Path) -> None:
     if dest.exists():
         fail(f"VS Code has a built-in extension named {EXTENSION_NAME} now")
     dest.mkdir()
-    for name in EXTENSION_FILES:
-        shutil.copyfile(EXTENSION / name, dest / name)
-        os.chmod(dest / name, 0o644)
+    script = script_name()
+    manifest = json.loads((EXTENSION / "package.json").read_text())
+    manifest["browser"] = f"./{script}"
+    (dest / "package.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    shutil.copyfile(EXTENSION / "extension.js", dest / script)
+    for file in dest.iterdir():
+        os.chmod(file, 0o644)
 
 
 def asset_name(version: str, target: str) -> str:
@@ -253,7 +266,8 @@ def smoke(root: Path, version: str) -> None:
             status, body = http_over_socket(sock, f"/?folder={home}")
             if status != 200 or "vscode-workbench-web-configuration" not in body:
                 fail(f"code-server answered {status}: {body[:300]!r}")
-            if not (root / BUILT_IN / EXTENSION_NAME / "package.json").is_file():
+            extension = root / BUILT_IN / EXTENSION_NAME
+            if not all((extension / name).is_file() for name in ("package.json", script_name())):
                 fail("RAST's extension is not in the package")
             status, _ = http_over_socket(sock, "/healthz")
             if status != 200:
