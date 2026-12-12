@@ -19,6 +19,11 @@ this package; a change to RAST's own part adds a fourth number (4.150.0.1).
   RAST AI.
 - RAST AI's `open_app` and File Station's "Open in VS Code" show a file, at
   its line, in the VS Code that already runs: its terminals and editors stay.
+- Open Folder, Open File, Add Folder to Workspace and Save As (and Ctrl+S on a
+  new file) open RAST's file dialog: File Station in a window over VS Code
+  (RAST with `ui.pickFolder` in its window SDK). In a browser tab of its own,
+  with an older RAST, and for what is not text, VS Code shows its own box.
+  Dialogs other extensions open stay VS Code's own.
 - The extension and the window speak over a `BroadcastChannel` in the
   person's browser. Nothing goes over the network, and RAST AI gets only what
   its message box shows.

@@ -12,8 +12,8 @@ import { h } from "../../core/dom";
 import { relativeTime } from "../../core/format";
 import { iconSvg } from "../../core/icons";
 import { getRealtime } from "../../core/realtime";
-import type { FileEntry, FileRoot } from "../../core/types";
-import { confirmDialog, contextMenu, errorMessage, modal, promptDialog, type ContextMenuEntry } from "../../core/ui";
+import type { FileEntry } from "../../core/types";
+import { confirmDialog, contextMenu, errorMessage, modal, pickFolder, promptDialog, type ContextMenuEntry } from "../../core/ui";
 import { dropDraft, moveDraft, readDraft, writeDraft } from "./drafts";
 import { fileExtensions, indentExtension, indentSlot, languageSlot, wrapSlot } from "./editor";
 import { languageExtension } from "./languages";
@@ -627,7 +627,7 @@ export function mountCodeEditor(ctx: AppContext): AppInstance {
   }
 
   async function chooseFolder(): Promise<void> {
-    const picked = await pickFolder(ctx, tree.root());
+    const picked = await pickFolder(ctx, { title: "Open folder", confirmLabel: "Open folder", startPath: tree.root() });
     if (picked) {
       rememberRoot(picked);
       await setRoot(picked);
@@ -1043,64 +1043,4 @@ export function mountCodeEditor(ctx: AppContext): AppInstance {
       // ctx.onDispose cleans up.
     },
   };
-}
-
-/** A folder of the person's files, chosen in a dialog (home, then shared folders). */
-function pickFolder(ctx: AppContext, start: string): Promise<string | null> {
-  return new Promise((resolve) => {
-    let chosen: string | null = null;
-    let current = start;
-    const crumbs = h("div", { class: "ce-pick-crumbs" });
-    const list = h("div", { class: "ce-pick-list", role: "listbox", ariaLabel: "Folders" });
-    const pathEl = h("p", { class: "small muted ce-pick-path" });
-    let token = 0;
-    async function open(path: string): Promise<void> {
-      const mine = ++token;
-      current = path;
-      pathEl.textContent = path === "/" ? "Your home folder" : path;
-      list.replaceChildren(h("p", { class: "small muted" }, "Loading folders…"));
-      try {
-        const listing = await ctx.api.get<{ items: FileEntry[]; breadcrumbs: Array<{ name: string; path: string }> }>("/api/files", { path, limit: 1000 });
-        const roots = path === "/" ? await ctx.api.get<FileRoot[]>("/api/files/roots").catch(() => []) : [];
-        if (mine !== token) return;
-        crumbs.replaceChildren(
-          ...listing.breadcrumbs.flatMap((crumb, i) => {
-            const b = h("button", { class: "ce-pick-crumb", type: "button" }, i === 0 ? iconSvg("home", 13) : crumb.name);
-            if (i === 0) b.title = "Home";
-            b.addEventListener("click", () => void open(crumb.path));
-            return i ? [h("span", { class: "ce-pick-sep" }, "/"), b] : [b];
-          }),
-        );
-        const folders = listing.items.filter((e) => e.kind === "dir").map((e) => ({ name: e.name, path: e.path, icon: "folder" }));
-        const shares = (Array.isArray(roots) ? roots : []).filter((r) => r.kind === "share").map((r) => ({ name: r.name, path: r.path, icon: "share" }));
-        list.replaceChildren(
-          ...[...folders, ...shares].map((f) => {
-            const b = h("button", { class: "ce-pick-item", type: "button", role: "option" }, iconSvg(f.icon, 14), h("span", {}, f.name));
-            b.addEventListener("click", () => void open(f.path));
-            return b;
-          }),
-        );
-        if (!list.children.length) list.appendChild(h("p", { class: "small muted" }, "No folders inside. Open this one, or go back up."));
-      } catch (error) {
-        if (mine === token) list.replaceChildren(h("p", { class: "small form-error" }, errorMessage(error)));
-      }
-    }
-    modal({
-      within: ctx.root,
-      title: "Open folder",
-      body: h("div", { class: "ce-pick" }, crumbs, list, pathEl),
-      actions: [
-        { label: "Cancel", variant: "ghost", onClick: () => undefined },
-        {
-          label: "Open",
-          variant: "primary",
-          onClick: () => {
-            chosen = current;
-          },
-        },
-      ],
-      onClose: () => resolve(chosen),
-    });
-    void open(start);
-  });
 }
