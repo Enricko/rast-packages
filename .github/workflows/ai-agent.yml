@@ -8,8 +8,8 @@ name: RAST AI
 # signed catalog.
 #
 # The crate builds against the RAST commit pinned in apps/ai-agent/Cargo.toml
-# (`rast = { git, rev }`); the window builds with RAST's frontend at that
-# commit (scripts/build-ui.sh).
+# (`rast = { git, rev }`); the window builds with RAST's frontend at the
+# commit in apps/ai-agent/rast-commit.txt (scripts/build-ui.sh).
 #
 # Release: bump `VERSION` in apps/ai-agent/src/app.rs and `version` in its
 # Cargo.toml, add the version's notes to ui/whats-new.ts and CHANGELOG.md,
@@ -57,6 +57,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       rast_rev: ${{ steps.rast.outputs.rev }}
+      ui_rev: ${{ steps.rast.outputs.ui_rev }}
       toolchain: ${{ steps.rast.outputs.toolchain }}
     steps:
       - uses: actions/checkout@v5
@@ -66,9 +67,12 @@ jobs:
           set -euo pipefail
           rev=$(sed -n 's/^rast = { git = "https:\/\/github.com\/Enricko\/rast", rev = "\([0-9a-f]\{40\}\)" }$/\1/p' Cargo.toml)
           test -n "$rev" || { echo "Cargo.toml pins no RAST commit" >&2; exit 1; }
+          ui_rev=$(tr -d '[:space:]' < rast-commit.txt)
+          [[ "$ui_rev" =~ ^[0-9a-f]{40}$ ]] || { echo "rast-commit.txt names no commit" >&2; exit 1; }
           channel=$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' rust-toolchain.toml)
           test -n "$channel"
           echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          echo "ui_rev=$ui_rev" >> "$GITHUB_OUTPUT"
           echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
       - name: Determine and check the version
         id: version
@@ -137,7 +141,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: Enricko/rast
-          ref: ${{ needs.prepare.outputs.rast_rev }}
+          ref: ${{ needs.prepare.outputs.ui_rev }}
           path: rast-src
       - uses: actions/setup-node@v4
         with:

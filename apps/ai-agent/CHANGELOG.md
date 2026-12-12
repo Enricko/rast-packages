@@ -7,6 +7,11 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+### Changed
+- Add files and a workspace's folder use File Station's dialog: files come
+  from your RAST files or the computer you are using, and the server's
+  folders can be browsed too.
+
 ## [1.21.0] - 2026-12-06
 
 ### Changed

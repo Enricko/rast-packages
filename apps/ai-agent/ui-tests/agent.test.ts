@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { agentHues } from "../src/apps/agent/marks";
+import { inPlace, stationPath, workspaceFolder } from "../src/apps/agent/workspaces";
 import { parseInline, parseMarkdown, safeHref } from "../src/apps/agent/markdown";
 import { compareVersions, whatsNewSince, WHATS_NEW } from "../src/apps/agent/whats-new";
 import {
@@ -930,4 +931,15 @@ test("the bar under the message box names windows briefly", () => {
   assert.equal(shortWindowName("Weekly (Opus)"), "Week (Opus)");
   assert.equal(shortWindowName("Gemini 3.1 Flash Image"), "Gemini 3.1 Flash Image");
   assert.equal(shortWindowName("Daily"), "Day");
+});
+
+test("a workspace's folder is chosen in its own place", () => {
+  assert.equal(stationPath("files", "/projects/site"), "/projects/site");
+  assert.equal(stationPath("server", "/srv/app"), "/server/srv/app");
+  assert.equal(stationPath("server", ""), "/server");
+  assert.equal(workspaceFolder("server", "/server/srv/app"), "/srv/app");
+  assert.equal(workspaceFolder("server", "/server"), "/");
+  assert.equal(inPlace("files", "/server/srv"), false);
+  assert.equal(inPlace("files", "/serverless"), true);
+  assert.equal(inPlace("server", "/projects"), false);
 });

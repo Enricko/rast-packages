@@ -12,7 +12,7 @@ import { h } from "../../core/dom";
 import { formatBytes } from "../../core/format";
 import { iconSvg } from "../../core/icons";
 import { ApiError } from "../../core/api";
-import { errorMessage } from "../../core/ui";
+import { errorMessage, pickUploads } from "../../core/ui";
 import { MAX_FILE_BYTES, MAX_FILES, UPLOAD_FOLDER, fileUrl, type FileBlock } from "./model";
 
 interface Pending {
@@ -89,21 +89,20 @@ export function createAttachments(ctx: AppContext, onChange: () => void, limit: 
   const items: Pending[] = [];
   let nextKey = 1;
   const tray = h("div", { class: "ai-attachments hidden", role: "list", ariaLabel: "Files to send" });
-  const picker = h("input", { type: "file", multiple: true, class: "hidden", tabIndex: -1, ariaHidden: true }) as HTMLInputElement;
   const button = h(
     "button",
     { class: "ai-chip ai-attach", type: "button", title: "Add files", ariaLabel: "Add files" },
     iconSvg("attach", 14),
   );
-  button.addEventListener("click", () => picker.click());
+  // File Station's dialog: RAST files, or files of this computer.
+  button.addEventListener("click", () => {
+    void pickUploads(ctx, { multiple: true, title: "Add files", confirmLabel: "Add" })
+      .then(add)
+      .catch((error: unknown) => ctx.toast.error(errorMessage(error)));
+  });
   button.addEventListener("pointerenter", () => {
     button.title = `Add files (any kind, up to ${formatBytes(limit())} each)`;
   });
-  picker.addEventListener("change", () => {
-    add(Array.from(picker.files ?? []));
-    picker.value = "";
-  });
-  ctx.root.appendChild(picker);
 
   function render(): void {
     tray.classList.toggle("hidden", items.length === 0);
