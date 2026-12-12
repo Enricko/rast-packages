@@ -80,4 +80,6 @@ A version that fails is held (the run's summary says why) and tried again
 the next hour. To ship a change to the window or
 the extension before the next code-server version, raise `build` in
 `upstream.json` and run the `code-server` workflow by hand (a new code-server
-version drops `build` again).
+version drops `build` again). `package.py` names the extension's script after
+its contents: browsers keep built-in extensions' files for a year, at an
+address that stays the same for every `build` of one code-server version.
