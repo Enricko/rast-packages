@@ -5,7 +5,7 @@ An Android 14 phone in a RAST window, as an App Center package
 `.apk` files from File Station, run apps on it from VS Code, and let RAST AI
 work in it. Each administrator has their own phone; its apps and data stay.
 
-It needs RAST 0.14, Docker (App Center → Docker), an x86-64 server with
+It needs RAST 0.13.1, Docker (App Center → Docker), an x86-64 server with
 hardware virtualization (KVM, "VT-x" or "AMD-V" in the BIOS), about 12 GB of
 free space and 5 GB of memory while a phone is on.
 
