@@ -18,6 +18,8 @@ const DIALOG_WAIT_MS = 700;
 const OPEN_FOLDER = ["workbench.action.files.openFolder", "workbench.action.files.openFolderViaWorkspace"];
 const OPEN_FILE = ["workbench.action.files.openFile", "workbench.action.files.openFileFolder"];
 const ADD_FOLDER = ["addRootFolder", "workbench.action.addRootFolder"];
+/** The workspace RAST makes: the home folder and every shared folder, in a file that stays RAST's. */
+const RAST_WORKSPACE = "/rast/RAST.code-workspace";
 const SAVE_AS = ["workbench.action.files.saveAs"];
 
 exports.activate = (context) => {
@@ -127,6 +129,15 @@ exports.activate = (context) => {
   }
   for (const command of ADD_FOLDER) {
     replace(command, async () => {
+      if (vscode.workspace.workspaceFile?.path === RAST_WORKSPACE) {
+        const open = "Open Folder…";
+        const chosen = await vscode.window.showInformationMessage(
+          "Your home folder and shared folders are all here already. Open a folder to work in that one only.",
+          open,
+        );
+        if (chosen === open) await vscode.commands.executeCommand(OPEN_FOLDER[0]);
+        return undefined;
+      }
       const paths = await pick("add");
       if (paths === undefined) return false;
       const folders = vscode.workspace.workspaceFolders ?? [];

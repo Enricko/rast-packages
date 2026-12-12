@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { readAsk, readPick } from "../src/apps/vscode/bridge";
-import { askText, editorUrl, folderOf, lineOf, placeOf, rastPath, targetOf, workspacePath } from "../src/apps/vscode/paths";
+import { askText, editorUrl, folderOf, lineOf, placeOf, rastPath, targetOf, workspacePath, workspaceUrl } from "../src/apps/vscode/paths";
 
 test("the folder to open comes from the window's params", () => {
   assert.equal(placeOf(undefined), "/");
@@ -75,6 +75,23 @@ test("only well-formed questions are taken from the channel", () => {
     language: "",
     unsaved: false,
   });
+});
+
+test("shared folders VS Code shows are at the same path as in RAST", () => {
+  const shared = ["Team files", "Docs"];
+  assert.equal(workspacePath("/home/alice", "/shared/Team files/plan.md", shared), "/shared/Team files/plan.md");
+  assert.equal(workspacePath("/home/alice", "/shared/Docs", shared), "/shared/Docs");
+  // Not mounted, not a shared folder, leaving it: not in the workspace.
+  assert.equal(workspacePath("/home/alice", "/shared/Secret/a", shared), null);
+  assert.equal(workspacePath("/home/alice", "/shared", shared), null);
+  assert.equal(workspacePath("/home/alice", "/shared/Docs/../Secret", shared), null);
+  assert.equal(rastPath("/home/alice", "/shared/Docs/a.ts", shared), "/shared/Docs/a.ts");
+  assert.equal(rastPath("/home/alice", "/shared/Docs", shared), "/shared/Docs");
+  assert.equal(rastPath("/home/alice", "/shared/Docsx/a.ts", shared), null);
+  assert.equal(rastPath("/home/alice", "/shared/Secret/a.ts", shared), null);
+  assert.equal(workspaceUrl("/rast/RAST.code-workspace"), "/code/?workspace=%2Frast%2FRAST.code-workspace");
+  const about = { files: [{ path: "/shared/Docs/a.ts", folder: false }], language: "typescript", unsaved: false };
+  assert.equal(askText("/home/alice", about, shared), "About my file /shared/Docs/a.ts: ");
 });
 
 test("only well-formed requests open the file dialog", () => {

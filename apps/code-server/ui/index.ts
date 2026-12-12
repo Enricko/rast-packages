@@ -1,8 +1,9 @@
 // VS Code (code-server) as a RAST window: the account's own code-server,
 // which RAST starts in a container of the account's (its home folder at
-// /home/<name>) and serves at /code/ behind RAST's sign-in. The window asks
-// RAST to start it (`POST /api/code/start`), waits while the server prepares
-// it, then shows it in a frame. Inside it runs RAST's own small extension
+// /home/<name>, the shared folders it may use at /shared/<name>) and serves at
+// /code/ behind RAST's sign-in. The window asks RAST to start it
+// (`POST /api/code/start`), waits while the server prepares it, then shows it
+// in a frame. Inside it runs RAST's own small extension
 // (../extension): VS Code asks RAST AI about a file, and files RAST AI or File
 // Station open here open in the VS Code that already runs (see bridge.ts).
 
@@ -10,7 +11,7 @@ import type { AppContext, AppInstance } from "../../core/app";
 import { h } from "../../core/dom";
 import { errorMessage, pickFiles, pickFolder, pickSave } from "../../core/ui";
 import { createBridge, type PickAsk } from "./bridge";
-import { editorUrl, folderOf, lineOf, placeOf, rastPath, targetOf, workspacePath } from "./paths";
+import { editorUrl, folderOf, lineOf, placeOf, rastPath, targetOf, workspacePath, workspaceUrl } from "./paths";
 
 interface Started {
   state: "running" | "preparing";
@@ -18,6 +19,12 @@ interface Started {
   home?: string;
   version?: string;
   message?: string;
+  /** The shared folders it shows, with the person's access to each. */
+  shares?: Array<{ name: string; path: string; write: boolean }>;
+  /** The workspace file that shows the home and shared folders side by side. */
+  workspace?: string | null;
+  /** Shared folders were given since it started: they show once it starts again. */
+  restartForShares?: boolean;
 }
 
 /** How long to wait before asking again while the server prepares VS Code. */
@@ -29,6 +36,10 @@ export function mountVsCode(ctx: AppContext): AppInstance {
   let place = "/";
   /** VS Code's home folder, and whether its frame shows it. */
   let home = "/";
+  /** The shared folders it shows, by name. */
+  let shared: string[] = [];
+  /** Its workspace file, when it shows shared folders. */
+  let workspace: string | null = null;
   let running = false;
   /** A file to show when VS Code is there. */
   let file: { path: string; line?: number } | null = null;
@@ -44,6 +55,7 @@ export function mountVsCode(ctx: AppContext): AppInstance {
   const bridge = createBridge({
     frame,
     home: () => home,
+    shared: () => shared,
     canAsk: () => ctx.desktop.apps().some((app) => app.id === "agent"),
     ask: (text) => ctx.openApp("agent", { ask: text }),
     failed: (message) => ctx.toast.error(message),
@@ -53,11 +65,11 @@ export function mountVsCode(ctx: AppContext): AppInstance {
 
   /** VS Code's Open Folder, Open File and Save As: File Station's dialog. */
   async function pick(wanted: PickAsk): Promise<string[] | null> {
-    const inside = (path: string | undefined): string | null => (path === undefined ? null : rastPath(home, path));
+    const inside = (path: string | undefined): string | null => (path === undefined ? null : rastPath(home, path, shared));
     const folder = inside(wanted.folder) ?? "/";
     const file = inside(wanted.file);
     const startPath = file === null ? folder : folderOf(file);
-    const allows = (path: string): boolean => workspacePath(home, path) !== null;
+    const allows = (path: string): boolean => workspacePath(home, path, shared) !== null;
     let chosen: string[];
     if (wanted.kind === "files") {
       chosen = (await pickFiles(ctx, { title: "Open File", confirmLabel: "Open", multiple: true, startPath, allows })).map((one) => one.path);
@@ -75,15 +87,17 @@ export function mountVsCode(ctx: AppContext): AppInstance {
       chosen = path === null ? [] : [path];
       if (path !== null && !add) ctx.saveState({ root: path });
     }
-    const paths = chosen.map((path) => workspacePath(home, path)).filter((path): path is string => path !== null);
+    const paths = chosen.map((path) => workspacePath(home, path, shared)).filter((path): path is string => path !== null);
     return paths.length > 0 ? paths : null;
   }
 
   /** The folder VS Code shows now (the person may have opened another in it). */
   function current(): string {
     try {
-      const folder = new URLSearchParams(frame.contentWindow?.location.search ?? "").get("folder");
-      return (folder && rastPath(home, folder)) || place;
+      const search = new URLSearchParams(frame.contentWindow?.location.search ?? "");
+      if (search.get("workspace")) return "/";
+      const folder = search.get("folder");
+      return (folder && rastPath(home, folder, shared)) || place;
     } catch {
       return place;
     }
@@ -96,9 +110,10 @@ export function mountVsCode(ctx: AppContext): AppInstance {
    */
   async function go(params: unknown): Promise<void> {
     const target = targetOf(params);
-    if (target !== null && workspacePath(home, target) === null) {
-      ctx.toast.info("VS Code opens what is in your home folder. Code Editor opens the other files.");
-      if (!running) await open();
+    if (target !== null && running && workspacePath(home, target, shared) === null) {
+      ctx.toast.info(
+        "VS Code opens what is in your home folder and the shared folders you can use. Code Editor opens the other files.",
+      );
       return;
     }
     if (target !== null) {
@@ -134,8 +149,11 @@ export function mountVsCode(ctx: AppContext): AppInstance {
     if (!file) return;
     const { path, line } = file;
     file = null;
-    const inside = workspacePath(home, path);
-    if (inside === null) return;
+    const inside = workspacePath(home, path, shared);
+    if (inside === null) {
+      ctx.toast.info("VS Code opens what is in your home folder and the shared folders you can use.");
+      return;
+    }
     bridge.open(inside, line);
     // The place is the folder: a reload shows what VS Code had open.
     ctx.saveState({ root: current() });
@@ -166,15 +184,21 @@ export function mountVsCode(ctx: AppContext): AppInstance {
       return;
     }
     home = started.home ?? "/";
-    let folder = workspacePath(home, place);
+    shared = (started.shares ?? []).map((share) => share.name);
+    workspace = started.workspace ?? null;
+    let folder = workspacePath(home, place, shared);
     if (folder === null) {
-      ctx.toast.info("VS Code opens what is in your home folder.");
+      ctx.toast.info("VS Code opens what is in your home folder and the shared folders you can use.");
       folder = home;
       place = "/";
     }
+    if (started.restartForShares) {
+      ctx.toast.info("You were given shared folders since VS Code started. They show the next time VS Code starts.");
+    }
     ctx.setTitle(started.version ? `VS Code ${started.version.split(".").slice(0, 3).join(".")}` : "VS Code");
     ctx.saveState({ root: place });
-    frame.src = editorUrl(folder);
+    // The home folder with the shared folders beside it, or the folder asked for.
+    frame.src = workspace && place === "/" ? workspaceUrl(workspace) : editorUrl(folder);
     running = true;
     frame.hidden = false;
     status.hidden = true;

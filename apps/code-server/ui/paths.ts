@@ -22,17 +22,23 @@ export function placeOf(params: unknown): string {
 /**
  * A RAST path (`/` is the home folder; `/shared/…` are shared folders) as a
  * path inside the workspace, where the home folder is `home`
- * (`/home/<name>`). Shared folders, the server's own (`/server/…`) and anything that leaves the home folder
- * are not in the workspace: null.
+ * (`/home/<name>`) and the shared folders named in `shared` are at
+ * `/shared/<name>`, as in RAST. Other shared folders, the server's own
+ * (`/server/…`) and anything that leaves the home folder are not in the
+ * workspace: null.
  */
-export function workspacePath(home: string, rastPath: string): string | null {
+export function workspacePath(home: string, rastPath: string, shared: readonly string[] = []): string | null {
   const parts: string[] = [];
   for (const part of rastPath.split("/")) {
     if (part === "" || part === ".") continue;
     if (part === ".." || part.includes("\\") || part.includes("\0")) return null;
     parts.push(part);
   }
-  if (parts[0] === "shared" || parts[0] === "server") return null;
+  if (parts[0] === "shared") {
+    const name = parts[1];
+    return name !== undefined && shared.includes(name) ? `/${parts.join("/")}` : null;
+  }
+  if (parts[0] === "server") return null;
   const base = home.replace(/\/+$/, "");
   return parts.length ? `${base}/${parts.join("/")}` : base;
 }
@@ -42,8 +48,20 @@ export function editorUrl(folder: string): string {
   return `/code/?folder=${encodeURIComponent(folder)}`;
 }
 
-/** A path inside the workspace as a RAST path, or null outside the home folder. */
-export function rastPath(home: string, path: string): string | null {
+/** The address of code-server for a workspace file (home and shared folders side by side). */
+export function workspaceUrl(file: string): string {
+  return `/code/?workspace=${encodeURIComponent(file)}`;
+}
+
+/**
+ * A path inside the workspace as a RAST path, or null outside the home folder
+ * and the shared folders named in `shared` (at `/shared/<name>`, as in RAST).
+ */
+export function rastPath(home: string, path: string, shared: readonly string[] = []): string | null {
+  for (const name of shared) {
+    const root = `/shared/${name}`;
+    if (path === root || path.startsWith(`${root}/`)) return path;
+  }
   const base = home.replace(/\/+$/, "");
   if (base === "") return null;
   if (path === base) return "/";
@@ -80,9 +98,9 @@ export interface AskAbout {
  * The start of a message to RAST AI, for the person to finish: the same
  * words as Code Editor's "Ask AI", with paths RAST AI's own tools take.
  */
-export function askText(home: string, about: AskAbout): string {
+export function askText(home: string, about: AskAbout, shared: readonly string[] = []): string {
   const named = about.files.map((file) => {
-    const path = rastPath(home, file.path);
+    const path = rastPath(home, file.path, shared);
     // Outside the home folder RAST AI has no such file: its name only.
     const shown = path ?? `${file.path.slice(file.path.lastIndexOf("/") + 1)} (outside my RAST files)`;
     return { shown, kind: file.folder ? "folder" : "file" };

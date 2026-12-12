@@ -22,6 +22,8 @@ export interface BridgeHost {
   frame: HTMLIFrameElement;
   /** The home folder inside VS Code (`/home/<name>`), once it started. */
   home(): string;
+  /** The shared folders VS Code shows (at `/shared/<name>`), once it started. */
+  shared(): readonly string[];
   canAsk(): boolean;
   ask(text: string): void;
   failed(message: string): void;
@@ -137,7 +139,7 @@ export function createBridge(host: BridgeHost): Bridge {
     const now = Date.now();
     if (now - lastAsk < ASK_GAP_MS) return;
     lastAsk = now;
-    host.ask(askText(host.home(), about));
+    host.ask(askText(host.home(), about, host.shared()));
   };
 
   return {

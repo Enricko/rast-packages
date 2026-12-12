@@ -2,7 +2,8 @@
 
 [code-server](https://github.com/coder/code-server) as an App Center package
 (`code-server`, desktop app id `vscode`): Visual Studio Code in a RAST
-window, working on the person's own RAST home folder.
+window, working on the person's own RAST home folder and the shared folders
+they may use.
 
 The package holds code-server's own Linux release (verified against the
 SHA-256 GitHub keeps for it) with RAST's small extension (`extension/`) among
@@ -35,8 +36,10 @@ own:
 
 - Each person gets their own code-server, started when they open the window,
   in a sandbox container like their Terminal's: their home folder at
-  `/home/<name>`, their own user id, a read-only system, no capabilities and
-  RAST's limits. It is stopped after 30 minutes without an open window, when
+  `/home/<name>`, the shared folders they may use at `/shared/<name>`
+  (read-only where File Station gives them read access only; RAST 0.13.3 and
+  later, earlier ones have the home folder only), their own user id, a
+  read-only system, no capabilities and RAST's limits. It is stopped after 30 minutes without an open window, when
   the person is turned off or their role changes, and when the package is
   removed or updated.
 - code-server listens on a Unix socket only, with its own password off; RAST
