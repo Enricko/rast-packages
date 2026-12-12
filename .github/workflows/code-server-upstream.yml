@@ -72,7 +72,7 @@ jobs:
               git pull -q --rebase origin main
             done
           fi
-          version=$(python3 -I -c 'import json; print(json.load(open("apps/code-server/upstream.json"))["version"])')
+          version=$(python3 -I apps/code-server/package.py version)
           if gh release view "code-server-v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "release=false" >> "$GITHUB_OUTPUT"
           else

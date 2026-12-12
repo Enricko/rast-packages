@@ -2,12 +2,15 @@
 // which RAST starts in a container of the account's (its home folder at
 // /home/<name>) and serves at /code/ behind RAST's sign-in. The window asks
 // RAST to start it (`POST /api/code/start`), waits while the server prepares
-// it, then shows it in a frame.
+// it, then shows it in a frame. Inside it runs RAST's own small extension
+// (../extension): VS Code asks RAST AI about a file, and files RAST AI or File
+// Station open here open in the VS Code that already runs (see bridge.ts).
 
 import type { AppContext, AppInstance } from "../../core/app";
 import { h } from "../../core/dom";
 import { errorMessage } from "../../core/ui";
-import { editorUrl, placeOf, workspacePath } from "./paths";
+import { createBridge } from "./bridge";
+import { editorUrl, folderOf, lineOf, placeOf, rastPath, targetOf, workspacePath } from "./paths";
 
 interface Started {
   state: "running" | "preparing";
@@ -23,7 +26,12 @@ const PREPARING_RETRY_MS = 5000;
 export function mountVsCode(ctx: AppContext): AppInstance {
   let disposed = false;
   let retry: ReturnType<typeof setTimeout> | null = null;
-  let place = placeOf(ctx.params);
+  let place = "/";
+  /** VS Code's home folder, and whether its frame shows it. */
+  let home = "/";
+  let running = false;
+  /** A file to show when VS Code is there. */
+  let file: { path: string; line?: number } | null = null;
 
   ctx.root.classList.add("vsc");
   const text = h("p", { class: "vsc-text" }, "Starting VS Code…");
@@ -32,6 +40,76 @@ export function mountVsCode(ctx: AppContext): AppInstance {
   const frame = h("iframe", { class: "vsc-frame", title: "VS Code", hidden: true }) as HTMLIFrameElement;
   frame.allow = "clipboard-read; clipboard-write";
   ctx.root.append(status, frame);
+
+  const bridge = createBridge({
+    frame,
+    home: () => home,
+    canAsk: () => ctx.desktop.apps().some((app) => app.id === "agent"),
+    ask: (text) => ctx.openApp("agent", { ask: text }),
+    failed: (message) => ctx.toast.error(message),
+  });
+
+  /** The folder VS Code shows now (the person may have opened another in it). */
+  function current(): string {
+    try {
+      const folder = new URLSearchParams(frame.contentWindow?.location.search ?? "").get("folder");
+      return (folder && rastPath(home, folder)) || place;
+    } catch {
+      return place;
+    }
+  }
+
+  /**
+   * Go where `params` say. A file opens in the VS Code that runs, whatever
+   * its folder: its terminals and editors stay. A VS Code not started yet
+   * starts on the file's folder.
+   */
+  async function go(params: unknown): Promise<void> {
+    const target = targetOf(params);
+    if (target !== null && workspacePath(home, target) === null) {
+      ctx.toast.info("VS Code opens what is in your home folder. Code Editor opens the other files.");
+      if (!running) await open();
+      return;
+    }
+    if (target !== null) {
+      let folder = true;
+      try {
+        const entry = await ctx.api.get<{ kind?: string }>(`/api/files/stat?path=${encodeURIComponent(target)}`);
+        folder = entry.kind === "dir";
+      } catch (error) {
+        if (disposed) return;
+        ctx.toast.error(errorMessage(error));
+        if (!running) await open();
+        return;
+      }
+      if (disposed) return;
+      if (!folder) {
+        const line = lineOf(params);
+        file = { path: target, ...(line === undefined ? {} : { line }) };
+        if (!running) {
+          place = folderOf(target);
+          await open();
+        } else showFile();
+        return;
+      }
+    }
+    const next = placeOf(params);
+    // Another page of the account saved the place this one already shows.
+    if (running && next === current()) return;
+    place = next;
+    await open();
+  }
+
+  function showFile(): void {
+    if (!file) return;
+    const { path, line } = file;
+    file = null;
+    const inside = workspacePath(home, path);
+    if (inside === null) return;
+    bridge.open(inside, line);
+    // The place is the folder: a reload shows what VS Code had open.
+    ctx.saveState({ root: current() });
+  }
 
   function show(message: string, canRetry: boolean, busy: boolean): void {
     status.hidden = false;
@@ -57,34 +135,33 @@ export function mountVsCode(ctx: AppContext): AppInstance {
       retry = setTimeout(() => void open(), PREPARING_RETRY_MS);
       return;
     }
-    const home = started.home ?? "/";
+    home = started.home ?? "/";
     let folder = workspacePath(home, place);
     if (folder === null) {
-      ctx.toast.info("Only your home folder is in VS Code; shared folders are not.");
+      ctx.toast.info("VS Code opens what is in your home folder.");
       folder = home;
       place = "/";
     }
-    ctx.setTitle(started.version ? `VS Code ${started.version}` : "VS Code");
+    ctx.setTitle(started.version ? `VS Code ${started.version.split(".").slice(0, 3).join(".")}` : "VS Code");
     ctx.saveState({ root: place });
     frame.src = editorUrl(folder);
+    running = true;
     frame.hidden = false;
     status.hidden = true;
+    showFile();
   }
 
   button.addEventListener("click", () => void open());
   ctx.onReopen((params) => {
-    place = placeOf(params);
-    void open();
+    if (params !== undefined) void go(params);
   });
-  ctx.onPlace((params) => {
-    place = placeOf(params);
-    void open();
-  });
+  ctx.onPlace((params) => void go(params));
   ctx.onDispose(() => {
     disposed = true;
     if (retry) clearTimeout(retry);
+    bridge.dispose();
   });
-  void open();
+  void go(ctx.params);
 
   return {
     destroy() {
