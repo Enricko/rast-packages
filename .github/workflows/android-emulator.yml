@@ -1,0 +1,129 @@
+name: Android Emulator
+
+# The Android Emulator's App Center package (`android-emulator`, app
+# `android`), from apps/android-emulator. On every change its files, tests and
+# window are checked, and the package is built and checked whole: it holds
+# nothing of Google's SDK (the person downloads that from Google).
+#
+# A tag `android-emulator-v<version>` (the version in VERSION) publishes the
+# release: the package for linux-x86_64 (Google's emulator for Linux is x86-64
+# only), SHA256SUMS and build-provenance attestations. The catalog workflow
+# finds it (packages.android-emulator.releaseRepos), verifies it and lists it.
+
+on:
+  push:
+    branches: [main]
+    tags: ["android-emulator-v*"]
+    paths:
+      - "apps/android-emulator/**"
+      - "icons/android-emulator.svg"
+      - ".github/workflows/android-emulator.yml"
+  pull_request:
+    paths:
+      - "apps/android-emulator/**"
+      - "icons/android-emulator.svg"
+      - ".github/workflows/android-emulator.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-emulator-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Check and build
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.what.outputs.version }}
+    defaults:
+      run:
+        working-directory: apps/android-emulator
+    steps:
+      - uses: actions/checkout@v5
+      - name: Package files and tests
+        run: |
+          set -euo pipefail
+          python3 -I package.py check
+          python3 -I -m unittest discover -s . -p "test_*.py" -v
+      - name: Version and RAST commit
+        id: what
+        run: |
+          set -euo pipefail
+          version=$(python3 -I package.py version)
+          if [[ "$GITHUB_REF" == refs/tags/* && "${GITHUB_REF_NAME#android-emulator-v}" != "$version" ]]; then
+            echo "VERSION says $version, the tag is $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "rev=$(tr -d '[:space:]' < rast-commit.txt)" >> "$GITHUB_OUTPUT"
+      - name: RAST at the pinned commit
+        uses: actions/checkout@v5
+        with:
+          repository: Enricko/rast
+          ref: ${{ steps.what.outputs.rev }}
+          path: rast-src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install RAST's frontend packages
+        working-directory: rast-src/frontend
+        run: npm ci --no-audit --no-fund
+      - name: Check, test and bundle the window
+        run: scripts/build-ui.sh ../../rast-src ../../pkg/android-emulator/ui
+      - name: Lay out and check the package
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          python3 -I package.py build ../../pkg/android-emulator
+          python3 -I package.py smoke ../../pkg/android-emulator
+      - name: Pack
+        working-directory: .
+        env:
+          VERSION: ${{ steps.what.outputs.version }}
+        run: |
+          set -euo pipefail
+          cp LICENSE pkg/android-emulator/LICENSE
+          cp apps/android-emulator/THIRD-PARTY-NOTICES.md pkg/android-emulator/
+          mkdir -p dist
+          tar -C pkg --owner=0 --group=0 --numeric-owner --sort=name --mtime='2000-01-01 00:00Z' \
+            -czf "dist/android-emulator-${VERSION}-linux-x86_64.tar.gz" android-emulator
+          (cd dist && sha256sum android-emulator-*.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          tar -tzvf dist/android-emulator-*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-emulator
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish the release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/android-emulator-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-emulator
+          path: dist
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/android-emulator-*.tar.gz
+            dist/SHA256SUMS
+      - name: Publish (not marked latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "android-emulator-v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "Android Emulator ${VERSION}" --latest=false \
+            --notes "An Android phone in a RAST window (package android-emulator, for RAST's App Center). It holds nothing of Google's: the Android Emulator is downloaded from Google once the person accepted the Android SDK licence."

@@ -7,8 +7,7 @@
 import type { AppContext } from "../../core/app";
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
-import type { FileListing, FileRoot } from "../../core/types";
-import { confirmDialog, errorMessage, modal } from "../../core/ui";
+import { confirmDialog, errorMessage, modal, pickFolder } from "../../core/ui";
 import type { Space } from "./model";
 import { openPopover, type Popover } from "./popover";
 
@@ -139,9 +138,18 @@ export function createWorkspaces(ctx: AppContext, options: { root: HTMLElement; 
       name.maxLength = 80;
       const path = h("input", { class: "input ai-ws-path", type: "text", spellcheck: false, autocomplete: "off", value: workspace?.path ?? "/" }) as HTMLInputElement;
       const error = h("div", { class: "form-error", role: "alert" });
-      const browser = folderBrowser(ctx, (chosen) => {
-        path.value = chosen;
-        error.textContent = "";
+      const browse = h("button", { class: "btn", type: "button" }, "Browse…") as HTMLButtonElement;
+      browse.addEventListener("click", () => {
+        const from = place;
+        void pickFolder(ctx, {
+          title: "Choose the workspace's folder",
+          startPath: stationPath(from, path.value.trim()),
+          allows: (folder) => inPlace(from, folder),
+        }).then((chosen) => {
+          if (chosen === null || place !== from) return;
+          path.value = workspaceFolder(from, chosen);
+          error.textContent = "";
+        });
       });
       const placeButtons = (["files", "server"] as const).map((p) => {
         const b = h("button", { class: "ai-ws-place", type: "button" }, iconSvg(p === "files" ? "folder" : "terminal", 14), p === "files" ? "My files" : "Server") as HTMLButtonElement;
@@ -154,22 +162,19 @@ export function createWorkspaces(ctx: AppContext, options: { root: HTMLElement; 
         const changed = next !== place;
         place = next;
         placeButtons.forEach((b, i) => b.classList.toggle("is-picked", (i === 0 ? "files" : "server") === place));
-        browser.el.classList.toggle("hidden", place !== "files");
         path.placeholder = place === "files" ? "/projects/site" : "/srv/app";
         hint.textContent =
           place === "files"
             ? "A folder of your RAST files. The chat's file tools stay inside it, and commands start in it."
             : "A folder on the server. Commands start in it, and server paths in the chat are read from it.";
         if (changed) path.value = place === "files" ? "/" : "";
-        if (place === "files") void browser.open(path.value.startsWith("/") ? path.value : "/");
       }
       const body = h(
         "div",
         { class: "col ai-ws-form" },
         h("label", { class: "field" }, h("span", { class: "label" }, "Name"), name),
         options.isAdmin ? placeRow : null,
-        h("label", { class: "field" }, h("span", { class: "label" }, "Folder"), path),
-        browser.el,
+        h("label", { class: "field" }, h("span", { class: "label" }, "Folder"), h("div", { class: "row ai-ws-folder" }, path, browse)),
         hint,
         error,
       );
@@ -256,47 +261,21 @@ export function placeText(workspace: Workspace): string {
   return workspace.place === "server" ? `Server: ${workspace.path}` : workspace.path;
 }
 
-/** Folders of the person's files to choose from (home, then shared ones). */
-function folderBrowser(ctx: AppContext, onChoose: (path: string) => void): { el: HTMLElement; open(path: string): Promise<void> } {
-  const crumbs = h("div", { class: "ai-ws-crumbs" });
-  const list = h("div", { class: "ai-ws-folders", role: "listbox", ariaLabel: "Folders" });
-  const el = h("div", { class: "ai-ws-browser" }, crumbs, list);
-  let token = 0;
+/** Where File Station shows the server's own folders. */
+const SERVER_ROOT = "/server";
 
-  async function open(path: string): Promise<void> {
-    const mine = ++token;
-    list.replaceChildren(h("p", { class: "small muted" }, "Loading folders…"));
-    try {
-      const listing = await ctx.api.get<FileListing>(`/api/files?path=${encodeURIComponent(path)}&limit=500`);
-      const roots = path === "/" ? await ctx.api.get<FileRoot[]>("/api/files/roots").catch(() => null) : null;
-      if (mine !== token) return;
-      crumbs.replaceChildren(
-        ...listing.breadcrumbs.flatMap((crumb, i) => {
-          const b = h("button", { class: "ai-ws-crumb", type: "button" }, i === 0 ? iconSvg("home", 13) : null, i === 0 ? "" : crumb.name);
-          if (i === 0) b.title = "Home";
-          b.addEventListener("click", () => {
-            onChoose(crumb.path);
-            void open(crumb.path);
-          });
-          return i ? [h("span", { class: "ai-ws-crumb-sep" }, "/"), b] : [b];
-        }),
-      );
-      const folders = listing.items.filter((e) => e.kind === "dir");
-      const shares = (Array.isArray(roots) ? roots : []).filter((r) => r.kind === "share");
-      list.replaceChildren();
-      for (const entry of [...folders.map((f) => ({ name: f.name, path: f.path, icon: "folder" })), ...shares.map((s) => ({ name: s.name, path: s.path, icon: "share" }))]) {
-        const b = h("button", { class: "ai-ws-folder", type: "button", role: "option" }, iconSvg(entry.icon, 14), h("span", {}, entry.name));
-        b.addEventListener("click", () => {
-          onChoose(entry.path);
-          void open(entry.path);
-        });
-        list.appendChild(b);
-      }
-      if (!list.children.length) list.appendChild(h("p", { class: "small muted" }, "This folder has no folders inside. Choose it, or go back up."));
-    } catch (e) {
-      if (mine === token) list.replaceChildren(h("p", { class: "small form-error" }, errorMessage(e)));
-    }
-  }
+/** A folder for a workspace as File Station's path, and back. */
+export function stationPath(place: Workspace["place"], path: string): string {
+  const folder = path.startsWith("/") ? path : "/";
+  return place === "server" ? `${SERVER_ROOT}${folder === "/" ? "" : folder}` : folder;
+}
 
-  return { el, open };
+export function workspaceFolder(place: Workspace["place"], path: string): string {
+  return place === "server" ? path.slice(SERVER_ROOT.length) || "/" : path;
+}
+
+/** Whether a folder in File Station belongs to the place chosen. */
+export function inPlace(place: Workspace["place"], path: string): boolean {
+  const server = path === SERVER_ROOT || path.startsWith(`${SERVER_ROOT}/`);
+  return server === (place === "server");
 }

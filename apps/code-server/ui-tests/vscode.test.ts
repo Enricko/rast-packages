@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { readAsk } from "../src/apps/vscode/bridge";
+import { readAsk, readPick } from "../src/apps/vscode/bridge";
 import { askText, editorUrl, folderOf, lineOf, placeOf, rastPath, targetOf, workspacePath, workspaceUrl } from "../src/apps/vscode/paths";
 
 test("the folder to open comes from the window's params", () => {
@@ -92,4 +92,11 @@ test("shared folders VS Code shows are at the same path as in RAST", () => {
   assert.equal(workspaceUrl("/rast/RAST.code-workspace"), "/code/?workspace=%2Frast%2FRAST.code-workspace");
   const about = { files: [{ path: "/shared/Docs/a.ts", folder: false }], language: "typescript", unsaved: false };
   assert.equal(askText("/home/alice", about, shared), "About my file /shared/Docs/a.ts: ");
+});
+
+test("only well-formed requests open the file dialog", () => {
+  assert.equal(readPick({ to: "code", type: "pick", id: "1", kind: "folder" }), null);
+  assert.equal(readPick({ to: "window", type: "pick", id: "1", kind: "delete" }), null);
+  assert.equal(readPick({ to: "window", type: "pick", kind: "folder" }), null);
+  assert.deepEqual(readPick({ to: "window", type: "pick", id: "1", kind: "save", name: "a.txt", folder: 3, extra: 1 }), { id: "1", kind: "save", name: "a.txt" });
 });

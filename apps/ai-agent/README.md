@@ -22,7 +22,9 @@ The crate builds against the RAST commit pinned in `Cargo.toml`
 (`rast = { git, rev }`): RAST's library gives it accounts, access rules, the
 audit log, the sandbox, events and the host API. `src/lib.rs` re-exports
 those modules, so the code reads as it did inside RAST (`crate::db`,
-`crate::auth`, `ai::…`).
+`crate::auth`, `ai::…`). The window builds with RAST's frontend at the commit in
+`rast-commit.txt`, which may be newer: its window SDK is the one the server's
+RAST lends it at run time.
 
 ## Develop
 
@@ -34,7 +36,7 @@ scripts/build-ui.sh <RAST checkout> --check  # type-check and test only
 ```
 
 The RAST checkout for the window needs `npm ci` in its `frontend/` and should
-be at the pinned commit. To work on RAST AI and RAST together, point the
+be at the commit in `rast-commit.txt`. To work on RAST AI and RAST together, point the
 crate at a local RAST in a git-ignored `.cargo/config.toml`:
 
 ```toml

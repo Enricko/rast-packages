@@ -1,15 +1,16 @@
 // VS Code (code-server) as a RAST window: the account's own code-server,
 // which RAST starts in a container of the account's (its home folder at
-// /home/<name>, the shared folders it may use at /shared/<name>) and serves at /code/ behind RAST's sign-in. The window asks
-// RAST to start it (`POST /api/code/start`), waits while the server prepares
-// it, then shows it in a frame. Inside it runs RAST's own small extension
+// /home/<name>, the shared folders it may use at /shared/<name>) and serves at
+// /code/ behind RAST's sign-in. The window asks RAST to start it
+// (`POST /api/code/start`), waits while the server prepares it, then shows it
+// in a frame. Inside it runs RAST's own small extension
 // (../extension): VS Code asks RAST AI about a file, and files RAST AI or File
 // Station open here open in the VS Code that already runs (see bridge.ts).
 
 import type { AppContext, AppInstance } from "../../core/app";
 import { h } from "../../core/dom";
-import { errorMessage } from "../../core/ui";
-import { createBridge } from "./bridge";
+import { errorMessage, pickFiles, pickFolder, pickSave } from "../../core/ui";
+import { createBridge, type PickAsk } from "./bridge";
 import { editorUrl, folderOf, lineOf, placeOf, rastPath, targetOf, workspacePath, workspaceUrl } from "./paths";
 
 interface Started {
@@ -58,7 +59,37 @@ export function mountVsCode(ctx: AppContext): AppInstance {
     canAsk: () => ctx.desktop.apps().some((app) => app.id === "agent"),
     ask: (text) => ctx.openApp("agent", { ask: text }),
     failed: (message) => ctx.toast.error(message),
+    // An older RAST has no dialog for folders: VS Code keeps its own.
+    pick: typeof pickFolder === "function" ? pick : undefined,
   });
+
+  /** VS Code's Open Folder, Open File and Save As: File Station's dialog. */
+  async function pick(wanted: PickAsk): Promise<string[] | null> {
+    const inside = (path: string | undefined): string | null => (path === undefined ? null : rastPath(home, path, shared));
+    const folder = inside(wanted.folder) ?? "/";
+    const file = inside(wanted.file);
+    const startPath = file === null ? folder : folderOf(file);
+    const allows = (path: string): boolean => workspacePath(home, path, shared) !== null;
+    let chosen: string[];
+    if (wanted.kind === "files") {
+      chosen = (await pickFiles(ctx, { title: "Open File", confirmLabel: "Open", multiple: true, startPath, allows })).map((one) => one.path);
+    } else if (wanted.kind === "save") {
+      const path = await pickSave(ctx, { title: "Save As", name: wanted.name ?? "", startPath, allows });
+      chosen = path === null ? [] : [path];
+    } else {
+      const add = wanted.kind === "add";
+      const path = await pickFolder(ctx, {
+        title: add ? "Add Folder to Workspace" : "Open Folder",
+        confirmLabel: add ? "Add" : "Open folder",
+        startPath: folder,
+        allows,
+      });
+      chosen = path === null ? [] : [path];
+      if (path !== null && !add) ctx.saveState({ root: path });
+    }
+    const paths = chosen.map((path) => workspacePath(home, path, shared)).filter((path): path is string => path !== null);
+    return paths.length > 0 ? paths : null;
+  }
 
   /** The folder VS Code shows now (the person may have opened another in it). */
   function current(): string {
@@ -83,7 +114,6 @@ export function mountVsCode(ctx: AppContext): AppInstance {
       ctx.toast.info(
         "VS Code opens what is in your home folder and the shared folders you can use. Code Editor opens the other files.",
       );
-      if (!running) await open();
       return;
     }
     if (target !== null) {

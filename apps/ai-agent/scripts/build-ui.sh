@@ -7,7 +7,7 @@
 # type-checks it, runs the tests and bundles it with RAST's build-app.mjs.
 #
 # Usage: scripts/build-ui.sh <RAST checkout> [out dir] [--check]
-#   <RAST checkout>  RAST at the commit pinned in Cargo.toml, with
+#   <RAST checkout>  RAST at the commit named in rast-commit.txt, with
 #                    `npm ci` run in its frontend/
 #   [out dir]        where app.js and app.css go (default: ui-build)
 #   --check          type-check and test only

@@ -15,6 +15,8 @@ const ANY_AFTER_MS = 4_000;
 const GIVE_UP_MS = 45_000;
 /** Two "Ask RAST AI" closer than this are one. */
 const ASK_GAP_MS = 600;
+/** How long RAST's file dialog takes to leave the screen. */
+const DIALOG_GONE_MS = 160;
 
 export interface BridgeHost {
   frame: HTMLIFrameElement;
@@ -25,6 +27,18 @@ export interface BridgeHost {
   canAsk(): boolean;
   ask(text: string): void;
   failed(message: string): void;
+  /** RAST's file dialog, if this RAST has it: paths inside VS Code, or null. */
+  pick?: ((wanted: PickAsk) => Promise<string[] | null>) | undefined;
+}
+
+/** A file or folder VS Code asks for (paths are its own). */
+export interface PickAsk {
+  kind: "folder" | "add" | "files" | "save";
+  /** The folder VS Code shows, and the file in front. */
+  folder?: string;
+  file?: string;
+  /** Save: the name to start with. */
+  name?: string;
 }
 
 export interface Bridge {
@@ -50,11 +64,27 @@ export function readAsk(message: unknown): AskAbout | null {
   return about;
 }
 
+/** `message` as a request for the file dialog, or null for anything else. */
+export function readPick(message: unknown): (PickAsk & { id: string }) | null {
+  if (!message || typeof message !== "object") return null;
+  const raw = message as Record<string, unknown>;
+  if (raw.to !== "window" || raw.type !== "pick" || typeof raw.id !== "string") return null;
+  const kind = raw.kind;
+  if (kind !== "folder" && kind !== "add" && kind !== "files" && kind !== "save") return null;
+  const asked: PickAsk & { id: string } = { id: raw.id, kind };
+  for (const key of ["folder", "file", "name"] as const) {
+    const value = raw[key];
+    if (typeof value === "string" && value !== "") asked[key] = value;
+  }
+  return asked;
+}
+
 export function createBridge(host: BridgeHost): Bridge {
   const channel = new BroadcastChannel(CHANNEL);
   const post = (type: string, data: Record<string, unknown> = {}): void => channel.postMessage({ to: "code", type, ...data });
   let waiting: { id: string; timer: ReturnType<typeof setInterval> } | null = null;
   let lastAsk = 0;
+  let picking = false;
 
   const hello = (): void => post("hello", { canAsk: host.canAsk() });
   const settle = (id: unknown): boolean => {
@@ -77,6 +107,30 @@ export function createBridge(host: BridgeHost): Bridge {
     if (data.type === "opened") return void settle(data.id);
     if (data.type === "failed") {
       if (settle(data.id)) host.failed(typeof data.error === "string" ? data.error : "VS Code could not open the file.");
+      return;
+    }
+    const wanted = readPick(data);
+    if (wanted) {
+      // The tab the person is in shows the dialog; VS Code shows its own
+      // when none answers.
+      if (!host.pick || picking || !document.hasFocus() || document.activeElement !== host.frame) return;
+      picking = true;
+      post("picking", { id: wanted.id });
+      void host
+        .pick(wanted)
+        .catch((error: unknown) => {
+          host.failed(error instanceof Error ? error.message : String(error));
+          return null;
+        })
+        .then((paths) => {
+          picking = false;
+          // VS Code goes on once the dialog is gone and the keys are its own
+          // again: it puts them in the file it opens.
+          setTimeout(() => {
+            host.frame.contentWindow?.focus();
+            post("picked", { id: wanted.id, paths });
+          }, DIALOG_GONE_MS);
+        });
       return;
     }
     const about = readAsk(data);

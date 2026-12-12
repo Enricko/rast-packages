@@ -4,6 +4,7 @@ which archive members may be unpacked. Run with
 
 import io
 import importlib.util
+import json
 import tarfile
 import tempfile
 import unittest
@@ -103,9 +104,27 @@ class Extension(unittest.TestCase):
             (Path(work) / package.BUILT_IN).mkdir(parents=True)
             package.add_extension(Path(work))
             added = Path(work) / package.BUILT_IN / package.EXTENSION_NAME
-            self.assertEqual(sorted(p.name for p in added.iterdir()), sorted(package.EXTENSION_FILES))
+            script = package.script_name()
+            self.assertEqual(sorted(p.name for p in added.iterdir()), sorted(["package.json", script]))
+            self.assertEqual(json.loads((added / "package.json").read_text())["browser"], f"./{script}")
+            self.assertEqual((added / script).read_bytes(), (package.EXTENSION / "extension.js").read_bytes())
             with self.assertRaises(SystemExit):
                 package.add_extension(Path(work))
+
+    def test_a_changed_script_has_another_name(self):
+        # Browsers keep a built-in extension's file for a year by its address.
+        kept = package.EXTENSION
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                package.EXTENSION = Path(work)
+                names = []
+                for text in ("one", "two", "one"):
+                    (Path(work) / "extension.js").write_text(text)
+                    names.append(package.script_name())
+        finally:
+            package.EXTENSION = kept
+        self.assertNotEqual(names[0], names[1])
+        self.assertEqual(names[0], names[2])
 
 
 class ReportedVersion(unittest.TestCase):

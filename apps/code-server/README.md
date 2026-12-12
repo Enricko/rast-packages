@@ -20,6 +20,11 @@ this package; a change to RAST's own part adds a fourth number (4.150.0.1).
   RAST AI.
 - RAST AI's `open_app` and File Station's "Open in VS Code" show a file, at
   its line, in the VS Code that already runs: its terminals and editors stay.
+- Open Folder, Open File, Add Folder to Workspace and Save As (and Ctrl+S on a
+  new file) open RAST's file dialog: File Station in a window over VS Code
+  (RAST with `ui.pickFolder` in its window SDK). In a browser tab of its own,
+  with an older RAST, and for what is not text, VS Code shows its own box.
+  Dialogs other extensions open stay VS Code's own.
 - The extension and the window speak over a `BroadcastChannel` in the
   person's browser. Nothing goes over the network, and RAST AI gets only what
   its message box shows.
@@ -32,9 +37,9 @@ own:
 - Each person gets their own code-server, started when they open the window,
   in a sandbox container like their Terminal's: their home folder at
   `/home/<name>`, the shared folders they may use at `/shared/<name>`
-  (read-only where File Station gives them read access only; shown beside the
-  home folder with RAST newer than 0.13), their own user id, a read-only system, no capabilities and
-  RAST's limits. It is stopped after 30 minutes without an open window, when
+  (read-only where File Station gives them read access only; RAST 0.13.3 and
+  later, earlier ones have the home folder only), their own user id, a
+  read-only system, no capabilities and RAST's limits. It is stopped after 30 minutes without an open window, when
   the person is turned off or their role changes, and when the package is
   removed or updated.
 - code-server listens on a Unix socket only, with its own password off; RAST
@@ -78,4 +83,6 @@ A version that fails is held (the run's summary says why) and tried again
 the next hour. To ship a change to the window or
 the extension before the next code-server version, raise `build` in
 `upstream.json` and run the `code-server` workflow by hand (a new code-server
-version drops `build` again).
+version drops `build` again). `package.py` names the extension's script after
+its contents: browsers keep built-in extensions' files for a year, at an
+address that stays the same for every `build` of one code-server version.

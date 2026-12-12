@@ -1,6 +1,6 @@
 {
   "name": "rast-code-editor",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Code Editor's editing parts (CodeMirror 6); the window builds with RAST's frontend (scripts/build-ui.sh).",
   "license": "AGPL-3.0-only",

@@ -1,5 +1,12 @@
 # Changelog — Code Editor
 
+## 1.1.0
+
+Needs RAST 0.13.2 or later.
+
+- Open folder uses File Station: its folder tree, address bar, search and New
+  folder, in a window over Code Editor.
+
 ## 1.0.0
 
 - A folder of your RAST files on the left (open any folder, recent folders,
