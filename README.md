@@ -179,8 +179,8 @@ bump its revision in `catalog.config.json` (`"revisions": {"php@8.5.12": 2}`).
 [LICENSE](LICENSE). It covers this repository's own work: the catalog tooling
 and configuration, and the apps built here ([RAST AI](apps/ai-agent),
 [Code Editor](apps/code-editor), [RAST Web](apps/rast-web),
-[RAST Browser](apps/rast-browser), and the window of
-[VS Code](apps/code-server)).
+[RAST Browser](apps/rast-browser), [Android Emulator](apps/android-emulator),
+and the window of [VS Code](apps/code-server)).
 
 In plain language:
 
@@ -196,7 +196,8 @@ Flutter, Composer, Zig, Kotlin, CMake, Gradle, Maven) are upstream builds under
 the license shown in each catalog entry; the ArtCraft apps
 ([PdfCraft](apps/craft-web), [WordCraft](apps/craft-web) and friends) are
 Apache-2.0 upstream; code-server in [VS Code](apps/code-server) is MIT
-upstream; the [Devicon](https://devicon.dev/) icons are MIT and the
+upstream; the [Android Emulator](apps/android-emulator) package holds
+nothing of Google's, which each person downloads under Google's own licence; the [Devicon](https://devicon.dev/) icons are MIT and the
 Simple Icons marks CC0; each app's dependencies and fonts are listed in its
 `THIRD-PARTY-NOTICES.md`. None of that changes with this repository's license.
 

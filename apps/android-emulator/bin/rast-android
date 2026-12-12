@@ -1,0 +1,945 @@
+#!/usr/bin/python3 -I
+"""The Android phone of one RAST account.
+
+RAST runs this in a container of the account's (its home folder, `/dev/kvm`,
+no other device, no capabilities, a read-only system) and passes the
+account's window through to the socket it listens on:
+
+    rast-android serve <socket>
+
+* The phone is Google's Android Emulator. Nothing of Google's is in this
+  package: once the person has read and accepted the Android SDK licence in
+  the window, the parts in `sdk.json` are downloaded from dl.google.com,
+  checked against their SHA-1 and unpacked in the person's own SDK folder,
+  `~/Android/Sdk`, where other Android tools look for them too.
+* `GET /ws` is the window: JSON messages both ways, and the phone's screen as
+  H.264 (Android's own `screenrecord`), one access unit per binary message
+  (`/ws?video=0`: without the video, for a browser that cannot show it).
+* `GET /screenshot` is a PNG of the screen now.
+* adb's server listens on `~/.android/rast-adb.sock`, which the person's VS
+  Code sees as well: `adb`, Gradle and Flutter there find this phone.
+
+Python's standard library only.
+"""
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import stat
+import struct
+import sys
+import time
+import urllib.request
+import xml.etree.ElementTree as ElementTree
+import zipfile
+from pathlib import Path
+
+PACKAGE = Path(__file__).resolve().parent.parent
+HOME = Path(os.environ.get("HOME", "/nonexistent"))
+SDK = HOME / "Android" / "Sdk"
+DOT = HOME / ".android"
+AVDS = DOT / "avd"
+AVD = "rast-phone"
+ADB_SOCKET = DOT / "rast-adb.sock"
+ADB = SDK / "platform-tools" / "adb"
+SERIAL = "emulator-5554"
+CONSOLE = 5554
+WIDTH, HEIGHT, DENSITY = 720, 1600, 320
+BIT_RATE = 4_000_000
+BOOT_LIMIT = 300
+ALLOWED_HOST = "https://dl.google.com/"
+MAX_MESSAGE = 1 << 20
+MAX_UNPACKED = 12 << 30
+KEYS = {
+    "home": 3, "back": 4, "recents": 187, "power": 26, "volumeup": 24, "volumedown": 25,
+    "enter": 66, "backspace": 67, "delete": 112, "tab": 61, "escape": 111, "space": 62,
+    "left": 21, "right": 22, "up": 19, "down": 20, "pageup": 92, "pagedown": 93,
+    "end": 123, "movehome": 122, "menu": 82,
+}
+
+
+def log(*words):
+    print(*words, flush=True)
+
+
+# ---------------------------------------------------------------- the licence
+
+
+def licence_text(repository: bytes, wanted: str) -> str:
+    for element in ElementTree.fromstring(repository):
+        if element.tag.endswith("license") and element.get("id") == wanted:
+            return element.text or ""
+    raise ValueError(f"Google's list holds no {wanted}")
+
+
+def licence_hash(text: str) -> str:
+    """The licence's id as Android's own tools write it in
+    `Sdk/licenses/<licence>`: SHA-1 of its text with the line breaks inside
+    paragraphs and the indentation taken out."""
+    text = re.sub(r"(?<=\s)[ \t]*", "", text)
+    text = re.sub(r"(?<!\n)\n(?!\n)", " ", text)
+    text = re.sub(r" +", " ", text).strip()
+    return hashlib.sha1(text.encode()).hexdigest()
+
+
+def accepted(sdk: Path, licence: str) -> bool:
+    """Whether the person accepted it (here or in another Android tool)."""
+    try:
+        return re.search(r"^[0-9a-f]{40}$", (sdk / "licenses" / licence).read_text(), re.M) is not None
+    except OSError:
+        return False
+
+
+def accept(sdk: Path, licence: str, digest: str) -> None:
+    folder = sdk / "licenses"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / licence
+    known = path.read_text() if path.exists() else ""
+    if digest not in known.split():
+        path.write_text(f"{known.rstrip()}\n{digest}".lstrip("\n") + "\n" if known.strip() else f"\n{digest}\n")
+
+
+# ------------------------------------------------------------------- the SDK
+
+
+def missing_parts(config: dict, sdk: Path) -> list:
+    """Parts that are not there. A part another Android tool installed stays
+    as it is (Android's own mark of a finished one: source.properties)."""
+    return [part for part in config["parts"] if not (sdk / part["folder"] / "source.properties").is_file()]
+
+
+def unpack(archive: Path, into: Path, folder: str) -> None:
+    """Unpack `archive`, whose top folder is the last part of `folder`, all or
+    nothing: beside its place first. Nothing lands outside of it."""
+    top = folder.rsplit("/", 1)[-1]
+    work = into / f".rast-{top}"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    root = os.path.realpath(work)
+    total = 0
+    with zipfile.ZipFile(archive) as bundle:
+        for member in bundle.infolist():
+            name, mode = member.filename, member.external_attr >> 16
+            if name.startswith("/") or ".." in name.split("/") or name.split("/")[0] != top:
+                raise ValueError(f"unexpected path in the archive: {name}")
+            total += member.file_size
+            if total > MAX_UNPACKED:
+                raise ValueError("the archive is far larger than expected")
+            path = os.path.join(root, name)
+            if os.path.realpath(os.path.dirname(path)) != os.path.dirname(os.path.normpath(path)) and not member.is_dir():
+                raise ValueError(f"a link leads elsewhere: {name}")
+            if stat.S_ISLNK(mode):
+                target = bundle.read(member).decode()
+                inside = os.path.normpath(os.path.join(os.path.dirname(path), target))
+                if target.startswith("/") or not inside.startswith(root + os.sep):
+                    raise ValueError(f"a link leaves the archive: {name}")
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                os.symlink(target, path)
+                continue
+            bundle.extract(member, root)
+            if mode and not member.is_dir():
+                os.chmod(path, (mode & 0o755) | 0o600)
+    place = into / top
+    if place.exists():
+        # Left by something that stopped halfway (no source.properties).
+        place.rename(into / f".rast-old-{top}-{int(time.time())}")
+    (work / top).rename(place)
+    shutil.rmtree(work, ignore_errors=True)
+
+
+def fetch(url: str, limit: int) -> bytes:
+    if not url.startswith(ALLOWED_HOST):
+        raise ValueError("only Google's own server is used")
+    with urllib.request.urlopen(url, timeout=30) as answer:
+        return answer.read(limit)
+
+
+def download(part: dict, to: Path, progress) -> None:
+    if not part["url"].startswith(ALLOWED_HOST):
+        raise ValueError("only Google's own server is used")
+    digest, done = hashlib.sha1(), 0
+    with urllib.request.urlopen(part["url"], timeout=60) as answer, to.open("wb") as out:
+        while block := answer.read(1 << 20):
+            done += len(block)
+            if done > part["size"]:
+                raise ValueError(f"{part['name']} is larger than Google said")
+            digest.update(block)
+            out.write(block)
+            progress(done)
+    if done != part["size"] or digest.hexdigest() != part["sha1"]:
+        raise ValueError(f"{part['name']} did not arrive whole; try again")
+
+
+def write_phone(avds: Path) -> None:
+    """The phone itself: made once, its apps and data stay in its folder."""
+    folder = avds / f"{AVD}.avd"
+    folder.mkdir(parents=True, exist_ok=True)
+    # A phone that was cut off leaves these; only this program starts it.
+    for lock in folder.glob("*.lock"):
+        shutil.rmtree(lock, ignore_errors=True) if lock.is_dir() else lock.unlink(missing_ok=True)
+    (avds / f"{AVD}.ini").write_text(
+        f"avd.ini.encoding=UTF-8\npath={folder}\npath.rel=avd/{AVD}.avd\ntarget=android-34\n"
+    )
+    config = folder / "config.ini"
+    if config.exists():
+        return
+    settings = {
+        "AvdId": AVD, "avd.ini.displayname": "RAST phone", "avd.ini.encoding": "UTF-8",
+        "PlayStore.enabled": "false", "abi.type": "x86_64", "tag.id": "default",
+        "image.sysdir.1": "system-images/android-34/default/x86_64/",
+        "disk.dataPartition.size": "6G", "vm.heapSize": "256",
+        "hw.cpu.arch": "x86_64", "hw.cpu.ncore": "4", "hw.ramSize": "2048",
+        "hw.lcd.width": WIDTH, "hw.lcd.height": HEIGHT, "hw.lcd.density": DENSITY,
+        "hw.gpu.enabled": "yes", "hw.gpu.mode": "swiftshader",
+        "hw.keyboard": "yes", "hw.mainKeys": "no", "hw.battery": "yes", "hw.accelerometer": "yes",
+        "hw.audioInput": "no", "hw.camera.back": "none", "hw.camera.front": "none",
+    }
+    config.write_text("".join(f"{key}={value}\n" for key, value in settings.items()))
+
+
+# ----------------------------------------------------------------- the video
+
+
+class AccessUnits:
+    """Cuts an H.264 byte stream (Annex B) into access units. The last one is
+    whole only when the next begins, or when the stream pauses (`flush`).
+    A pause in the middle of one is possible on a busy server: `cut` says
+    that the last flush was too early, and a new key frame is needed."""
+
+    def __init__(self):
+        self.flushed = False
+        self.cut = False
+        self.buffer = bytearray()
+        self.unit = bytearray()
+        self.key = False
+        self.picture = False
+
+    def feed(self, data: bytes) -> list:
+        if self.flushed and not data.startswith((b"\0\0\1", b"\0\0\0\1")):
+            self.cut = True
+        self.flushed = False
+        self.buffer += data
+        out = []
+        while True:
+            first = self.buffer.find(b"\0\0\1")
+            after = self.buffer.find(b"\0\0\1", first + 3) if first >= 0 else -1
+            if after < 0:
+                return out
+            # A four byte start code belongs to what follows it.
+            end = after - 1 if after > first + 3 and self.buffer[after - 1] == 0 else after
+            self._take(bytes(self.buffer[first:end]), out)
+            del self.buffer[:end]
+
+    def flush(self) -> list:
+        out = []
+        first = self.buffer.find(b"\0\0\1")
+        if first >= 0 and len(self.buffer) > first + 4:
+            self._take(bytes(self.buffer[first:]), out)
+            self.buffer.clear()
+            self.flushed = True
+        if self.picture:
+            self._end(out)
+        return out
+
+    def _take(self, nal: bytes, out: list) -> None:
+        kind = nal[3] & 31
+        new_picture = kind in (1, 5) and len(nal) > 4 and nal[4] & 0x80
+        if self.picture and (kind in (6, 7, 8, 9) or new_picture):
+            self._end(out)
+        self.unit += b"\0" + nal
+        if kind in (1, 5):
+            self.picture = True
+            self.key = self.key or kind == 5
+
+    def _end(self, out: list) -> None:
+        out.append((self.key, bytes(self.unit)))
+        self.unit.clear()
+        self.key = self.picture = False
+
+
+# ---------------------------------------------------------------- the window
+
+
+class Window:
+    """One WebSocket of the account's window."""
+
+    def __init__(self, reader, writer, video: bool):
+        self.reader, self.writer = reader, writer
+        self.video = video
+        self.sending = asyncio.Lock()
+        self.started = False  # has had a key frame
+        self.late = False
+
+    async def send(self, opcode: int, data: bytes) -> None:
+        head = bytes([0x80 | opcode])
+        size = len(data)
+        head += (
+            bytes([size]) if size < 126
+            else b"\x7e" + struct.pack(">H", size) if size < 65536
+            else b"\x7f" + struct.pack(">Q", size)
+        )
+        async with self.sending:
+            self.writer.write(head + data)
+            await asyncio.wait_for(self.writer.drain(), 20)
+
+    async def say(self, **message) -> None:
+        await self.send(1, json.dumps(message).encode())
+
+    async def frame(self, key: bool, unit: bytes) -> None:
+        if not self.video:
+            return
+        # A slow connection skips to the next key frame rather than lag.
+        if self.writer.transport.get_write_buffer_size() > 1 << 20:
+            self.late = True
+        if (self.late or not self.started) and not key:
+            return
+        self.started, self.late = True, False
+        await self.send(2, bytes([1 if key else 0]) + unit)
+
+    async def messages(self):
+        whole = bytearray()
+        while True:
+            one, two = await self.reader.readexactly(2)
+            size = two & 127
+            if size == 126:
+                size = struct.unpack(">H", await self.reader.readexactly(2))[0]
+            elif size == 127:
+                size = struct.unpack(">Q", await self.reader.readexactly(8))[0]
+            if not two & 128 or size + len(whole) > MAX_MESSAGE:
+                return
+            mask = await self.reader.readexactly(4)
+            data = await self.reader.readexactly(size)
+            data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+            opcode = one & 15
+            if opcode == 8:
+                return
+            if opcode == 9:
+                await self.send(10, data)
+            elif opcode in (0, 1):
+                whole += data
+                if one & 128:
+                    yield bytes(whole)
+                    whole.clear()
+
+
+# ----------------------------------------------------------------- the phone
+
+
+def elements(xml: str) -> list:
+    """What Android says is on the screen (`uiautomator dump`): every element
+    with words or something to press, with the middle of its place."""
+    start = xml.find("<hierarchy")
+    end = xml.rfind("</hierarchy>")
+    if start < 0 or end < 0:
+        raise ValueError("Android could not list the screen now; take a screenshot")
+    found = []
+    for node in ElementTree.fromstring(xml[start : end + 12]).iter("node"):
+        place = [int(n) for n in re.findall(r"-?\d+", node.get("bounds", ""))]
+        item = {
+            "text": node.get("text") or None,
+            "label": node.get("content-desc") or None,
+            "id": node.get("resource-id") or None,
+            "kind": node.get("class", "").rsplit(".", 1)[-1],
+            **{k: True for k in ("clickable", "checked", "focused", "selected", "scrollable", "password") if node.get(k) == "true"},
+        }
+        if len(place) != 4 or not (item["text"] or item["label"] or item.get("clickable") or item["kind"] == "EditText"):
+            continue
+        item["x"], item["y"] = (place[0] + place[2]) // 2, (place[1] + place[3]) // 2
+        found.append({k: v for k, v in item.items() if v is not None})
+    return found[:400]
+
+
+def text_pieces(text: str) -> list:
+    """`text` for Android's `input text`, which reads %s as a space: a
+    written %s is typed in two goes."""
+    pieces = re.split(r"(?<=%)(?=s)", text)
+    return [piece.replace(" ", "%s") for piece in pieces if piece]
+
+
+def turned_size(rotation: int) -> tuple:
+    return (HEIGHT, WIDTH) if rotation % 2 else (WIDTH, HEIGHT)
+
+
+def on_panel(x: float, y: float, rotation: int) -> tuple:
+    """A point of the picture as the person sees it, on the phone's panel,
+    which does not turn (`rotation`: Android's, in quarter turns)."""
+    width, height = turned_size(rotation)
+    x = min(max(int(x), 0), width - 1)
+    y = min(max(int(y), 0), height - 1)
+    return ((x, y), (WIDTH - 1 - y, x), (WIDTH - 1 - x, HEIGHT - 1 - y), (y, HEIGHT - 1 - x))[rotation]
+
+
+class Phone:
+    def __init__(self):
+        self.config = json.loads((PACKAGE / "sdk.json").read_text())
+        self.state = {"state": "starting"}
+        self.windows = set()
+        self.emulator = None
+        self.adb_server = None
+        self.console = None
+        self.recorder = None
+        self.licence = None
+        self.work = None
+        self.watching = []
+        self.rotation = 0
+        self.on_side = False
+        self.refreshed = 0.0
+        self.typing = asyncio.Lock()
+        self.env = {
+            **{k: os.environ[k] for k in ("PATH", "LANG", "USER", "LOGNAME") if k in os.environ},
+            "HOME": str(HOME),
+            "ANDROID_HOME": str(SDK),
+            "ANDROID_SDK_ROOT": str(SDK),
+            "ANDROID_EMULATOR_HOME": str(DOT),
+            "ANDROID_AVD_HOME": str(AVDS),
+            "ADB_SERVER_SOCKET": f"localfilesystem:{ADB_SOCKET}",
+            "LD_LIBRARY_PATH": str(PACKAGE / "lib"),
+            "XDG_RUNTIME_DIR": "/tmp",
+        }
+
+    async def set(self, state: str, **more) -> None:
+        width, height = turned_size(self.rotation)
+        self.state = {"state": state, "width": width, "height": height, **more}
+        await self.tell(type="state", **self.state)
+
+    async def tell(self, **message) -> None:
+        for window in list(self.windows):
+            try:
+                await window.say(**message)
+            except (OSError, asyncio.TimeoutError):
+                window.writer.close()
+
+    def begin(self, what) -> None:
+        """One long job at a time (download, start)."""
+        if self.work and not self.work.done():
+            what.close()
+            return
+        self.work = asyncio.create_task(self._guard(what))
+
+    async def _guard(self, what) -> None:
+        try:
+            await what
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001 - said in the window
+            log("failed:", repr(error))
+            await self.set("failed", message=str(error) or type(error).__name__)
+
+    async def start(self) -> None:
+        if not accepted(SDK, self.config["licence"]):
+            await self.set("licence")
+        elif missing := missing_parts(self.config, SDK):
+            await self.install(missing)
+        else:
+            await self.boot()
+
+    async def read_licence(self) -> dict:
+        if not self.licence:
+            data = await asyncio.to_thread(fetch, self.config["repository"], 8 << 20)
+            text = licence_text(data, self.config["licence"])
+            self.licence = {"text": text.strip(), "hash": licence_hash(text)}
+        size = sum(part["size"] for part in missing_parts(self.config, SDK))
+        return {**self.licence, "parts": [part["name"] for part in self.config["parts"]], "size": size}
+
+    async def install(self, missing: list) -> None:
+        total = sum(part["size"] for part in missing)
+        free = shutil.disk_usage(HOME).free
+        if free < 12 << 30:
+            raise OSError("The phone needs about 12 GB of free space in your home folder.")
+        loop, before, last = asyncio.get_running_loop(), 0, 0.0
+
+        def progress(name, done):
+            nonlocal last
+            now = time.monotonic()
+            if now - last > 0.5:
+                last = now
+                told = self.set("installing", step=f"Downloading {name}", done=before + done, total=total)
+                asyncio.run_coroutine_threadsafe(told, loop)
+
+        SDK.mkdir(parents=True, exist_ok=True)
+        for part in missing:
+            name = part["name"]
+            into = SDK / part["into"]
+            into.mkdir(parents=True, exist_ok=True)
+            archive = SDK / f".rast-download-{part['folder'].replace('/', '-')}.zip"
+            try:
+                await asyncio.to_thread(download, part, archive, lambda done, name=name: progress(name, done))
+                before += part["size"]
+                await self.set("installing", step=f"Unpacking {name}", done=before, total=total)
+                await asyncio.to_thread(unpack, archive, into, part["folder"])
+            finally:
+                archive.unlink(missing_ok=True)
+        await self.boot()
+
+    async def adb(self, *args, limit=30, data=None) -> tuple:
+        process = await asyncio.create_subprocess_exec(
+            str(ADB), "-s", SERIAL, *args, env=self.env,
+            stdin=asyncio.subprocess.PIPE if data is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            out, err = await asyncio.wait_for(process.communicate(data), limit)
+        except asyncio.TimeoutError:
+            process.kill()
+            await process.wait()
+            raise TimeoutError("the phone did not answer in time") from None
+        return process.returncode, out, err.decode(errors="replace").strip()
+
+    async def boot(self) -> None:
+        if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+            raise OSError("This server offers no hardware virtualization (KVM) to the phone.")
+        await self.off()
+        started = time.monotonic()
+        self.rotation, self.on_side = 0, False
+        await self.set("booting")
+        write_phone(AVDS)
+        quiet = {"stdin": asyncio.subprocess.DEVNULL, "stdout": None, "stderr": None}
+        await self.start_adb()
+        self.emulator = await asyncio.create_subprocess_exec(
+            str(SDK / "emulator" / "emulator"), "-avd", AVD, "-no-window", "-no-audio", "-no-boot-anim",
+            "-no-metrics", "-crash-report-mode", "disabled", "-no-snapshot", "-gpu", "swiftshader", "-ports", f"{CONSOLE},{CONSOLE + 1}",
+            env=self.env, **quiet,
+        )
+        while time.monotonic() - started < BOOT_LIMIT:
+            if self.emulator.returncode is not None:
+                raise OSError("The Android Emulator stopped while starting.")
+            try:
+                await self.announce()
+                code, out, _ = await self.adb("shell", "getprop", "sys.boot_completed", limit=10)
+                if code == 0 and out.strip() == b"1":
+                    break
+            except TimeoutError:
+                pass
+            await asyncio.sleep(1)
+        else:
+            raise TimeoutError("Android did not start in five minutes.")
+        # The person's own keys type; no second keyboard over the app.
+        await self.adb("shell", "settings put secure show_ime_with_hard_keyboard 0")
+        await self.open_console()
+        log(f"the phone is on after {time.monotonic() - started:.0f} s")
+        await self.set("ready", serial=SERIAL)
+        self.watching = [
+            asyncio.create_task(self.watch(self.emulator)),
+            asyncio.create_task(self.keep_adb(self.emulator)),
+            asyncio.create_task(self.follow_rotation(self.emulator)),
+        ]
+        self.restart_video()
+
+    async def start_adb(self) -> None:
+        ADB_SOCKET.unlink(missing_ok=True)
+        self.adb_server = await asyncio.create_subprocess_exec(
+            str(ADB), "-L", f"localfilesystem:{ADB_SOCKET}", "nodaemon", "server",
+            env=self.env, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+
+    async def announce(self) -> None:
+        """Tell adb's server about the phone. The emulator does this itself,
+        but only on adb's usual port, where nothing listens here."""
+        try:
+            reader, writer = await asyncio.open_unix_connection(str(ADB_SOCKET))
+        except OSError:
+            return
+        request = f"host:emulator:{CONSOLE + 1}".encode()
+        writer.write(b"%04x" % len(request) + request)
+        try:
+            await asyncio.wait_for(reader.read(), 3)
+        except (OSError, asyncio.TimeoutError):
+            pass
+        writer.close()
+
+    async def keep_adb(self, emulator) -> None:
+        """`adb kill-server` in the person's VS Code stops this server too: it
+        comes back, and the phone with it."""
+        while emulator is self.emulator and emulator.returncode is None:
+            server = self.adb_server
+            if server and server.returncode is not None:
+                log("adb's server stopped; starting it again")
+                await self.start_adb()
+                await asyncio.sleep(0.5)
+            await self.announce()
+            await asyncio.sleep(3)
+
+    async def follow_rotation(self, emulator) -> None:
+        """An app or the person turns the screen: the picture, its video and
+        the touches turn with it."""
+        look = (
+            "while :; do echo $(wm user-rotation) "
+            "$(dumpsys window displays | grep -m1 -o 'mCurrentRotation=ROTATION_[0-9]*'); sleep 1; done"
+        )
+        while emulator is self.emulator and emulator.returncode is None:
+            process = await asyncio.create_subprocess_exec(
+                str(ADB), "-s", SERIAL, "shell", look, env=self.env, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                while line := await process.stdout.readline():
+                    said = line.decode().strip()
+                    # The emulator turns Android's auto-rotate on some time
+                    # after the start, which drops the person's choice.
+                    if self.on_side and said.startswith("free"):
+                        await self.shell("wm user-rotation lock 1")
+                    turn = int(said.rsplit("_", 1)[-1] or 0) // 90 % 4
+                    if turn != self.rotation and self.state["state"] == "ready":
+                        self.rotation = turn
+                        await self.set("ready", serial=SERIAL)
+                        self.restart_video()
+            except ValueError:
+                pass
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                await process.wait()
+            await asyncio.sleep(1)
+
+    async def watch(self, emulator) -> None:
+        await emulator.wait()
+        if emulator is self.emulator:
+            await self.off()
+            await self.set("off")
+
+    async def off(self) -> None:
+        emulator, self.emulator = self.emulator, None
+        for task in self.watching:
+            if task is not asyncio.current_task():
+                task.cancel()
+        self.watching = []
+        if self.recorder:
+            self.recorder.cancel()
+            self.recorder = None
+        if self.console:
+            self.console[1].close()
+            self.console = None
+        for process, wait in ((emulator, 8), (self.adb_server, 2)):
+            if process and process.returncode is None:
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), wait)
+                except asyncio.TimeoutError:
+                    process.kill()
+                    await process.wait()
+        self.adb_server = None
+
+    async def open_console(self) -> None:
+        """The emulator's console: touches go this way, it is the quickest."""
+        reader, writer = await asyncio.open_connection("127.0.0.1", CONSOLE)
+        await asyncio.wait_for(reader.readuntil(b"OK\r\n"), 5)
+        token = HOME / ".emulator_console_auth_token"
+        if token.exists():
+            writer.write(f"auth {token.read_text().strip()}\r\n".encode())
+            await asyncio.wait_for(reader.readuntil(b"OK\r\n"), 5)
+
+        async def drain():
+            while await reader.read(4096):
+                pass
+
+        self.console = (asyncio.create_task(drain()), writer)
+
+    def touch(self, x: float, y: float, down: bool) -> None:
+        x, y = on_panel(x, y, self.rotation)
+        if self.console:
+            self.console[1].write(f"event mouse {x} {y} 0 {int(down)}\r\n".encode())
+
+    async def drag(self, x: float, y: float, to_x: float, to_y: float, seconds=0.3) -> None:
+        steps = max(int(seconds / 0.016), 2)
+        for step in range(steps + 1):
+            at = step / steps
+            self.touch(x + (to_x - x) * at, y + (to_y - y) * at, True)
+            await asyncio.sleep(seconds / steps)
+        self.touch(to_x, to_y, False)
+
+    async def key(self, name: str) -> None:
+        code = KEYS.get(str(name).lower())
+        if code is None:
+            raise ValueError(f"no key {name!r}; keys: {', '.join(KEYS)}")
+        async with self.typing:
+            await self.adb("shell", f"input keyevent {code}")
+
+    async def type(self, text: str) -> None:
+        if not text.isascii():
+            raise ValueError("Android types letters, digits and signs of the English keyboard this way")
+        async with self.typing:
+            for index, line in enumerate(text.replace("\r", "").split("\n")):
+                if index:
+                    await self.adb("shell", "input keyevent 66")
+                for start in range(0, len(line), 400):
+                    for piece in text_pieces(line[start : start + 400]):
+                        await self.adb("shell", f"input text {shlex.quote(piece)}")
+
+    async def screenshot(self) -> bytes:
+        code, out, err = await self.adb("exec-out", "screencap -p", limit=20)
+        if code != 0 or not out.startswith(b"\x89PNG"):
+            raise OSError(err or "no picture of the screen")
+        return out
+
+    async def install_app(self, path: str) -> str:
+        """Install an .apk of the person's files (a path from their home)."""
+        file = (HOME / path.lstrip("/")).resolve()
+        if not file.is_relative_to(HOME.resolve()) or file.suffix.lower() != ".apk" or not file.is_file():
+            raise ValueError("Choose an .apk file in your home folder.")
+        code, out, err = await self.adb("install", "-r", "-t", str(file), limit=300)
+        if code != 0:
+            raise OSError((err or out.decode(errors="replace")).strip()[-600:] or "Android refused the app.")
+        return file.name
+
+    async def screen(self) -> dict:
+        """The app in front and the elements on the screen."""
+        file = "/data/local/tmp/rast-screen.xml"
+        _, out, _ = await self.adb("exec-out", f"uiautomator dump {file} >/dev/null 2>&1; cat {file}; rm -f {file}", limit=30)
+        _, front, _ = await self.adb("shell", "dumpsys window | grep -m1 mCurrentFocus")
+        app = re.search(r"u\d+ (\S+?)}", front.decode(errors="replace"))
+        return {
+            "app": app.group(1) if app else None,
+            "width": self.state["width"], "height": self.state["height"],
+            "elements": elements(out.decode(errors="replace")),
+        }
+
+    async def turn(self) -> str:
+        """Turn the phone on its side, or upright again."""
+        self.on_side = not self.on_side
+        await self.shell(f"wm user-rotation lock {int(self.on_side)}")
+        for _ in range(12):
+            if bool(self.rotation % 2) == self.on_side:
+                return "on its side" if self.on_side else "upright"
+            await asyncio.sleep(0.2)
+        return "kept by the app in front"
+
+    async def shell(self, command: str) -> str:
+        code, out, err = await self.adb("shell", command, limit=60)
+        text = out.decode(errors="replace")
+        return (text if not err else f"{text}\n{err}")[-20_000:] + (f"\n(exit {code})" if code else "")
+
+    async def logs(self, lines: int, search: str) -> str:
+        code, out, err = await self.adb("logcat", "-d", "-v", "time", "-t", str(min(max(lines, 1), 5000)), limit=30)
+        if code != 0:
+            raise OSError(err or "no log")
+        found = out.decode(errors="replace").splitlines()
+        if search:
+            found = [line for line in found if search.lower() in line.lower()]
+        return "\n".join(found)[-20_000:]
+
+    async def do(self, message: dict):
+        """What the window asks for (and RAST AI through it)."""
+        kind = message.get("type")
+        if kind == "touch":
+            return self.touch(float(message["x"]), float(message["y"]), bool(message.get("down")))
+        if kind == "licence":
+            return await self.read_licence()
+        if kind == "accept":
+            licence = await self.read_licence()
+            if message.get("hash") != licence["hash"]:
+                raise ValueError("Google changed the licence: read it again.")
+            accept(SDK, self.config["licence"], licence["hash"])
+            log("the Android SDK licence was accepted in the window")
+            return self.begin(self.start())
+        if kind == "start":
+            return self.begin(self.start())
+        if self.state["state"] != "ready":
+            raise OSError("The phone is off or still starting.")
+        if kind == "key":
+            return await self.key(message.get("key", ""))
+        if kind == "text":
+            return await self.type(str(message.get("text", "")))
+        if kind == "tap":
+            x, y = float(message["x"]), float(message["y"])
+            for _ in range(min(int(message.get("count", 1)), 3)):
+                self.touch(x, y, True)
+                await asyncio.sleep(float(min(message.get("hold", 0.05), 3)))
+                self.touch(x, y, False)
+                await asyncio.sleep(0.08)
+            return None
+        if kind == "drag":
+            return await self.drag(*(float(message[k]) for k in ("x", "y", "toX", "toY")))
+        if kind == "install":
+            return await self.install_app(str(message.get("path", "")))
+        if kind == "rotate":
+            return await self.turn()
+        if kind == "refresh":
+            return self.refresh()
+        if kind == "screen":
+            return await self.screen()
+        if kind == "shell":
+            return await self.shell(str(message.get("command", "")))
+        if kind == "logs":
+            return await self.logs(int(message.get("lines", 300)), str(message.get("search", "")))
+        if kind == "screenshot":
+            return base64.b64encode(await self.screenshot()).decode()
+        if kind == "restart":
+            return self.begin(self.boot())
+        raise ValueError(f"unknown request {kind!r}")
+
+    # ------------------------------------------------------------- the video
+
+    def restart_video(self) -> None:
+        """A new recording begins with a key frame: for each new window."""
+        if self.recorder:
+            self.recorder.cancel()
+        self.recorder = None
+        if self.watched():
+            self.recorder = asyncio.create_task(self.record())
+
+    def refresh(self) -> None:
+        """A window lost the thread: begin again with a key frame, at most
+        once a second."""
+        now = time.monotonic()
+        if now - self.refreshed > 1:
+            self.refreshed = now
+            self.restart_video()
+
+    def watched(self) -> bool:
+        return self.state["state"] == "ready" and any(window.video for window in self.windows)
+
+    async def record(self) -> None:
+        while self.watched():
+            began = time.monotonic()
+            process = await asyncio.create_subprocess_exec(
+                str(ADB), "-s", SERIAL, "exec-out",
+                f"screenrecord --output-format=h264 --bit-rate {BIT_RATE} --time-limit 0 -",
+                env=self.env, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=1 << 22,
+            )
+            try:
+                units, size = AccessUnits(), 0
+                while not units.cut:
+                    # What fills whole blocks goes on: a large picture comes
+                    # in several.
+                    pause = 0.08 if size and size % 4096 == 0 else 0.015
+                    try:
+                        data = await asyncio.wait_for(process.stdout.read(1 << 18), pause if units.buffer or units.unit else None)
+                    except asyncio.TimeoutError:
+                        found = units.flush()
+                    else:
+                        if not data:
+                            break
+                        size = len(data)
+                        found = units.feed(data)
+                        if units.cut:
+                            log("a picture came in two parts; starting the video again")
+                            break
+                    for key, unit in found:
+                        await self.show(key, unit)
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                await process.wait()
+            if time.monotonic() - began < 2:
+                await asyncio.sleep(0.5)
+
+    async def show(self, key: bool, unit: bytes) -> None:
+        for window in list(self.windows):
+            try:
+                await window.frame(key, unit)
+            except (OSError, asyncio.TimeoutError):
+                window.writer.close()
+
+    # -------------------------------------------------------------- the socket
+
+    async def answer(self, window: Window, raw: bytes) -> None:
+        try:
+            message = json.loads(raw)
+            if not isinstance(message, dict):
+                return
+        except ValueError:
+            return
+        number = message.get("id")
+        try:
+            result = await self.do(message)
+        except Exception as error:  # noqa: BLE001 - said in the window
+            if number is not None:
+                await window.say(type="answer", id=number, error=str(error) or type(error).__name__)
+            return
+        if number is not None:
+            await window.say(type="answer", id=number, result=result)
+
+    async def websocket(self, reader, writer, key: str, video: bool) -> None:
+        accept_key = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+        ).decode()
+        writer.write(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept_key}\r\n\r\n".encode()
+        )
+        window = Window(reader, writer, video)
+        jobs = set()
+        try:
+            await window.say(type="state", **self.state)
+            self.windows.add(window)
+            if video:
+                self.restart_video()
+            async for raw in window.messages():
+                # Touches keep their order; the rest may take its time.
+                if raw.startswith(b'{"type":"touch"'):
+                    await self.answer(window, raw)
+                else:
+                    job = asyncio.create_task(self.answer(window, raw))
+                    jobs.add(job)
+                    job.add_done_callback(jobs.discard)
+        finally:
+            self.windows.discard(window)
+            if not self.watched() and self.recorder:
+                self.recorder.cancel()
+                self.recorder = None
+
+    async def serve(self, reader, writer) -> None:
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
+            first, *lines = head.decode("latin-1").split("\r\n")
+            method, target, _ = first.split(" ", 2)
+            headers = {k.strip().lower(): v.strip() for k, v in (line.split(":", 1) for line in lines if ":" in line)}
+            path = target.split("?", 1)[0]
+            if method == "GET" and path == "/ws" and "sec-websocket-key" in headers:
+                return await self.websocket(reader, writer, headers["sec-websocket-key"], not target.endswith("?video=0"))
+            status, kind, body = "404 Not Found", "text/plain", b"not here"
+            if method == "GET" and path == "/screenshot":
+                try:
+                    status, kind, body = "200 OK", "image/png", await self.screenshot()
+                except (OSError, TimeoutError) as error:
+                    status, body = "503 Service Unavailable", str(error).encode()
+            writer.write(
+                f"HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {len(body)}\r\n"
+                "Cache-Control: no-store\r\nConnection: close\r\n\r\n".encode() + body
+            )
+            await writer.drain()
+        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError):
+            pass
+        finally:
+            writer.close()
+
+
+async def serve(socket: str) -> None:
+    for folder in (DOT, AVDS):
+        folder.mkdir(parents=True, exist_ok=True)
+    phone = Phone()
+    Path(socket).unlink(missing_ok=True)
+    server = await asyncio.start_unix_server(phone.serve, socket)
+    os.chmod(socket, 0o660)
+    stop = asyncio.Event()
+    for name in (signal.SIGTERM, signal.SIGINT):
+        asyncio.get_running_loop().add_signal_handler(name, stop.set)
+    log("rast-android", (PACKAGE / "VERSION").read_text().strip(), "listens")
+    phone.begin(phone.start())
+    async with server:
+        await stop.wait()
+        if phone.work:
+            phone.work.cancel()
+        await phone.off()
+    ADB_SOCKET.unlink(missing_ok=True)
+
+
+def main(argv: list) -> None:
+    if argv == ["--version"]:
+        print((PACKAGE / "VERSION").read_text().strip())
+    elif len(argv) == 2 and argv[0] == "serve":
+        asyncio.run(serve(argv[1]))
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

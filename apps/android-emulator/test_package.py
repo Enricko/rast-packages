@@ -1,0 +1,171 @@
+"""Tests for the phone program's and package.py's own parts (no phone, no
+network). Run with `python3 -I -m unittest discover -s . -p "test_*.py"`."""
+
+import importlib.machinery
+import importlib.util
+import stat
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(module)
+    return module
+
+
+import sys
+
+sys.dont_write_bytecode = True
+phone = load("rast_android", HERE / "bin" / "rast-android")
+package = load("package", HERE / "package.py")
+
+SPS, PPS = b"\0\0\0\1\x67\x64\0\x1f", b"\0\0\0\1\x68\xee"
+KEY, DELTA, SECOND = b"\0\0\0\1\x65\x88\x80", b"\0\0\0\1\x41\x9a\x21", b"\0\0\1\x41\x05\x22"
+
+
+class Licence(unittest.TestCase):
+    XML = b"""<r:repo xmlns:r="x"><license id="other">no</license><license id="android-sdk-license">Terms
+
+  1. First line
+  and its second.
+
+2. Next</license></r:repo>"""
+
+    def test_the_hash_is_androids_own(self):
+        text = phone.licence_text(self.XML, "android-sdk-license")
+        self.assertTrue(text.startswith("Terms"))
+        # Line breaks inside a paragraph and indentation do not count.
+        self.assertEqual(
+            phone.licence_hash(text), phone.licence_hash("Terms\n\n1. First line and its second.\n\n2. Next\n")
+        )
+        with self.assertRaises(ValueError):
+            phone.licence_text(self.XML, "missing")
+
+    def test_nothing_is_accepted_until_the_person_does(self):
+        with tempfile.TemporaryDirectory() as sdk:
+            sdk = Path(sdk)
+            self.assertFalse(phone.accepted(sdk, "android-sdk-license"))
+            (sdk / "licenses").mkdir()
+            (sdk / "licenses" / "android-sdk-license").write_text("\n")
+            self.assertFalse(phone.accepted(sdk, "android-sdk-license"))
+            phone.accept(sdk, "android-sdk-license", "a" * 40)
+            phone.accept(sdk, "android-sdk-license", "b" * 40)
+            phone.accept(sdk, "android-sdk-license", "b" * 40)
+            self.assertTrue(phone.accepted(sdk, "android-sdk-license"))
+            self.assertEqual(
+                (sdk / "licenses" / "android-sdk-license").read_text().split(), ["a" * 40, "b" * 40]
+            )
+
+
+class Unpacking(unittest.TestCase):
+    def archive(self, folder, members):
+        path = Path(folder) / "a.zip"
+        with zipfile.ZipFile(path, "w") as out:
+            for name, data, mode in members:
+                info = zipfile.ZipInfo(name)
+                info.external_attr = mode << 16
+                out.writestr(info, data)
+        return path
+
+    def test_programs_and_links_inside_stay(self):
+        with tempfile.TemporaryDirectory() as work:
+            sdk = Path(work) / "sdk"
+            path = self.archive(work, [
+                ("emulator/emulator", b"x", stat.S_IFREG | 0o755),
+                ("emulator/lib/a.so", b"y", stat.S_IFREG | 0o644),
+                ("emulator/lib/b.so", b"a.so", stat.S_IFLNK | 0o777),
+                ("emulator/source.properties", b"", stat.S_IFREG | 0o644),
+            ])
+            phone.unpack(path, sdk, "emulator")
+            self.assertTrue((sdk / "emulator/emulator").stat().st_mode & 0o100)
+            self.assertEqual((sdk / "emulator/lib/b.so").read_bytes(), b"y")
+            config = {"parts": [{"folder": "emulator"}, {"folder": "platform-tools"}]}
+            self.assertEqual(phone.missing_parts(config, sdk), [{"folder": "platform-tools"}])
+
+    def test_nothing_lands_outside(self):
+        link = stat.S_IFLNK | 0o777
+        for members in (
+            [("../x", b"", 0o644)],
+            [("/etc/x", b"", 0o644)],
+            [("other/x", b"", 0o644)],
+            [("emulator/l", b"/etc/passwd", link)],
+            [("emulator/l", b"../../..", link)],
+            [("emulator/d", b".", link), ("emulator/d/../../x", b"", 0o644)],
+        ):
+            with tempfile.TemporaryDirectory() as work, self.assertRaises(ValueError, msg=members[0][0]):
+                phone.unpack(self.archive(work, members), Path(work) / "sdk", "emulator")
+
+
+class Video(unittest.TestCase):
+    def test_units_are_cut_at_pictures(self):
+        units = phone.AccessUnits()
+        stream = SPS + PPS + KEY + DELTA + SECOND + DELTA
+        found = []
+        for at in range(0, len(stream), 5):
+            found += units.feed(stream[at : at + 5])
+        found += units.flush()
+        self.assertEqual([key for key, _ in found], [True, False, False])
+        self.assertTrue(found[0][1].startswith(SPS) and found[0][1].endswith(KEY))
+        # The second slice of a picture belongs to it.
+        self.assertEqual(found[1][1].count(b"\0\0\1"), 2)
+        self.assertFalse(units.cut)
+
+    def test_a_picture_cut_in_two_is_noticed(self):
+        units = phone.AccessUnits()
+        units.feed(SPS + PPS + KEY)
+        self.assertEqual(len(units.flush()), 1)
+        units.feed(DELTA)
+        self.assertFalse(units.cut)
+        units.flush()
+        units.feed(b"\x11\x22\x33")
+        self.assertTrue(units.cut)
+
+
+class Screen(unittest.TestCase):
+    def test_points_turn_with_the_phone(self):
+        w, h = phone.WIDTH, phone.HEIGHT
+        self.assertEqual(phone.on_panel(10, 20, 0), (10, 20))
+        self.assertEqual(phone.on_panel(-5, 99999, 0), (0, h - 1))
+        self.assertEqual(phone.turned_size(1), (h, w))
+        self.assertEqual(phone.on_panel(0, 0, 1), (w - 1, 0))
+        self.assertEqual(phone.on_panel(h - 1, w - 1, 1), (0, h - 1))
+        self.assertEqual(phone.on_panel(0, 0, 3), (0, h - 1))
+
+    def test_text_is_typed_as_written(self):
+        self.assertEqual(phone.text_pieces("a b"), ["a%sb"])
+        self.assertEqual(phone.text_pieces("100%s ok"), ["100%", "s%sok"])
+        self.assertEqual(phone.text_pieces("50% sure"), ["50%%ssure"])
+
+    def test_what_is_on_the_screen(self):
+        xml = (
+            "noise<?xml version='1.0'?><hierarchy rotation='0'>"
+            "<node class='android.widget.FrameLayout' bounds='[0,0][720,1600]'>"
+            "<node class='android.widget.Button' text='OK' clickable='true' bounds='[100,200][300,260]'/>"
+            "<node class='android.widget.EditText' text='' bounds='[0,0][10,10]'/></node></hierarchy>\ntail"
+        )
+        button, field = phone.elements(xml)
+        self.assertEqual(button, {"text": "OK", "kind": "Button", "clickable": True, "x": 200, "y": 230})
+        self.assertEqual(field["kind"], "EditText")
+        with self.assertRaises(ValueError):
+            phone.elements("ERROR: null root node")
+
+
+class Package(unittest.TestCase):
+    def test_googles_files_are_found(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / "bin").mkdir()
+            (root / "bin" / "rast-android").write_text("")
+            self.assertEqual(package.googles(root), [])
+            (root / "bin" / "adb").write_text("")
+            self.assertEqual(package.googles(root), ["bin/adb"])
+
+
+if __name__ == "__main__":
+    unittest.main()
