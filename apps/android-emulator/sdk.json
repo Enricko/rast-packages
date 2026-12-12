@@ -1,0 +1,30 @@
+{
+  "repository": "https://dl.google.com/android/repository/repository2-3.xml",
+  "licence": "android-sdk-license",
+  "parts": [
+    {
+      "name": "Android Emulator 37.3.10",
+      "folder": "emulator",
+      "into": ".",
+      "url": "https://dl.google.com/android/repository/emulator-linux_x64-16970787.zip",
+      "sha1": "5f7314368fc6c05c937f6991bb4106214dc389e7",
+      "size": 350068887
+    },
+    {
+      "name": "Platform tools 37.0.3 (adb)",
+      "folder": "platform-tools",
+      "into": ".",
+      "url": "https://dl.google.com/android/repository/platform-tools_r37.0.3-linux.zip",
+      "sha1": "e1579b288a7ae4e9bc28dedec6a154d78b3c04ed",
+      "size": 9571024
+    },
+    {
+      "name": "Android 14 (API 34)",
+      "folder": "system-images/android-34/default/x86_64",
+      "into": "system-images/android-34/default",
+      "url": "https://dl.google.com/android/repository/sys-img/android/x86_64-34_r04.zip",
+      "sha1": "5f6a249f9bc3b1b4c459b13ce2eb646c9680bed1",
+      "size": 720747116
+    }
+  ]
+}

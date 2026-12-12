@@ -1,0 +1,13 @@
+{
+  "id": "android",
+  "window": {
+    "entry": "ui/app.js",
+    "styles": ["ui/app.css"],
+    "sdk": 1,
+    "singleton": true,
+    "adminOnly": true,
+    "defaultSize": { "w": 460, "h": 860 },
+    "minSize": { "w": 320, "h": 480 },
+    "opens": [".apk"]
+  }
+}
