@@ -1,0 +1,369 @@
+// An Android phone as a RAST window. RAST runs the account's phone program in
+// a container (`POST /api/android/start`); this window shows its screen,
+// takes the person's touches and keys to it, and answers RAST AI. The phone
+// belongs to the account, not to the window: every window of the account
+// shows the same one, and it goes on when they close.
+
+import type { AppContext, AppInstance } from "../../core/app";
+import { h } from "../../core/dom";
+import { iconEl } from "../../core/icons";
+import { confirmDialog, errorMessage, pickFiles } from "../../core/ui";
+import { createCommands } from "./commands";
+import { phonePoint, typed } from "./keys";
+import { connectPhone, type PhoneLink, type PhoneState } from "./link";
+import { createScreen, showsVideo, type PhoneScreen } from "./screen";
+
+interface Started {
+  state: "running" | "preparing";
+  message?: string;
+}
+
+interface Licence {
+  text: string;
+  hash: string;
+  parts: string[];
+  size: number;
+}
+
+const PREPARING_RETRY_MS = 5000;
+/** Letters typed quickly go together. */
+const TYPING_MS = 60;
+
+export function mountPhone(ctx: AppContext): AppInstance {
+  let disposed = false;
+  let retry = 0;
+  let link: PhoneLink | null = null;
+  let screen: PhoneScreen | null = null;
+  let state: PhoneState = { state: "connecting", width: 720, height: 1600 };
+  /** An .apk the window was opened with: installed once the phone is on. */
+  let wanted: string | null = null;
+  const person = { at: 0, times: 0 };
+
+  ctx.root.classList.add("phone");
+  const canvas = h("canvas", { class: "phone-screen" });
+  canvas.width = state.width;
+  canvas.height = state.height;
+  canvas.tabIndex = 0;
+  canvas.setAttribute("role", "application");
+  canvas.setAttribute("aria-label", "The phone's screen: click to touch, type to write");
+  const tool = (name: string, label: string, run: () => void): HTMLButtonElement => {
+    const button = h("button", { class: "phone-tool", type: "button", title: label }, iconEl(name, 18));
+    button.setAttribute("aria-label", label);
+    button.addEventListener("click", () => {
+      run();
+      canvas.focus();
+    });
+    return button;
+  };
+  const tools = h(
+    "div",
+    { class: "phone-tools" },
+    tool("plus", "Install an app (.apk)", () => void choose()),
+    tool("arrowUp", "Volume up", () => key("volumeup")),
+    tool("arrowDown", "Volume down", () => key("volumedown")),
+    tool("power", "Power button", () => key("power")),
+    tool("smartphone", "Turn the phone", () => void turn()),
+    tool("restart", "Restart the phone", () => void restart()),
+  );
+  const stage = h("div", { class: "phone-stage", hidden: true }, h("div", { class: "phone-view" }, canvas), tools);
+  const page = h("div", { class: "phone-page" });
+  ctx.root.append(stage, page);
+
+  // ------------------------------------------------------------ the pages
+
+  function say(title: string, text: string, options: { progress?: number; busy?: boolean; action?: [string, () => void] } = {}): void {
+    stage.hidden = true;
+    page.hidden = false;
+    const parts: HTMLElement[] = [h("h2", {}, title), h("p", {}, text)];
+    if (options.progress !== undefined) {
+      const bar = h("progress", { class: "phone-progress" });
+      bar.max = 1;
+      bar.value = options.progress;
+      parts.push(bar);
+    } else if (options.busy) parts.push(h("div", { class: "phone-spinner" }));
+    if (options.action) {
+      const [label, run] = options.action;
+      const button = h("button", { class: "btn btn-primary", type: "button" }, label);
+      button.addEventListener("click", run);
+      parts.push(button);
+    }
+    page.replaceChildren(h("div", { class: "phone-message" }, ...parts));
+  }
+
+  async function licence(): Promise<void> {
+    say("Set up your phone", "Reading Google's licence…", { busy: true });
+    let terms: Licence;
+    try {
+      terms = await (link as PhoneLink).ask<Licence>("licence");
+    } catch (error) {
+      if (!disposed) say("Google's licence did not arrive", errorMessage(error), { action: ["Try again", () => void licence()] });
+      return;
+    }
+    if (disposed || state.state !== "licence") return;
+    const agree = h("input", { type: "checkbox" });
+    const go = h("button", { class: "btn btn-primary", type: "button" }, "Accept and download");
+    go.disabled = true;
+    agree.addEventListener("change", () => {
+      go.disabled = !agree.checked;
+    });
+    go.addEventListener("click", () => {
+      go.disabled = true;
+      link?.ask("accept", { hash: terms.hash }).catch((error: unknown) => {
+        ctx.toast.error(errorMessage(error));
+        void licence();
+      });
+    });
+    const text = h("pre", { class: "phone-licence" }, terms.text);
+    text.tabIndex = 0;
+    stage.hidden = true;
+    page.hidden = false;
+    page.replaceChildren(
+      h(
+        "div",
+        { class: "phone-setup" },
+        h("h2", {}, "Set up your phone"),
+        h(
+          "p",
+          {},
+          `The phone is Google's Android Emulator. RAST downloads it from Google (${Math.round(terms.size / 1e6)} MB, about 3 GB once unpacked) into Android/Sdk in your home folder, after you accept Google's licence.`,
+        ),
+        text,
+        h("label", { class: "phone-agree" }, agree, h("span", {}, "I have read and accept the Android SDK licence")),
+        h("div", { class: "phone-actions" }, go),
+      ),
+    );
+  }
+
+  function show(next: PhoneState): void {
+    const before = state.state;
+    state = next;
+    screen?.on(next.state === "ready");
+    canvas.style.setProperty("--shape", String(next.width / next.height));
+    switch (next.state) {
+      case "ready":
+        page.hidden = true;
+        stage.hidden = false;
+        if (before !== "ready") canvas.focus({ preventScroll: true });
+        if (wanted) {
+          const path = wanted;
+          wanted = null;
+          void install(path);
+        }
+        break;
+      case "licence":
+        if (before !== "licence") void licence();
+        break;
+      case "installing":
+        say("Setting up your phone", `${next.step ?? "Downloading"}…`, { progress: (next.done ?? 0) / Math.max(next.total ?? 1, 1) });
+        break;
+      case "off":
+        say("The phone is off", "Its apps and files are kept.", { action: ["Turn it on", () => void link?.ask("start").catch(failed)] });
+        break;
+      case "failed":
+        say("The phone stopped", next.message ?? "Android did not start.", { action: ["Try again", () => void link?.ask("start").catch(failed)] });
+        break;
+      default:
+        say("Starting your phone", "Android takes about half a minute to start.", { busy: true });
+    }
+  }
+
+  const failed = (error: unknown): void => {
+    if (!disposed) ctx.toast.error(errorMessage(error));
+  };
+
+  // -------------------------------------------------------------- the phone
+
+  async function open(): Promise<void> {
+    window.clearTimeout(retry);
+    link?.close();
+    link = null;
+    say("Starting your phone", "One moment…", { busy: true });
+    let started: Started;
+    try {
+      started = await ctx.api.post<Started>("/api/android/start");
+    } catch (error) {
+      if (!disposed) say("The phone did not start", errorMessage(error), { action: ["Try again", () => void open()] });
+      return;
+    }
+    if (disposed) return;
+    if (started.state === "preparing") {
+      say("Getting the server ready", started.message ?? "This takes a few minutes the first time.", { busy: true });
+      retry = window.setTimeout(() => void open(), PREPARING_RETRY_MS);
+      return;
+    }
+    const video = await showsVideo();
+    if (disposed) return;
+    screen?.close();
+    screen = createScreen(canvas, video, () => void link?.ask("refresh").catch(() => undefined));
+    state = { ...state, state: "connecting" };
+    link = connectPhone({
+      video,
+      state: show,
+      frame: (isKey, unit) => screen?.frame(isKey, unit),
+      lost: () => {
+        if (!disposed) void open();
+      },
+    });
+  }
+
+  function key(name: string): void {
+    void link?.ask("key", { key: name }).catch(failed);
+  }
+
+  async function turn(): Promise<void> {
+    try {
+      const now = await link?.ask<string>("rotate");
+      if (now?.startsWith("kept")) ctx.toast.info("This screen always stays upright. Apps that can turn are on their side now.");
+    } catch (error) {
+      failed(error);
+    }
+  }
+
+  async function install(path: string): Promise<void> {
+    ctx.toast.info("Installing the app…");
+    try {
+      const name = await (link as PhoneLink).ask<string>("install", { path });
+      ctx.toast.success(`${name} is installed. Find it among the phone's apps.`);
+    } catch (error) {
+      failed(error);
+    }
+  }
+
+  async function choose(): Promise<void> {
+    const [file] = await pickFiles(ctx, { accept: ".apk", title: "Choose an app to install" });
+    if (file && !disposed) await install(file.path);
+  }
+
+  async function restart(): Promise<void> {
+    const yes = await confirmDialog({
+      title: "Restart the phone?",
+      message: "Apps that run on it close. What they saved is kept.",
+      confirmLabel: "Restart",
+      within: ctx.root,
+    });
+    if (yes && !disposed) void link?.ask("restart").catch(failed);
+  }
+
+  // ------------------------------------------------------- touches and keys
+
+  let touching: number | null = null;
+  const worked = (): void => {
+    person.at = Date.now();
+  };
+  const touch = (event: PointerEvent, down: boolean): void => {
+    const { x, y } = phonePoint(event, canvas.getBoundingClientRect(), state);
+    link?.touch(x, y, down);
+    worked();
+  };
+  canvas.addEventListener("pointerdown", (event) => {
+    if (touching !== null || event.button > 0) return;
+    event.preventDefault();
+    canvas.focus({ preventScroll: true });
+    touching = event.pointerId;
+    canvas.setPointerCapture(event.pointerId);
+    person.times += 1;
+    touch(event, true);
+  });
+  canvas.addEventListener("pointermove", (event) => {
+    if (event.pointerId === touching) touch(event, true);
+  });
+  for (const end of ["pointerup", "pointercancel"] as const) {
+    canvas.addEventListener(end, (event) => {
+      if (event.pointerId !== touching) return;
+      touching = null;
+      touch(event, false);
+    });
+  }
+  // The right button is Back, as in Google's own window.
+  canvas.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    key("back");
+  });
+
+  // The wheel swipes.
+  let wheel = 0;
+  let swiping = false;
+  canvas.addEventListener(
+    "wheel",
+    (event) => {
+      event.preventDefault();
+      wheel += event.deltaMode === 1 ? event.deltaY * 30 : event.deltaY;
+      if (swiping) return;
+      swiping = true;
+      const at = phonePoint(event, canvas.getBoundingClientRect(), state);
+      window.setTimeout(() => {
+        const far = Math.max(Math.min(wheel * 1.5, 700), -700);
+        wheel = 0;
+        person.times += 1;
+        worked();
+        const toY = Math.min(Math.max(at.y - far, 120), state.height - 160);
+        void link
+          ?.ask("drag", { x: at.x, y: at.y, toX: at.x, toY })
+          .catch(() => undefined)
+          .finally(() => {
+            swiping = false;
+          });
+      }, 40);
+    },
+    { passive: false },
+  );
+
+  let letters = "";
+  let typing = 0;
+  let order: Promise<unknown> = Promise.resolve();
+  const inOrder = (type: string, params: Record<string, unknown>): void => {
+    order = order.then(() => link?.ask(type, params)).catch(failed);
+  };
+  const flush = (): void => {
+    window.clearTimeout(typing);
+    typing = 0;
+    if (!letters) return;
+    const text = letters;
+    letters = "";
+    inOrder("text", { text });
+  };
+  canvas.addEventListener("keydown", (event) => {
+    const what = typed(event);
+    if (!what) return;
+    event.preventDefault();
+    event.stopPropagation();
+    person.times += 1;
+    worked();
+    if ("text" in what) {
+      letters += what.text;
+      if (!typing) typing = window.setTimeout(flush, TYPING_MS);
+      return;
+    }
+    flush();
+    inOrder("key", { key: what.key });
+  });
+  canvas.addEventListener("paste", (event) => {
+    const text = event.clipboardData?.getData("text/plain") ?? "";
+    if (!text) return;
+    event.preventDefault();
+    flush();
+    inOrder("text", { text });
+  });
+
+  // ------------------------------------------------------------------ RAST
+
+  const take = (params: unknown): void => {
+    const path = params && typeof params === "object" ? (params as { path?: unknown }).path : undefined;
+    if (typeof path !== "string" || !/\.apk$/i.test(path)) return;
+    if (state.state === "ready") void install(path);
+    else wanted = path;
+  };
+  ctx.onReopen(take);
+  ctx.onRequest(createCommands({ link: () => link, state: () => state, person }));
+  const dispose = (): void => {
+    disposed = true;
+    window.clearTimeout(retry);
+    window.clearTimeout(typing);
+    link?.close();
+    screen?.close();
+  };
+  ctx.onDispose(dispose);
+  take(ctx.params);
+  void open();
+  return { destroy: dispose };
+}
