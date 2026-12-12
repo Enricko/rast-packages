@@ -260,6 +260,6 @@ jobs:
           set -euo pipefail
           version="${{ needs.prepare.outputs.version }}"
           tag="${{ needs.prepare.outputs.tag }}"
-          notes="RAST AI ${version} for RAST's App Center (package ai-agent). Installed and updated from App Center; RAST 0.9.17 or later. Built against RAST ${{ needs.prepare.outputs.rast_rev }}."
+          notes="RAST AI ${version} for RAST's App Center (package ai-agent). Installed and updated from App Center; RAST 0.13.2 or later. Built against RAST ${{ needs.prepare.outputs.rast_rev }}."
           gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "RAST AI ${version}" --notes "$notes" --latest=false

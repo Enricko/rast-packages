@@ -429,7 +429,7 @@
         "Enricko/rast-packages",
         "Enricko/rast"
       ],
-      "minRastVersion": "0.9.17",
+      "minRastVersion": "0.13.2",
       "app": {
         "id": "agent",
         "window": {
@@ -470,7 +470,7 @@
       "releaseRepos": [
         "Enricko/rast-packages"
       ],
-      "minRastVersion": "0.9.19",
+      "minRastVersion": "0.13.2",
       "app": {
         "id": "code",
         "window": {

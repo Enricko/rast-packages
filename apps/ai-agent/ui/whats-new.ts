@@ -11,6 +11,14 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.22.0",
+    date: "2026-12-12",
+    items: [
+      "Add files opens File Station: choose from your RAST files, or press From this computer for files of the computer you are using.",
+      "A workspace's folder is chosen in File Station too (Browse…), also on the server for administrators.",
+    ],
+  },
+  {
     version: "1.21.0",
     date: "2026-12-06",
     items: [

@@ -1,6 +1,8 @@
 # Changelog — Code Editor
 
-## [Unreleased]
+## 1.1.0
+
+Needs RAST 0.13.2 or later.
 
 - Open folder uses File Station: its folder tree, address bar, search and New
   folder, in a window over Code Editor.
