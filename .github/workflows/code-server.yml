@@ -161,7 +161,9 @@ jobs:
           archive="code-server-${version}-${{ matrix.target }}.tar.gz"
           tar -C pkg --owner=0 --group=0 --numeric-owner --sort=name --mtime='2000-01-01 00:00Z' \
             -czf "dist/$archive" code-server
-          tar -tzf "dist/$archive" | head -20
+          # Through a file: with pipefail, head closing the pipe fails tar.
+          tar -tzf "dist/$archive" > files.txt
+          head -20 files.txt
           ls -l dist
       - uses: actions/upload-artifact@v4
         with:
