@@ -1,0 +1,26 @@
+{
+  "name": "rast-ai",
+  "publisher": "rast",
+  "displayName": "RAST AI",
+  "description": "Ask RAST AI about the file, the selection or a folder, and show the files RAST AI opens.",
+  "version": "1.0.0",
+  "license": "AGPL-3.0-only",
+  "repository": { "type": "git", "url": "https://github.com/Enricko/rast-packages.git" },
+  "engines": { "vscode": "^1.90.0" },
+  "extensionKind": ["ui"],
+  "activationEvents": ["onStartupFinished"],
+  "browser": "./extension.js",
+  "capabilities": { "virtualWorkspaces": true, "untrustedWorkspaces": { "supported": true } },
+  "contributes": {
+    "commands": [
+      { "command": "rast.askAi", "title": "Ask RAST AI", "icon": "$(sparkle)", "enablement": "rast.canAskAi" },
+      { "command": "rast.askAiPath", "title": "Ask RAST AI", "enablement": "rast.canAskAi" }
+    ],
+    "menus": {
+      "editor/context": [{ "command": "rast.askAi", "when": "rast.canAskAi", "group": "1_rast@1" }],
+      "editor/title": [{ "command": "rast.askAi", "when": "rast.canAskAi && editorIsOpen && !isInDiffEditor", "group": "navigation@90" }],
+      "explorer/context": [{ "command": "rast.askAiPath", "when": "rast.canAskAi", "group": "5_rast@1" }],
+      "commandPalette": [{ "command": "rast.askAiPath", "when": "false" }, { "command": "rast.askAi", "when": "rast.canAskAi" }]
+    }
+  }
+}

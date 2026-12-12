@@ -5,6 +5,7 @@ which archive members may be unpacked. Run with
 import io
 import importlib.util
 import tarfile
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -73,6 +74,38 @@ class StableRelease(unittest.TestCase):
 
     def test_upstream_json_pins_a_version(self):
         package.version_key(package.pinned())
+        self.assertTrue(package.package_version().startswith(package.pinned()))
+
+    def test_a_build_is_a_fourth_number(self):
+        kept = package.UPSTREAM_FILE
+        with tempfile.TemporaryDirectory() as work:
+            package.UPSTREAM_FILE = Path(work) / "upstream.json"
+            try:
+                for text, wanted in (
+                    ('{"version": "4.150.0"}', "4.150.0"),
+                    ('{"version": "4.150.0", "build": 0}', "4.150.0"),
+                    ('{"version": "4.150.0", "build": 2}', "4.150.0.2"),
+                ):
+                    package.UPSTREAM_FILE.write_text(text)
+                    self.assertEqual(package.package_version(), wanted)
+                package.UPSTREAM_FILE.write_text('{"version": "4.150.0", "build": "2"}')
+                with self.assertRaises(ValueError):
+                    package.package_version()
+            finally:
+                package.UPSTREAM_FILE = kept
+
+
+class Extension(unittest.TestCase):
+    def test_goes_among_the_built_in_ones_once(self):
+        with tempfile.TemporaryDirectory() as work:
+            with self.assertRaises(SystemExit):
+                package.add_extension(Path(work))
+            (Path(work) / package.BUILT_IN).mkdir(parents=True)
+            package.add_extension(Path(work))
+            added = Path(work) / package.BUILT_IN / package.EXTENSION_NAME
+            self.assertEqual(sorted(p.name for p in added.iterdir()), sorted(package.EXTENSION_FILES))
+            with self.assertRaises(SystemExit):
+                package.add_extension(Path(work))
 
 
 class ReportedVersion(unittest.TestCase):

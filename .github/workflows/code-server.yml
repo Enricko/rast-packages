@@ -1,12 +1,13 @@
 name: VS Code (code-server)
 
 # VS Code's App Center package (`code-server`, app `vscode`), from
-# apps/code-server: code-server's own Linux release, unmodified, beside
-# RAST's window for it. On every change the window is checked, tested and
+# apps/code-server: code-server's own Linux release with RAST's small
+# extension among its built-in ones, beside RAST's window for it. On every change the window is checked, tested and
 # built, and package.py is tested.
 #
-# A release publishes `code-server-v<version>`, the version in
-# apps/code-server/upstream.json at the commit it runs on: for each target
+# A release publishes `code-server-v<version>`, the version
+# `package.py version` says at the commit it runs on (code-server's, and a
+# fourth number for a change to RAST's own part): for each target
 # code-server is downloaded from https://github.com/coder/code-server,
 # verified against GitHub's SHA-256 for it, smoke tested on a runner of that
 # architecture (started as RAST starts it, on a socket, and asked for VS
@@ -54,6 +55,7 @@ jobs:
     outputs:
       release: ${{ steps.what.outputs.release }}
       version: ${{ steps.what.outputs.version }}
+      upstream: ${{ steps.what.outputs.upstream }}
       commit: ${{ steps.what.outputs.commit }}
       rast_rev: ${{ steps.rast.outputs.rev }}
     defaults:
@@ -75,7 +77,8 @@ jobs:
           CALLED_REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
-          version=$(python3 -I -c 'import json; print(json.load(open("upstream.json"))["version"])')
+          version=$(python3 -I package.py version)
+          echo "upstream=$(python3 -I package.py pinned)" >> "$GITHUB_OUTPUT"
           commit=$(git rev-parse HEAD)
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
@@ -84,7 +87,7 @@ jobs:
             release=true
           elif [[ "$GITHUB_REF" == refs/tags/code-server-v* ]]; then
             if [[ "${GITHUB_REF_NAME#code-server-v}" != "$version" ]]; then
-              echo "upstream.json says $version, the tag is $GITHUB_REF_NAME" >&2
+              echo "package.py says $version, the tag is $GITHUB_REF_NAME" >&2
               exit 1
             fi
             release=true
@@ -146,9 +149,9 @@ jobs:
       - name: Download and verify code-server
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I apps/code-server/package.py fetch "${{ needs.window.outputs.version }}" "${{ matrix.target }}" pkg/code-server
+        run: python3 -I apps/code-server/package.py fetch "${{ needs.window.outputs.upstream }}" "${{ matrix.target }}" pkg/code-server
       - name: Smoke test on ${{ matrix.target }}
-        run: python3 -I apps/code-server/package.py smoke pkg/code-server "${{ needs.window.outputs.version }}"
+        run: python3 -I apps/code-server/package.py smoke pkg/code-server "${{ needs.window.outputs.upstream }}"
       - name: Pack
         run: |
           set -euo pipefail
@@ -205,7 +208,8 @@ jobs:
         run: |
           set -euo pipefail
           version="${{ needs.window.outputs.version }}"
-          notes="VS Code (code-server ${version}) for RAST's App Center (package code-server). code-server's own Linux release, unmodified, from https://github.com/coder/code-server/releases/tag/v${version} (verified against GitHub's SHA-256), with RAST's window built with RAST's frontend at ${{ needs.window.outputs.rast_rev }}. Installed and updated from App Center."
+          upstream="${{ needs.window.outputs.upstream }}"
+          notes="VS Code (code-server ${upstream}) for RAST's App Center (package code-server). code-server's own Linux release from https://github.com/coder/code-server/releases/tag/v${upstream} (verified against GitHub's SHA-256), with RAST's extension (Ask RAST AI) among the built-in ones and RAST's window built with RAST's frontend at ${{ needs.window.outputs.rast_rev }}. Installed and updated from App Center."
           gh release create "code-server-v$version" dist/* --repo "$GITHUB_REPOSITORY" \
             --target "${{ needs.window.outputs.commit }}" --title "VS Code (code-server ${version})" \
             --notes "$notes" --latest=false

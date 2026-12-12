@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 """code-server for RAST's App Center (package `code-server`, app `vscode`).
 
-The package is code-server's own Linux release, unmodified, from
+The package is code-server's own Linux release from
 https://github.com/coder/code-server/releases (checked against the SHA-256
-GitHub keeps for each release file), laid out as `code-server/`, beside
-RAST's window for it (`ui/`, built by scripts/build-ui.sh). The package's
-version is code-server's: upstream.json holds the one this repository
-releases now.
+GitHub keeps for each release file), laid out as `code-server/`, with one folder added: RAST's own extension
+(`extension/` here) among VS Code's built-in ones. Beside it is RAST's window
+(`ui/`, built by scripts/build-ui.sh). upstream.json holds the version this
+repository releases now: the package's version is code-server's, with `build`
+(when above 0) as a fourth number for a change to RAST's own part, so
+4.150.0.1 is newer than 4.150.0 and older than 4.150.1.
 
     package.py check
         upstream.json and the package's files are well formed.
+    package.py version
+        Print the package's version (4.150.0, or 4.150.0.1 for build 1).
+    package.py pinned
+        Print the code-server version it holds (4.150.0).
     package.py latest
         Print the newest stable upstream release (nothing when it is not
         newer than upstream.json's).
     package.py fetch <version> <target> <dir>
         Download code-server <version> for <target> (linux-x86_64 or
-        linux-aarch64), verify it, and unpack it as <dir>/code-server.
+        linux-aarch64), verify it, unpack it as <dir>/code-server and add
+        RAST's extension.
     package.py smoke <dir> <version>
         Run <dir>/code-server as RAST does (on a socket, its own sign-in off)
         and check that it answers with VS Code's page.
@@ -48,6 +55,10 @@ UPSTREAM_REPO = "coder/code-server"
 TARGETS = {"linux-x86_64": "amd64", "linux-aarch64": "arm64"}
 VERSION = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 PROGRAM = "code-server/bin/code-server"
+EXTENSION = HERE / "extension"
+EXTENSION_FILES = ("package.json", "extension.js")
+BUILT_IN = "code-server/lib/vscode/extensions"
+EXTENSION_NAME = "rast-ai"
 SMOKE_TIMEOUT = 90
 
 
@@ -67,6 +78,28 @@ def pinned() -> str:
     version = data.get("version", "")
     version_key(version)
     return version
+
+
+def package_version() -> str:
+    """code-server's version, and `build` after it when it is above 0."""
+    build = json.loads(UPSTREAM_FILE.read_text()).get("build", 0)
+    if isinstance(build, bool) or not isinstance(build, int) or not 0 <= build < 1000:
+        raise ValueError(f"not a build number: {build!r}")
+    return f"{pinned()}.{build}" if build else pinned()
+
+
+def add_extension(out: Path) -> None:
+    """Put RAST's extension among VS Code's built-in ones."""
+    built_in = out / BUILT_IN
+    if not built_in.is_dir():
+        fail(f"{BUILT_IN} is missing: VS Code keeps its built-in extensions elsewhere")
+    dest = built_in / EXTENSION_NAME
+    if dest.exists():
+        fail(f"VS Code has a built-in extension named {EXTENSION_NAME} now")
+    dest.mkdir()
+    for name in EXTENSION_FILES:
+        shutil.copyfile(EXTENSION / name, dest / name)
+        os.chmod(dest / name, 0o644)
 
 
 def asset_name(version: str, target: str) -> str:
@@ -174,6 +207,7 @@ def fetch(version: str, target: str, out: Path) -> None:
     program = out / PROGRAM
     if not program.is_file() or not os.access(program, os.X_OK):
         fail(f"{PROGRAM} is missing from {name}")
+    add_extension(out)
     print(f"code-server {version} for {target}: {name} (sha256 {expected})")
 
 
@@ -219,6 +253,8 @@ def smoke(root: Path, version: str) -> None:
             status, body = http_over_socket(sock, f"/?folder={home}")
             if status != 200 or "vscode-workbench-web-configuration" not in body:
                 fail(f"code-server answered {status}: {body[:300]!r}")
+            if not (root / BUILT_IN / EXTENSION_NAME / "package.json").is_file():
+                fail("RAST's extension is not in the package")
             status, _ = http_over_socket(sock, "/healthz")
             if status != 200:
                 fail(f"code-server's /healthz answered {status}")
@@ -247,7 +283,12 @@ def http_over_socket(path: Path, target: str) -> tuple[int, str]:
 
 
 def check() -> None:
-    version = pinned()
+    version = package_version()
+    extension = json.loads((EXTENSION / "package.json").read_text())
+    if extension.get("name") != EXTENSION_NAME or extension.get("browser") != "./extension.js":
+        fail(f"extension/package.json: the extension is {EXTENSION_NAME}, run by the browser")
+    if sorted(p.name for p in EXTENSION.iterdir()) != sorted(EXTENSION_FILES):
+        fail(f"extension/ holds exactly {', '.join(EXTENSION_FILES)}")
     app = json.loads((HERE / "app.json").read_text())
     if app.get("id") != "vscode" or "server" in app:
         fail("app.json: the app is `vscode`, a window only (RAST runs code-server)")
@@ -285,6 +326,10 @@ def main(argv: list[str]) -> None:
     command, args = argv[0], argv[1:]
     if command == "check" and not args:
         check()
+    elif command == "version" and not args:
+        print(package_version())
+    elif command == "pinned" and not args:
+        print(pinned())
     elif command == "latest" and not args:
         latest = stable_release(releases())
         if latest and newer(latest["version"], pinned()):

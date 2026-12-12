@@ -4,10 +4,24 @@
 (`code-server`, desktop app id `vscode`): Visual Studio Code in a RAST
 window, working on the person's own RAST home folder.
 
-The package holds code-server's own Linux release, unmodified (verified
-against the SHA-256 GitHub keeps for it), and RAST's window for it (`ui/`).
-Its version is code-server's version, so App Center shows a new code-server
-release as an update of this package.
+The package holds code-server's own Linux release (verified against the
+SHA-256 GitHub keeps for it) with RAST's small extension (`extension/`) among
+VS Code's built-in ones, and RAST's window for it (`ui/`). Its version is
+code-server's, so App Center shows a new code-server release as an update of
+this package; a change to RAST's own part adds a fourth number (4.150.0.1).
+
+## With RAST AI
+
+- **Ask RAST AI** (right-click in the editor or on files and folders in the
+  Explorer, the sparkle in the editor's title bar, or the Command Palette)
+  opens RAST AI on a new chat that names the file or quotes the selection,
+  for the person to finish and send. It is there when the account may open
+  RAST AI.
+- RAST AI's `open_app` and File Station's "Open in VS Code" show a file, at
+  its line, in the VS Code that already runs: its terminals and editors stay.
+- The extension and the window speak over a `BroadcastChannel` in the
+  person's browser. Nothing goes over the network, and RAST AI gets only what
+  its message box shows.
 
 ## How RAST runs it
 
@@ -36,6 +50,7 @@ own:
 | `upstream.json` | the code-server version this repository releases now |
 | `app.json` | the window, as the catalog lists it |
 | `ui/`, `ui-tests/` | the window, built with RAST's frontend at `rast-commit.txt` |
+| `extension/` | RAST's extension inside VS Code |
 | `package.py` | finds, downloads, verifies and smoke tests code-server's releases |
 
 ```sh
@@ -57,6 +72,7 @@ own architecture, with `SHA256SUMS` and build-provenance attestations), and
 the catalog workflow is started, so App Center offers the update.
 
 A version that fails is held (the run's summary says why) and tried again
-the next hour. Changes to the window alone ship with the next code-server
-version; to ship them sooner, run the `code-server` workflow by hand after
-deleting the current version's release.
+the next hour. To ship a change to the window or
+the extension before the next code-server version, raise `build` in
+`upstream.json` and run the `code-server` workflow by hand (a new code-server
+version drops `build` again).

@@ -1,7 +1,8 @@
 # Third-party notices — VS Code (code-server)
 
-The package's `code-server/` folder is code-server's own Linux release,
-unmodified, from https://github.com/coder/code-server/releases:
+The package's `code-server/` folder is code-server's own Linux release
+from https://github.com/coder/code-server/releases. One folder is added to it,
+RAST's own extension (`lib/vscode/extensions/rast-ai`, AGPL-3.0-only):
 
 | Software | License |
 | --- | --- |
