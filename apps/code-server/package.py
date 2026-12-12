@@ -177,12 +177,18 @@ def fetch(version: str, target: str, out: Path) -> None:
     print(f"code-server {version} for {target}: {name} (sha256 {expected})")
 
 
+def reported_version(output: str) -> str | None:
+    """The version in `code-server --version`'s output: the first word of its
+    last line. A first run logs that it wrote its config file before it."""
+    lines = (output or "").strip().splitlines()
+    return lines[-1].split()[0] if lines else None
+
+
 def smoke(root: Path, version: str) -> None:
     """Run code-server as RAST runs it and ask for its page over the socket."""
     program = root / PROGRAM
     out = subprocess.run([str(program), "--version"], capture_output=True, text=True, timeout=60)
-    first = (out.stdout or "").split()
-    if out.returncode != 0 or not first or first[0] != version:
+    if out.returncode != 0 or reported_version(out.stdout) != version:
         fail(f"`code-server --version` said {out.stdout!r} {out.stderr!r}")
     with tempfile.TemporaryDirectory() as home:
         home = Path(home)
