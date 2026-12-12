@@ -1,0 +1,56 @@
+.vsc {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+}
+
+.vsc-frame {
+  flex: 1;
+  width: 100%;
+  border: 0;
+  background: #1e1e1e;
+}
+
+.vsc-status {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  color: var(--text-secondary, #666);
+}
+
+.vsc-status[hidden],
+.vsc-frame[hidden] {
+  display: none;
+}
+
+.vsc-text {
+  margin: 0;
+  max-width: 460px;
+}
+
+.vsc-spinner {
+  display: none;
+  width: 22px;
+  height: 22px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: vsc-spin 0.8s linear infinite;
+}
+
+.vsc-busy .vsc-spinner {
+  display: block;
+}
+
+@keyframes vsc-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}

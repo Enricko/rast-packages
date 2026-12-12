@@ -564,6 +564,45 @@
         }
       ]
     },
+    "code-server": {
+      "name": "VS Code (code-server)",
+      "description": "Visual Studio Code in a RAST window: code-server's own release, run by RAST for each person in a sandbox with their home folder, signed in with their RAST session. Admins grant it per person, like Terminal; needs Docker. New code-server releases arrive as updates. Released by this repository's code-server workflow (apps/code-server).",
+      "homepage": "https://github.com/Enricko/rast-packages/tree/main/apps/code-server",
+      "license": "MIT AND AGPL-3.0-only",
+      "icon": "icons/code-server.svg",
+      "keepPatches": 2,
+      "githubAttestations": true,
+      "releaseRepos": [
+        "Enricko/rast-packages"
+      ],
+      "minRastVersion": "0.13.0",
+      "app": {
+        "id": "vscode",
+        "window": {
+          "entry": "ui/app.js",
+          "styles": [
+            "ui/app.css"
+          ],
+          "sdk": 1,
+          "singleton": true,
+          "defaultSize": {
+            "w": 1280,
+            "h": 800
+          },
+          "minSize": {
+            "w": 640,
+            "h": 420
+          }
+        }
+      },
+      "channels": [
+        {
+          "id": "stable",
+          "label": "VS Code",
+          "status": "stable"
+        }
+      ]
+    },
     "pdfcraft": {
       "name": "PdfCraft",
       "description": "Read, annotate and edit PDF documents. ArtCraft's PdfCraft (open source, Apache-2.0), its web version in a sandboxed window: it opens and saves files in your RAST files, and RAST AI can work in it. Packaged from upstream's signed release by this repository's craft-web workflow.",

@@ -1,0 +1,62 @@
+# VS Code (code-server)
+
+[code-server](https://github.com/coder/code-server) as an App Center package
+(`code-server`, desktop app id `vscode`): Visual Studio Code in a RAST
+window, working on the person's own RAST home folder.
+
+The package holds code-server's own Linux release, unmodified (verified
+against the SHA-256 GitHub keeps for it), and RAST's window for it (`ui/`).
+Its version is code-server's version, so App Center shows a new code-server
+release as an update of this package.
+
+## How RAST runs it
+
+RAST (0.13 and later) does the rest; nothing here is a server program of its
+own:
+
+- Each person gets their own code-server, started when they open the window,
+  in a sandbox container like their Terminal's: their home folder at
+  `/home/<name>`, their own user id, a read-only system, no capabilities and
+  RAST's limits. It is stopped after 30 minutes without an open window, when
+  the person is turned off or their role changes, and when the package is
+  removed or updated.
+- code-server listens on a Unix socket only, with its own password off; RAST
+  serves it at `/code/` to the signed-in person, with RAST's session and
+  RAST's own cookies never passed on.
+- Admins can install extensions from Open VSX (their code-server has a
+  network); everyone else's code-server has none (they can install a
+  `.vsix` file from their folder).
+- VS Code is not open to everyone: an admin grants it per person, like
+  Terminal. It needs Docker (App Center → Docker).
+
+## Files
+
+| Path | What |
+| --- | --- |
+| `upstream.json` | the code-server version this repository releases now |
+| `app.json` | the window, as the catalog lists it |
+| `ui/`, `ui-tests/` | the window, built with RAST's frontend at `rast-commit.txt` |
+| `package.py` | finds, downloads, verifies and smoke tests code-server's releases |
+
+```sh
+python3 -I package.py check
+python3 -I -m unittest discover -s . -p "test_*.py"
+scripts/build-ui.sh <RAST checkout> [out dir]   # → app.js + app.css
+GH_TOKEN=… python3 -I package.py fetch 4.150.0 linux-x86_64 /tmp/cs
+python3 -I package.py smoke /tmp/cs 4.150.0
+```
+
+## Updates
+
+The `code-server-upstream` workflow looks for a newer stable code-server
+release every hour. A newer one is downloaded, verified and smoke tested
+(started as RAST starts it, on a socket, and asked for VS Code's page); if it
+passes, it is set in `upstream.json` on main, released by the `code-server`
+workflow as `code-server-v<version>` (both targets, each smoke tested on its
+own architecture, with `SHA256SUMS` and build-provenance attestations), and
+the catalog workflow is started, so App Center offers the update.
+
+A version that fails is held (the run's summary says why) and tried again
+the next hour. Changes to the window alone ship with the next code-server
+version; to ship them sooner, run the `code-server` workflow by hand after
+deleting the current version's release.

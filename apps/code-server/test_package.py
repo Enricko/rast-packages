@@ -1,0 +1,103 @@
+"""Tests for package.py's pure parts: which upstream release counts, and
+which archive members may be unpacked. Run with
+`python3 -I -m unittest discover -s apps/code-server -p "test_*.py"`."""
+
+import io
+import importlib.util
+import tarfile
+import unittest
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("package", Path(__file__).with_name("package.py"))
+package = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(package)
+
+
+def release(tag, draft=False, prerelease=False, digest=True, arches=("amd64", "arm64")):
+    version = tag[1:]
+    return {
+        "tag_name": tag,
+        "draft": draft,
+        "prerelease": prerelease,
+        "assets": [
+            {
+                "name": f"code-server-{version}-linux-{arch}.tar.gz",
+                "digest": "sha256:" + "a" * 64 if digest else None,
+            }
+            for arch in arches
+        ],
+    }
+
+
+def archive(*members):
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w") as tar:
+        for name, kind, target in members:
+            info = tarfile.TarInfo(name)
+            info.type = kind
+            info.linkname = target
+            tar.addfile(info, io.BytesIO(b"") if kind == tarfile.REGTYPE else None)
+    data.seek(0)
+    return tarfile.open(fileobj=data)
+
+
+class StableRelease(unittest.TestCase):
+    def test_newest_stable_with_both_archives(self):
+        found = package.stable_release(
+            [
+                release("v4.151.0", prerelease=True),
+                release("v4.150.1", draft=True),
+                release("v4.150.0"),
+                release("v4.99.0"),
+                release("v4.149.0", arches=("amd64",)),
+            ]
+        )
+        self.assertEqual(found["version"], "4.150.0")
+
+    def test_versions_compare_as_numbers(self):
+        found = package.stable_release([release("v4.9.0"), release("v4.10.0")])
+        self.assertEqual(found["version"], "4.10.0")
+
+    def test_skips_odd_tags_and_missing_digests(self):
+        self.assertIsNone(
+            package.stable_release(
+                [release("v4.150.0-rc.1"), release("4.150.0"), release("v4.150.0", digest=False)]
+            )
+        )
+
+    def test_newer(self):
+        self.assertTrue(package.newer("4.150.1", "4.150.0"))
+        self.assertFalse(package.newer("4.150.0", "4.150.0"))
+        self.assertFalse(package.newer("4.99.0", "4.150.0"))
+        self.assertFalse(package.newer(None, "4.150.0"))
+
+    def test_upstream_json_pins_a_version(self):
+        package.version_key(package.pinned())
+
+
+class SafeMembers(unittest.TestCase):
+    top = "code-server-4.150.0-linux-amd64"
+
+    def test_accepts_files_folders_and_inner_links(self):
+        tar = archive(
+            (f"{self.top}/", tarfile.DIRTYPE, ""),
+            (f"{self.top}/bin/code-server", tarfile.REGTYPE, ""),
+            (f"{self.top}/lib/node", tarfile.SYMTYPE, "../node"),
+        )
+        self.assertEqual(len(package.safe_members(tar, self.top)), 3)
+
+    def test_refuses_paths_and_links_outside(self):
+        for member in [
+            ("other/file", tarfile.REGTYPE, ""),
+            (f"/{self.top}/file", tarfile.REGTYPE, ""),
+            (f"{self.top}/../file", tarfile.REGTYPE, ""),
+            (f"{self.top}/link", tarfile.SYMTYPE, "../../etc/passwd"),
+            (f"{self.top}/link", tarfile.SYMTYPE, "/etc/passwd"),
+            (f"{self.top}/dev", tarfile.CHRTYPE, ""),
+        ]:
+            with self.subTest(member=member[0]), self.assertRaises(ValueError):
+                package.safe_members(archive(member), self.top)
+
+
+if __name__ == "__main__":
+    unittest.main()

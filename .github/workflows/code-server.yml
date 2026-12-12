@@ -1,0 +1,209 @@
+name: VS Code (code-server)
+
+# VS Code's App Center package (`code-server`, app `vscode`), from
+# apps/code-server: code-server's own Linux release, unmodified, beside
+# RAST's window for it. On every change the window is checked, tested and
+# built, and package.py is tested.
+#
+# A release publishes `code-server-v<version>`, the version in
+# apps/code-server/upstream.json at the commit it runs on: for each target
+# code-server is downloaded from https://github.com/coder/code-server,
+# verified against GitHub's SHA-256 for it, smoke tested on a runner of that
+# architecture (started as RAST starts it, on a socket, and asked for VS
+# Code's page) and packed with the window; then SHA256SUMS and
+# build-provenance attestations. The catalog workflow finds these releases
+# (packages.code-server.releaseRepos), verifies them and lists them.
+#
+# Releases run when code-server-upstream calls this workflow (with the commit
+# `ref` that set a new version), when a tag `code-server-v<version>` is
+# pushed, or by hand; a version that is already released is left alone.
+
+on:
+  push:
+    branches: [main]
+    tags: ["code-server-v*"]
+    paths:
+      - "apps/code-server/**"
+      - "icons/code-server.svg"
+      - ".github/workflows/code-server.yml"
+  pull_request:
+    paths:
+      - "apps/code-server/**"
+      - "icons/code-server.svg"
+      - ".github/workflows/code-server.yml"
+  workflow_call:
+    inputs:
+      ref:
+        description: "The commit to release from (default: the caller's)"
+        required: false
+        type: string
+        default: ""
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: code-server-${{ github.ref }}-${{ inputs.ref }}
+  cancel-in-progress: false
+
+jobs:
+  window:
+    name: Window and checks
+    runs-on: ubuntu-24.04
+    outputs:
+      release: ${{ steps.what.outputs.release }}
+      version: ${{ steps.what.outputs.version }}
+      commit: ${{ steps.what.outputs.commit }}
+      rast_rev: ${{ steps.rast.outputs.rev }}
+    defaults:
+      run:
+        working-directory: apps/code-server
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - name: Package files
+        run: python3 -I package.py check
+      - name: package.py's tests
+        run: python3 -I -m unittest discover -s . -p "test_*.py" -v
+      - name: What to release
+        id: what
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          CALLED_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -I -c 'import json; print(json.load(open("upstream.json"))["version"])')
+          commit=$(git rev-parse HEAD)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          release=false
+          if [[ -n "$CALLED_REF" || "$EVENT" == "workflow_dispatch" ]]; then
+            release=true
+          elif [[ "$GITHUB_REF" == refs/tags/code-server-v* ]]; then
+            if [[ "${GITHUB_REF_NAME#code-server-v}" != "$version" ]]; then
+              echo "upstream.json says $version, the tag is $GITHUB_REF_NAME" >&2
+              exit 1
+            fi
+            release=true
+          fi
+          if [[ "$release" == true ]] && gh release view "code-server-v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "code-server-v$version is already released" | tee -a "$GITHUB_STEP_SUMMARY"
+            release=false
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+      - name: The pinned RAST commit
+        id: rast
+        run: |
+          set -euo pipefail
+          rev=$(tr -d '[:space:]' < rast-commit.txt)
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "rast-commit.txt names no commit" >&2; exit 1; }
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+      - name: RAST at the pinned commit
+        uses: actions/checkout@v5
+        with:
+          repository: Enricko/rast
+          ref: ${{ steps.rast.outputs.rev }}
+          path: rast-src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install RAST's frontend packages
+        working-directory: rast-src/frontend
+        run: npm ci --no-audit --no-fund
+      - name: Check, test and bundle the window
+        run: scripts/build-ui.sh ../../rast-src ui-build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: code-server-ui
+          path: apps/code-server/ui-build
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: Package ${{ matrix.target }}
+    needs: window
+    if: needs.window.outputs.release == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+          - target: linux-aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.window.outputs.commit }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: code-server-ui
+          path: pkg/code-server/ui
+      - name: Download and verify code-server
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I apps/code-server/package.py fetch "${{ needs.window.outputs.version }}" "${{ matrix.target }}" pkg/code-server
+      - name: Smoke test on ${{ matrix.target }}
+        run: python3 -I apps/code-server/package.py smoke pkg/code-server "${{ needs.window.outputs.version }}"
+      - name: Pack
+        run: |
+          set -euo pipefail
+          version="${{ needs.window.outputs.version }}"
+          test -s pkg/code-server/ui/app.js
+          test -s pkg/code-server/ui/app.css
+          cp LICENSE pkg/code-server/LICENSE
+          cp apps/code-server/THIRD-PARTY-NOTICES.md pkg/code-server/THIRD-PARTY-NOTICES.md
+          mkdir -p dist
+          archive="code-server-${version}-${{ matrix.target }}.tar.gz"
+          tar -C pkg --owner=0 --group=0 --numeric-owner --sort=name --mtime='2000-01-01 00:00Z' \
+            -czf "dist/$archive" code-server
+          tar -tzf "dist/$archive" | head -20
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: code-server-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish the release
+    needs: [window, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: code-server-linux-*
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum code-server-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 2
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/code-server-*.tar.gz
+            dist/SHA256SUMS
+      - name: Publish (not marked latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${{ needs.window.outputs.version }}"
+          notes="VS Code (code-server ${version}) for RAST's App Center (package code-server). code-server's own Linux release, unmodified, from https://github.com/coder/code-server/releases/tag/v${version} (verified against GitHub's SHA-256), with RAST's window built with RAST's frontend at ${{ needs.window.outputs.rast_rev }}. Installed and updated from App Center."
+          gh release create "code-server-v$version" dist/* --repo "$GITHUB_REPOSITORY" \
+            --target "${{ needs.window.outputs.commit }}" --title "VS Code (code-server ${version})" \
+            --notes "$notes" --latest=false
