@@ -564,6 +564,49 @@
         }
       ]
     },
+    "android-emulator": {
+      "name": "Android Emulator",
+      "description": "An Android phone in a RAST window for each administrator: install apps from File Station, run and debug them from VS Code with adb, and let RAST AI work in it. Needs Docker and an x86-64 server with hardware virtualization (KVM). Google's Android Emulator is downloaded from Google once you accept its licence (1.1 GB). Released by this repository's android-emulator workflow (apps/android-emulator).",
+      "homepage": "https://github.com/Enricko/rast-packages/tree/main/apps/android-emulator",
+      "license": "AGPL-3.0-only AND MIT AND BSD-3-Clause",
+      "icon": "icons/android-emulator.svg",
+      "keepPatches": 2,
+      "githubAttestations": true,
+      "releaseRepos": [
+        "Enricko/rast-packages"
+      ],
+      "minRastVersion": "0.13.1",
+      "app": {
+        "id": "android",
+        "window": {
+          "entry": "ui/app.js",
+          "styles": [
+            "ui/app.css"
+          ],
+          "sdk": 1,
+          "singleton": true,
+          "adminOnly": true,
+          "defaultSize": {
+            "w": 460,
+            "h": 860
+          },
+          "minSize": {
+            "w": 320,
+            "h": 480
+          },
+          "opens": [
+            ".apk"
+          ]
+        }
+      },
+      "channels": [
+        {
+          "id": "stable",
+          "label": "Android Emulator",
+          "status": "stable"
+        }
+      ]
+    },
     "code-server": {
       "name": "VS Code (code-server)",
       "description": "Visual Studio Code in a RAST window: code-server's own release, run by RAST for each person in a sandbox with their home folder, signed in with their RAST session. Ask RAST AI about a file or a selection, and RAST AI shows files in it. Admins grant it per person, like Terminal; needs Docker. New code-server releases arrive as updates. Released by this repository's code-server workflow (apps/code-server).",
