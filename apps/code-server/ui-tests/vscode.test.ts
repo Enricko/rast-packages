@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { readAsk, readPick } from "../src/apps/vscode/bridge";
 import { askText, editorUrl, folderOf, lineOf, placeOf, rastPath, targetOf, workspacePath, workspaceUrl } from "../src/apps/vscode/paths";
+import { decide, fit, MARKER, readMarker, writeMarker, type BrowserState, type Saved } from "../src/apps/vscode/state";
 
 test("the folder to open comes from the window's params", () => {
   assert.equal(placeOf(undefined), "/");
@@ -99,4 +100,62 @@ test("only well-formed requests open the file dialog", () => {
   assert.equal(readPick({ to: "window", type: "pick", id: "1", kind: "delete" }), null);
   assert.equal(readPick({ to: "window", type: "pick", kind: "folder" }), null);
   assert.deepEqual(readPick({ to: "window", type: "pick", id: "1", kind: "save", name: "a.txt", folder: 3, extra: 1 }), { id: "1", kind: "save", name: "a.txt" });
+});
+
+test("VS Code's browser state follows the account, not the browser", () => {
+  const state: BrowserState = { version: 1, databases: { "vscode-web-state-db-global": { a: "1" } }, local: {} };
+  const saved = (account: number, updatedAt: number | null, has = true): Saved => ({
+    account,
+    state: has ? state : null,
+    updatedAt,
+  });
+  // The first time with RAST keeping it: the browser's state becomes the account's.
+  assert.equal(decide(null, saved(1, null, false)), "keep");
+  // Saved from another browser or device, or this one holds another account's.
+  assert.equal(decide(null, saved(1, 5)), "restore");
+  assert.equal(decide({ account: 2, updatedAt: 9 }, saved(1, 5)), "restore");
+  assert.equal(decide({ account: 1, updatedAt: 4 }, saved(1, 5)), "restore");
+  // This browser's own, as new as RAST's.
+  assert.equal(decide({ account: 1, updatedAt: 5 }, saved(1, 5)), "keep");
+  // Another account's, and nothing saved for this one: VS Code starts clean.
+  assert.equal(decide({ account: 2, updatedAt: 9 }, saved(1, null, false)), "clear");
+  assert.equal(decide({ account: 1, updatedAt: 9 }, saved(1, null, false)), "keep");
+});
+
+test("the account's own databases stay when the state is too large", () => {
+  const big = (n: number): Record<string, string> => ({ k: "x".repeat(n) });
+  const state: BrowserState = {
+    version: 1,
+    databases: {
+      "vscode-web-state-db-global": big(100),
+      "vscode-web-state-db-global-shared": big(10),
+      "vscode-web-state-db--a": big(500),
+      "vscode-web-state-db--b": big(50),
+    },
+    local: { userDataProfiles: "[]" },
+  };
+  assert.deepEqual(fit(state, 10_000), state);
+  const kept = fit(state, 400);
+  assert.deepEqual(Object.keys(kept.databases).sort(), [
+    "vscode-web-state-db--b",
+    "vscode-web-state-db-global",
+    "vscode-web-state-db-global-shared",
+  ]);
+  assert.deepEqual(kept.local, state.local);
+});
+
+test("the browser remembers whose VS Code state it holds", () => {
+  const items = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => items.get(key) ?? null,
+    setItem: (key: string, value: string) => void items.set(key, value),
+    removeItem: (key: string) => void items.delete(key),
+  } as unknown as Storage;
+  assert.equal(readMarker(storage), null);
+  writeMarker(storage, { account: 3, updatedAt: 42 });
+  assert.deepEqual(readMarker(storage), { account: 3, updatedAt: 42 });
+  items.set(MARKER, "{not json");
+  assert.equal(readMarker(storage), null);
+  items.set(MARKER, JSON.stringify({ account: "3" }));
+  assert.equal(readMarker(storage), null);
 });
