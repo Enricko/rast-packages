@@ -156,6 +156,51 @@ class Screen(unittest.TestCase):
             phone.elements("ERROR: null root node")
 
 
+class Controls(unittest.TestCase):
+    def test_extended_controls_are_console_commands(self):
+        c = phone.console_commands
+        self.assertEqual(c({"what": "location", "latitude": -6.2, "longitude": 106.816666}), ["geo fix 106.816666 -6.200000 0"])
+        self.assertEqual(
+            c({"what": "battery", "level": 42, "charger": "none", "status": "discharging", "health": "good"}),
+            ["power capacity 42", "power ac off", "power status discharging", "power health good"],
+        )
+        self.assertEqual(
+            c({"what": "cellular", "network": "LTE", "signal": 2, "voice": "roaming"}),
+            ["network speed lte", "gsm signal-profile 2", "gsm voice roaming"],
+        )
+        self.assertEqual(c({"what": "call", "number": "+1 (555) 555-0100"}), ["gsm call +15555550100"])
+        self.assertEqual(c({"what": "sms", "number": "5550100", "text": "hi\nthere"}), ["sms send 5550100 hi there"])
+        self.assertEqual(c({"what": "fingerprint", "finger": 1}), ["finger touch 1"])
+
+    def test_nothing_typed_becomes_a_second_command(self):
+        c = phone.console_commands
+        for bad in (
+            {"what": "location", "latitude": 91, "longitude": 0},
+            {"what": "location", "latitude": "1; kill", "longitude": 0},
+            {"what": "battery", "level": True},
+            {"what": "battery", "status": "charging\r\nkill"},
+            {"what": "call", "number": "555\r\nkill"},
+            {"what": "call", "number": "555 kill"},
+            {"what": "sms", "number": "555", "text": ""},
+            {"what": "cellular", "network": "6g"},
+            {"what": "reboot"},
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                c(bad)
+
+    def test_the_battery_as_the_emulator_tells_it(self):
+        said = "AC: offline\nstatus: Not charging\nhealth: Over voltage\npresent: true\ncapacity: 57"
+        self.assertEqual(phone.battery_of(said), {"level": 57, "charger": "none", "status": "not-charging", "health": "overvoltage"})
+
+    def test_the_device_and_its_turns(self):
+        device = phone.device_of("hw.lcd.width=720\nhw.lcd.height=1600\nhw.ramSize=2048\navd.ini.displayname=RAST phone\n")
+        self.assertEqual((device["width"], device["height"], device["memory"], device["name"]), (720, 1600, 2048, "RAST phone"))
+        self.assertEqual(phone.device_of("")["density"], phone.DENSITY)
+        self.assertEqual([phone.turned(0, "left"), phone.turned(1, "left"), phone.turned(0, "right"), phone.turned(3, "left")], [1, 2, 3, 0])
+        import datetime
+        self.assertEqual(phone.screenshot_name(datetime.datetime(2026, 12, 13, 9, 5, 7)), "Screenshot_20261213_090507.png")
+
+
 class Package(unittest.TestCase):
     def test_googles_files_are_found(self):
         with tempfile.TemporaryDirectory() as root:

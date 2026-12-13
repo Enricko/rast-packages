@@ -21,6 +21,11 @@ export const COMMANDS: Command[] = [
   { id: "shell.run", label: "Run a command in the phone's shell (adb shell)", params: { command: "like dumpsys battery" } },
   { id: "phone.rotate", label: "Turn the phone (upright, or on its side)", params: {} },
   { id: "phone.restart", label: "Turn the phone off and on", params: {} },
+  { id: "phone.location", label: "Set the phone's GPS position", params: { latitude: "like -6.2088", longitude: "like 106.8456" } },
+  { id: "phone.battery", label: "Set the phone's battery", params: { level: "0 to 100", charger: "ac or none" } },
+  { id: "phone.network", label: "Set the phone's mobile network", params: { network: "full, lte, hsdpa, umts, edge, gprs or gsm", signal: "0 (none) to 4 (great)" } },
+  { id: "phone.call", label: "Call the phone from a number", params: { number: "like +16505551212" } },
+  { id: "phone.sms", label: "Send the phone a text message", params: { number: "like +16505551212", text: "the message" } },
 ];
 
 const PACKAGE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/;
@@ -81,6 +86,24 @@ export function createCommands(options: {
         return link().ask("rotate");
       case "phone.restart":
         return link().ask("restart");
+      case "phone.location":
+        return link().ask("control", { what: "location", latitude: number(params, "latitude"), longitude: number(params, "longitude") });
+      case "phone.battery":
+        return link().ask("control", {
+          what: "battery",
+          ...(typeof params.level === "number" ? { level: params.level } : {}),
+          ...(typeof params.charger === "string" ? { charger: params.charger } : {}),
+        });
+      case "phone.network":
+        return link().ask("control", {
+          what: "cellular",
+          ...(typeof params.network === "string" ? { network: params.network } : {}),
+          ...(typeof params.signal === "number" ? { signal: params.signal } : {}),
+        });
+      case "phone.call":
+        return link().ask("control", { what: "call", number: word(params, "number") });
+      case "phone.sms":
+        return link().ask("control", { what: "sms", number: word(params, "number"), text: word(params, "text") });
       default:
         throw new Error(`unknown command ${command}; engine.commands lists them`);
     }

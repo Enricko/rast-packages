@@ -3,64 +3,238 @@
   display: flex;
   height: 100%;
   overflow: hidden;
+  background: var(--surface-2, #f4f4f5);
 }
 
 .phone [hidden] {
-  display: none;
+  display: none !important;
 }
+
+/* ------------------------------------------------------------ the stage */
 
 .phone-stage {
   flex: 1;
   display: flex;
   align-items: stretch;
-  justify-content: center;
-  gap: 10px;
   min-width: 0;
-  padding: 12px;
+  gap: 6px;
+  padding: 8px 8px 8px 0;
 }
 
+.phone-port {
+  position: relative;
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* The phone, centred while it fits; the part of it that does not fit (a
+   zoom) scrolls. */
 .phone-view {
   flex: 1;
-  display: grid;
-  place-items: center;
+  display: flex;
   min-width: 0;
-  container-type: size;
+  min-height: 0;
+  overflow: hidden;
 }
 
-/* The whole phone, in its shape, as large as the window allows. */
+.phone-view.is-zoomed {
+  overflow: auto;
+}
+
+/* The phone's frame, as Android Studio draws a phone around the screen. */
+.phone-device {
+  --bezel: 16px;
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: auto;
+  box-sizing: border-box;
+  padding: var(--bezel);
+  border-radius: calc(var(--bezel) * 2.4);
+  background: linear-gradient(145deg, #2d2f33, #121315 60%, #1d1e21);
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 9%),
+    inset 0 0 0 calc(var(--bezel) * 0.18) #0b0b0c,
+    0 10px 30px rgb(0 0 0 / 28%),
+    0 2px 6px rgb(0 0 0 / 22%);
+  transition:
+    width 0.2s ease,
+    height 0.2s ease;
+}
+
+/* The power and volume keys on the frame's edge. */
+.phone-device::before,
+.phone-device::after {
+  content: "";
+  position: absolute;
+  right: calc(var(--bezel) * -0.22);
+  width: calc(var(--bezel) * 0.22);
+  border-radius: 0 3px 3px 0;
+  background: #2a2b2f;
+}
+
+.phone-device::before {
+  top: 18%;
+  height: 7%;
+}
+
+.phone-device::after {
+  top: 30%;
+  height: 13%;
+}
+
+.phone-device.is-side::before,
+.phone-device.is-side::after {
+  right: auto;
+  top: calc(var(--bezel) * -0.22);
+  width: auto;
+  height: calc(var(--bezel) * 0.22);
+  border-radius: 3px 3px 0 0;
+}
+
+.phone-device.is-side::before {
+  left: 18%;
+  width: 7%;
+}
+
+.phone-device.is-side::after {
+  left: 30%;
+  width: 13%;
+}
+
+.phone-camera {
+  position: absolute;
+  top: calc(var(--bezel) * 0.32);
+  left: 50%;
+  width: calc(var(--bezel) * 0.36);
+  height: calc(var(--bezel) * 0.36);
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 35%, #3a4a63, #07080a 70%);
+  transform: translateX(-50%);
+}
+
+.phone-device.is-side .phone-camera {
+  top: 50%;
+  left: calc(var(--bezel) * 0.32);
+  transform: translateY(-50%);
+}
+
 .phone-screen {
-  --shape: 0.45;
-  width: min(100cqw, 100cqh * var(--shape));
-  height: min(100cqh, 100cqw / var(--shape));
-  border-radius: 18px;
+  display: block;
+  flex: none;
+  border-radius: calc(var(--bezel) * 1.2);
   background: #000;
-  box-shadow: 0 0 0 1px var(--border, rgb(128 128 128 / 35%));
   outline: none;
   touch-action: none;
   user-select: none;
+  transition:
+    width 0.2s ease,
+    height 0.2s ease;
 }
 
 .phone-screen:focus-visible {
   box-shadow: 0 0 0 2px var(--accent, #3b82f6);
 }
 
-.phone-tools {
+/* A flash, as the screenshot is taken. */
+.phone-device.is-flash .phone-screen {
+  animation: phone-flash 0.35s ease-out;
+}
+
+@keyframes phone-flash {
+  from {
+    filter: brightness(2.4);
+  }
+}
+
+/* On the screen while Android starts. */
+.phone-note {
+  position: absolute;
+  inset: var(--bezel);
   display: flex;
   flex-direction: column;
+  align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 14px;
+  padding: 16px;
+  border-radius: calc(var(--bezel) * 1.2);
+  background: #000;
+  color: rgb(255 255 255 / 80%);
+  text-align: center;
+  pointer-events: none;
+}
+
+.phone-note p {
+  margin: 0;
+  max-width: 220px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.phone-note .phone-spinner {
+  border-color: rgb(255 255 255 / 70%);
+  border-right-color: transparent;
+}
+
+.phone-zoom-badge {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 72%);
+  color: #fff;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+/* --------------------------------------------------------- the toolbar */
+
+/* The emulator's side toolbar, as in Android Studio. */
+.phone-toolbar {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-self: center;
+  max-height: 100%;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border, rgb(128 128 128 / 30%));
+  border-radius: 12px;
+  background: var(--surface, #fff);
+  box-shadow: 0 4px 14px rgb(0 0 0 / 10%);
+  scrollbar-width: none;
+}
+
+.phone-tool-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.phone-tool-group + .phone-tool-group {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border, rgb(128 128 128 / 30%));
 }
 
 .phone-tool {
   display: grid;
   place-items: center;
-  width: 36px;
-  height: 36px;
+  flex: none;
+  width: 34px;
+  height: 34px;
   padding: 0;
   border: 0;
   border-radius: 8px;
   background: none;
-  color: var(--text-secondary, #666);
+  color: var(--text-dim, #555);
   cursor: pointer;
 }
 
@@ -69,16 +243,335 @@
   color: var(--text, inherit);
 }
 
-.phone-tool .icon {
-  width: 18px;
-  height: 18px;
+.phone-tool:active {
+  transform: scale(0.94);
 }
+
+.phone-tool:focus-visible {
+  outline: 2px solid var(--accent, #3b82f6);
+  outline-offset: -2px;
+}
+
+.phone-tool:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.phone-tool.is-on {
+  color: var(--accent, #3b82f6);
+}
+
+.phone-icon {
+  display: block;
+}
+
+/* ------------------------------------------------- the extended controls */
+
+.phone-x {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--surface, #fff);
+  container-type: inline-size;
+  animation: phone-x-in 0.16s ease-out;
+}
+
+@keyframes phone-x-in {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
+
+.phone-x-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 10px 10px 16px;
+  border-bottom: 1px solid var(--border, rgb(128 128 128 / 30%));
+}
+
+.phone-x-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.phone-x-close {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--text-dim, #555);
+  cursor: pointer;
+}
+
+.phone-x-close:hover {
+  background: var(--surface-hover, rgb(128 128 128 / 15%));
+  color: var(--text, inherit);
+}
+
+.phone-x-main {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.phone-x-nav {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 148px;
+  padding: 8px;
+  overflow-y: auto;
+  border-right: 1px solid var(--border, rgb(128 128 128 / 30%));
+  background: var(--surface-2, #f4f4f5);
+}
+
+.phone-x-tab {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--text-dim, #555);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.phone-x-tab:hover {
+  background: var(--surface-hover, rgb(128 128 128 / 15%));
+  color: var(--text, inherit);
+}
+
+.phone-x-tab.is-active {
+  background: var(--accent-soft, rgb(59 130 246 / 14%));
+  color: var(--accent-text, var(--accent, #2563eb));
+  font-weight: 600;
+}
+
+.phone-x-content {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-y: auto;
+}
+
+.phone-x-body {
+  flex: 1;
+}
+
+.phone-x-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+}
+
+.phone-x-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.phone-x-text,
+.phone-x-hint {
+  margin: 0;
+  color: var(--text-dim, #666);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.phone-x-hint {
+  font-size: 12px;
+}
+
+.phone-x-field {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.phone-x-label {
+  color: var(--text-dim, #666);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.phone-x-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.phone-x-row > .phone-x-field {
+  min-width: 130px;
+}
+
+.phone-x-select {
+  width: 100%;
+}
+
+.phone-x-message {
+  resize: vertical;
+  font: inherit;
+}
+
+.phone-x-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.phone-x-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.phone-x-chip {
+  padding: 5px 11px;
+  border: 1px solid var(--border, rgb(128 128 128 / 30%));
+  border-radius: 999px;
+  background: var(--surface, #fff);
+  color: var(--text, inherit);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.phone-x-chip:hover {
+  border-color: var(--accent, #3b82f6);
+  color: var(--accent-text, var(--accent, #2563eb));
+}
+
+.phone-x-slider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.phone-x-range {
+  flex: 1;
+  accent-color: var(--accent, #3b82f6);
+}
+
+.phone-x-value {
+  min-width: 42px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.phone-x-device {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--border, rgb(128 128 128 / 30%));
+  border-radius: 10px;
+}
+
+.phone-x-device-icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  background: var(--accent-soft, rgb(59 130 246 / 14%));
+  color: var(--accent, #3b82f6);
+}
+
+.phone-x-device-name {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.phone-x-device-name span {
+  color: var(--text-dim, #666);
+  font-size: 12px;
+}
+
+.phone-x-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 16px;
+  margin: 0;
+  font-size: 13px;
+}
+
+.phone-x-facts dt {
+  color: var(--text-dim, #666);
+}
+
+.phone-x-facts dd {
+  margin: 0;
+}
+
+.phone-x-keys kbd {
+  padding: 1px 6px;
+  border: 1px solid var(--border, rgb(128 128 128 / 30%));
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  font: inherit;
+  font-size: 12px;
+}
+
+.phone-x-status {
+  min-height: 18px;
+  margin: 0;
+  padding: 0 16px 14px;
+  color: var(--accent-text, var(--accent, #2563eb));
+  font-size: 12.5px;
+}
+
+/* A narrow window: the sections in a row of their own. */
+@container (max-width: 440px) {
+  .phone-x-main {
+    flex-direction: column;
+  }
+
+  .phone-x-nav {
+    flex-direction: row;
+    width: auto;
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-right: 0;
+    border-bottom: 1px solid var(--border, rgb(128 128 128 / 30%));
+    scrollbar-width: thin;
+  }
+
+  .phone-x-tab {
+    flex: none;
+    gap: 6px;
+    padding: 6px 10px;
+  }
+}
+
+/* ------------------------------------------------------------ the pages */
 
 .phone-page {
   flex: 1;
   display: flex;
   min-width: 0;
   overflow: auto;
+  background: var(--surface, #fff);
 }
 
 .phone-message,
@@ -105,7 +598,7 @@
 
 .phone-page p {
   margin: 0;
-  color: var(--text-secondary, #666);
+  color: var(--text-dim, #666);
   line-height: 1.5;
 }
 
@@ -147,7 +640,7 @@
 .phone-spinner {
   width: 22px;
   height: 22px;
-  border: 2px solid var(--text-secondary, #666);
+  border: 2px solid var(--text-dim, #666);
   border-right-color: transparent;
   border-radius: 50%;
   animation: phone-spin 0.8s linear infinite;
@@ -156,5 +649,14 @@
 @keyframes phone-spin {
   to {
     transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .phone-device,
+  .phone-screen,
+  .phone-x {
+    transition: none;
+    animation: none;
   }
 }
