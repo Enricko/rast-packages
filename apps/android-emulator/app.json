@@ -6,7 +6,7 @@
     "sdk": 1,
     "singleton": true,
     "adminOnly": true,
-    "defaultSize": { "w": 460, "h": 860 },
+    "defaultSize": { "w": 540, "h": 880 },
     "minSize": { "w": 320, "h": 480 },
     "opens": [".apk"]
   }

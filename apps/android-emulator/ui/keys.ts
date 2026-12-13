@@ -75,3 +75,76 @@ export function codecOf(unit: Uint8Array): string | null {
   }
   return null;
 }
+
+/** What the toolbar does, also from the keyboard. */
+export type Action =
+  | "power"
+  | "volumeup"
+  | "volumedown"
+  | "rotateLeft"
+  | "rotateRight"
+  | "screenshot"
+  | "back"
+  | "home"
+  | "overview"
+  | "menu"
+  | "zoomIn"
+  | "zoomOut"
+  | "fit"
+  | "controls";
+
+/**
+ * Android Studio's emulator shortcuts (Ctrl, or ⌘ on a Mac): Ctrl+P power,
+ * Ctrl+= and Ctrl+- volume, Ctrl+← and Ctrl+→ rotate, Ctrl+S screenshot,
+ * Ctrl+H home, Ctrl+Backspace back, Ctrl+O overview, Ctrl+M menu, Ctrl+Shift+A
+ * extended controls; RAST adds Ctrl+Shift+= / - / 0 to zoom. Copy, paste and
+ * the like stay the browser's.
+ */
+export function shortcut(event: { key: string; ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean; shiftKey?: boolean }): Action | null {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return null;
+  const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+  if (event.shiftKey) {
+    if (key === "a") return "controls";
+    if (key === "=" || key === "+") return "zoomIn";
+    if (key === "-" || key === "_") return "zoomOut";
+    if (key === "0" || key === ")") return "fit";
+    return null;
+  }
+  const actions: Record<string, Action> = {
+    p: "power",
+    "=": "volumeup",
+    "+": "volumeup",
+    "-": "volumedown",
+    ArrowLeft: "rotateLeft",
+    ArrowRight: "rotateRight",
+    s: "screenshot",
+    h: "home",
+    Backspace: "back",
+    o: "overview",
+    m: "menu",
+  };
+  return actions[key] ?? null;
+}
+
+/** The shortcut as a tooltip shows it. */
+export function shortcutLabel(action: Action, mac: boolean): string {
+  const mod = mac ? "⌘" : "Ctrl+";
+  const keys: Partial<Record<Action, string>> = {
+    power: "P",
+    volumeup: "=",
+    volumedown: "-",
+    rotateLeft: "←",
+    rotateRight: "→",
+    screenshot: "S",
+    home: "H",
+    back: "Backspace",
+    overview: "O",
+    menu: "M",
+    controls: mac ? "⇧A" : "Shift+A",
+    zoomIn: mac ? "⇧=" : "Shift+=",
+    zoomOut: mac ? "⇧-" : "Shift+-",
+    fit: mac ? "⇧0" : "Shift+0",
+  };
+  const key = keys[action];
+  return key ? `${mod}${key}` : "";
+}

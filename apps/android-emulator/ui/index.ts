@@ -3,13 +3,20 @@
 // takes the person's touches and keys to it, and answers RAST AI. The phone
 // belongs to the account, not to the window: every window of the account
 // shows the same one, and it goes on when they close.
+//
+// It looks and works like Android Studio's emulator window: the phone in its
+// frame, fitted to the window as it is resized or at a zoom; the side
+// toolbar (power, volume, rotate, screenshot, zoom, Back, Home, Overview);
+// the extended controls (`controls.ts`); and its keyboard shortcuts.
 
 import type { AppContext, AppInstance } from "../../core/app";
 import { h } from "../../core/dom";
-import { iconEl } from "../../core/icons";
 import { confirmDialog, errorMessage, pickFiles } from "../../core/ui";
 import { createCommands } from "./commands";
-import { phonePoint, typed } from "./keys";
+import { createControls } from "./controls";
+import { toolIcon } from "./icons";
+import { phonePoint, shortcut, shortcutLabel, typed, type Action } from "./keys";
+import { deviceLayout, zoomLabel, zoomStep, type Zoom } from "./layout";
 import { connectPhone, type PhoneLink, type PhoneState } from "./link";
 import { createScreen, showsVideo, type PhoneScreen } from "./screen";
 
@@ -28,6 +35,9 @@ interface Licence {
 const PREPARING_RETRY_MS = 5000;
 /** Letters typed quickly go together. */
 const TYPING_MS = 60;
+/** Holding the power button this long opens Android's power menu. */
+const LONG_PRESS_MS = 600;
+const MAC = /mac|iphone|ipad/i.test(`${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`);
 
 export function mountPhone(ctx: AppContext): AppInstance {
   let disposed = false;
@@ -46,28 +56,100 @@ export function mountPhone(ctx: AppContext): AppInstance {
   canvas.tabIndex = 0;
   canvas.setAttribute("role", "application");
   canvas.setAttribute("aria-label", "The phone's screen: click to touch, type to write");
-  const tool = (name: string, label: string, run: () => void): HTMLButtonElement => {
-    const button = h("button", { class: "phone-tool", type: "button", title: label }, iconEl(name, 18));
+  const note = h("div", { class: "phone-note", hidden: true });
+  const device = h("div", { class: "phone-device" }, h("div", { class: "phone-camera", ariaHidden: true }), canvas, note);
+  const badge = h("div", { class: "phone-zoom-badge", hidden: true, ariaLive: "polite" });
+  const view = h("div", { class: "phone-view" }, device);
+
+  // ---------------------------------------------------------- the toolbar
+
+  const buttons = new Map<Action | "install", HTMLButtonElement>();
+  const tool = (action: Action | "install", icon: string, label: string): HTMLButtonElement => {
+    const keys = action === "install" ? "" : shortcutLabel(action, MAC);
+    const button = h("button", { class: "phone-tool", type: "button", title: keys ? `${label} (${keys})` : label }, toolIcon(icon));
     button.setAttribute("aria-label", label);
-    button.addEventListener("click", () => {
-      run();
-      canvas.focus();
-    });
+    if (action !== "power") {
+      button.addEventListener("click", () => {
+        if (action === "install") void choose();
+        else run(action);
+        if (action !== "controls") canvas.focus({ preventScroll: true });
+      });
+    }
+    buttons.set(action, button);
     return button;
   };
-  const tools = h(
+  const group = (...items: HTMLElement[]): HTMLElement => h("div", { class: "phone-tool-group" }, ...items);
+  const power = tool("power", "power", "Power (hold for the power menu)");
+  let pressed = 0;
+  power.addEventListener("pointerdown", (event) => {
+    if (event.button === 0) pressed = Date.now();
+  });
+  power.addEventListener("click", () => {
+    const held = pressed > 0 && Date.now() - pressed >= LONG_PRESS_MS;
+    pressed = 0;
+    key("power", held);
+    canvas.focus({ preventScroll: true });
+  });
+  const toolbar = h(
     "div",
-    { class: "phone-tools" },
-    tool("plus", "Install an app (.apk)", () => void choose()),
-    tool("arrowUp", "Volume up", () => key("volumeup")),
-    tool("arrowDown", "Volume down", () => key("volumedown")),
-    tool("power", "Power button", () => key("power")),
-    tool("smartphone", "Turn the phone", () => void turn()),
-    tool("restart", "Restart the phone", () => void restart()),
+    { class: "phone-toolbar", role: "toolbar", ariaLabel: "The phone's controls" },
+    group(power, tool("volumeup", "volumeUp", "Volume up"), tool("volumedown", "volumeDown", "Volume down")),
+    group(tool("rotateLeft", "rotateLeft", "Rotate left"), tool("rotateRight", "rotateRight", "Rotate right")),
+    group(tool("screenshot", "camera", "Take a screenshot"), tool("zoomIn", "zoomIn", "Zoom in"), tool("zoomOut", "zoomOut", "Zoom out"), tool("fit", "fit", "Fit to window")),
+    group(tool("back", "back", "Back"), tool("home", "home", "Home"), tool("overview", "overview", "Overview")),
+    group(tool("install", "install", "Install an app (.apk)"), tool("controls", "more", "Extended controls")),
   );
-  const stage = h("div", { class: "phone-stage", hidden: true }, h("div", { class: "phone-view" }, canvas), tools);
+  const controls = createControls({
+    ask: (type, params) => (link ? link.ask(type, params) : Promise.reject(new Error("The phone is still starting."))),
+    failed: (error) => failed(error),
+    confirm: (title, message, confirmLabel, danger) => confirmDialog({ title, message, confirmLabel, danger, within: ctx.root }),
+    power: (what) => {
+      controls.close();
+      if (what === "off") void link?.ask("poweroff").catch(failed);
+      else if (what === "coldboot") void link?.ask("restart").catch(failed);
+      else void link?.ask("wipe").catch(failed);
+    },
+    closed: () => canvas.focus({ preventScroll: true }),
+    mac: MAC,
+  });
+  const stage = h("div", { class: "phone-stage", hidden: true }, h("div", { class: "phone-port" }, view, badge), toolbar);
   const page = h("div", { class: "phone-page" });
-  ctx.root.append(stage, page);
+  ctx.root.append(stage, controls.el, page);
+
+  // ------------------------------------------------------------ the size
+
+  let zoom: Zoom = "fit";
+  let frame = 0;
+  let badgeTimer = 0;
+  function relayout(): void {
+    frame = 0;
+    const layout = deviceLayout({ width: view.clientWidth, height: view.clientHeight }, state, zoom);
+    device.style.setProperty("--bezel", `${layout.bezel}px`);
+    device.style.width = `${layout.frame.width}px`;
+    device.style.height = `${layout.frame.height}px`;
+    canvas.style.width = `${layout.screen.width}px`;
+    canvas.style.height = `${layout.screen.height}px`;
+    device.classList.toggle("is-side", state.width > state.height);
+    view.classList.toggle("is-zoomed", zoom !== "fit");
+    const zoomIn = buttons.get("zoomIn");
+    if (zoomIn) zoomIn.title = `Zoom in (${shortcutLabel("zoomIn", MAC)}), now ${zoomLabel(zoom, layout.scale)}`;
+    (buttons.get("fit") as HTMLButtonElement).classList.toggle("is-on", zoom === "fit");
+  }
+  const later = (): void => {
+    if (!frame) frame = window.requestAnimationFrame(relayout);
+  };
+  const resized = new ResizeObserver(later);
+  resized.observe(view);
+  function zoomTo(next: Zoom): void {
+    zoom = next;
+    relayout();
+    badge.textContent = zoomLabel(zoom, deviceLayout({ width: view.clientWidth, height: view.clientHeight }, state, zoom).scale);
+    badge.hidden = false;
+    window.clearTimeout(badgeTimer);
+    badgeTimer = window.setTimeout(() => {
+      badge.hidden = true;
+    }, 1200);
+  }
 
   // ------------------------------------------------------------ the pages
 
@@ -134,15 +216,23 @@ export function mountPhone(ctx: AppContext): AppInstance {
     );
   }
 
+  function onFrame(text: string | null): void {
+    page.hidden = true;
+    stage.hidden = false;
+    note.hidden = text === null;
+    if (text !== null) note.replaceChildren(h("div", { class: "phone-spinner" }), h("p", {}, text));
+    later();
+  }
+
   function show(next: PhoneState): void {
     const before = state.state;
     state = next;
     screen?.on(next.state === "ready");
-    canvas.style.setProperty("--shape", String(next.width / next.height));
+    ctx.setTitle(next.state === "ready" ? "Android Emulator - RAST phone:5554" : "Android Emulator");
+    if (next.state !== "ready" && next.state !== "booting" && next.state !== "connecting" && next.state !== "starting") controls.close();
     switch (next.state) {
       case "ready":
-        page.hidden = true;
-        stage.hidden = false;
+        onFrame(null);
         if (before !== "ready") canvas.focus({ preventScroll: true });
         if (wanted) {
           const path = wanted;
@@ -162,8 +252,12 @@ export function mountPhone(ctx: AppContext): AppInstance {
       case "failed":
         say("The phone stopped", next.message ?? "Android did not start.", { action: ["Try again", () => void link?.ask("start").catch(failed)] });
         break;
+      case "booting":
+        onFrame("Android is starting. It takes about half a minute.");
+        break;
       default:
-        say("Starting your phone", "Android takes about half a minute to start.", { busy: true });
+        if (before === "ready" || before === "booting") onFrame("Connecting to the phone…");
+        else say("Starting your phone", "Android takes about half a minute to start.", { busy: true });
     }
   }
 
@@ -206,16 +300,62 @@ export function mountPhone(ctx: AppContext): AppInstance {
     });
   }
 
-  function key(name: string): void {
-    void link?.ask("key", { key: name }).catch(failed);
+  function key(name: string, long = false): void {
+    void link?.ask("key", long ? { key: name, long } : { key: name }).catch(failed);
   }
 
-  async function turn(): Promise<void> {
+  async function turn(direction: "left" | "right"): Promise<void> {
     try {
-      const now = await link?.ask<string>("rotate");
-      if (now?.startsWith("kept")) ctx.toast.info("This screen always stays upright. Apps that can turn are on their side now.");
+      const now = await link?.ask<string>("rotate", { direction });
+      if (now?.startsWith("kept")) ctx.toast.info("The app in front keeps the screen as it is. Apps that can turn follow the phone.");
     } catch (error) {
       failed(error);
+    }
+  }
+
+  async function snap(): Promise<void> {
+    const button = buttons.get("screenshot") as HTMLButtonElement;
+    button.disabled = true;
+    device.classList.remove("is-flash");
+    void device.offsetWidth;
+    device.classList.add("is-flash");
+    try {
+      const path = await (link as PhoneLink).ask<string>("snap");
+      ctx.toast.success(`Saved the screenshot in your files: ${path.replace(/^\//, "")}`);
+    } catch (error) {
+      failed(error);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function run(action: Action): void {
+    switch (action) {
+      case "power":
+        return key("power");
+      case "volumeup":
+      case "volumedown":
+      case "back":
+      case "home":
+      case "menu":
+        return key(action);
+      case "overview":
+        return key("recents");
+      case "rotateLeft":
+        return void turn("left");
+      case "rotateRight":
+        return void turn("right");
+      case "screenshot":
+        return void snap();
+      case "zoomIn":
+      case "zoomOut": {
+        const now = deviceLayout({ width: view.clientWidth, height: view.clientHeight }, state, zoom).scale;
+        return zoomTo(zoomStep(now, action === "zoomIn" ? 1 : -1));
+      }
+      case "fit":
+        return zoomTo("fit");
+      case "controls":
+        return controls.isOpen() ? controls.close() : controls.open();
     }
   }
 
@@ -232,16 +372,6 @@ export function mountPhone(ctx: AppContext): AppInstance {
   async function choose(): Promise<void> {
     const [file] = await pickFiles(ctx, { accept: ".apk", title: "Choose an app to install" });
     if (file && !disposed) await install(file.path);
-  }
-
-  async function restart(): Promise<void> {
-    const yes = await confirmDialog({
-      title: "Restart the phone?",
-      message: "Apps that run on it close. What they saved is kept.",
-      confirmLabel: "Restart",
-      within: ctx.root,
-    });
-    if (yes && !disposed) void link?.ask("restart").catch(failed);
   }
 
   // ------------------------------------------------------- touches and keys
@@ -323,6 +453,13 @@ export function mountPhone(ctx: AppContext): AppInstance {
     inOrder("text", { text });
   };
   canvas.addEventListener("keydown", (event) => {
+    const action = shortcut(event);
+    if (action) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat || action.startsWith("volume")) run(action);
+      return;
+    }
     const what = typed(event);
     if (!what) return;
     event.preventDefault();
@@ -357,6 +494,9 @@ export function mountPhone(ctx: AppContext): AppInstance {
   ctx.onRequest(createCommands({ link: () => link, state: () => state, person }));
   const dispose = (): void => {
     disposed = true;
+    resized.disconnect();
+    window.cancelAnimationFrame(frame);
+    window.clearTimeout(badgeTimer);
     window.clearTimeout(retry);
     window.clearTimeout(typing);
     link?.close();

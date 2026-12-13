@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { COMMANDS, createCommands } from "../src/apps/android/commands";
-import { codecOf, phoneKey, phonePoint, typed } from "../src/apps/android/keys";
+import { readPlace, SHORTCUTS } from "../src/apps/android/data";
+import { TOOL_ICONS } from "../src/apps/android/icons";
+import { codecOf, phoneKey, phonePoint, shortcut, shortcutLabel, typed } from "../src/apps/android/keys";
+import { deviceLayout, MARGIN, zoomLabel, zoomStep, ZOOMS } from "../src/apps/android/layout";
 import { linkUrl, type PhoneLink, type PhoneState } from "../src/apps/android/link";
 
 test("keys and letters of the person's keyboard", () => {
@@ -68,4 +71,52 @@ test("RAST AI looks, taps, types and runs commands", async () => {
 test("a phone that is not on says why", async () => {
   await assert.rejects(rig("licence").run("ui.screenshot", {}), /accepts Google's licence/);
   await assert.rejects(rig("booting").run("ui.text", { text: "a" }), /still starting/);
+});
+
+test("Android Studio's shortcuts, and the browser's own stay", () => {
+  assert.equal(shortcut({ key: "p", ctrlKey: true }), "power");
+  assert.equal(shortcut({ key: "P", metaKey: true }), "power");
+  assert.equal(shortcut({ key: "=", ctrlKey: true }), "volumeup");
+  assert.equal(shortcut({ key: "-", ctrlKey: true }), "volumedown");
+  assert.equal(shortcut({ key: "ArrowLeft", ctrlKey: true }), "rotateLeft");
+  assert.equal(shortcut({ key: "ArrowRight", ctrlKey: true }), "rotateRight");
+  assert.equal(shortcut({ key: "s", ctrlKey: true }), "screenshot");
+  assert.equal(shortcut({ key: "h", ctrlKey: true }), "home");
+  assert.equal(shortcut({ key: "Backspace", ctrlKey: true }), "back");
+  assert.equal(shortcut({ key: "o", ctrlKey: true }), "overview");
+  assert.equal(shortcut({ key: "A", ctrlKey: true, shiftKey: true }), "controls");
+  assert.equal(shortcut({ key: "+", ctrlKey: true, shiftKey: true }), "zoomIn");
+  for (const key of ["c", "v", "a", "x", "z"]) assert.equal(shortcut({ key, ctrlKey: true }), null, key);
+  assert.equal(shortcut({ key: "p" }), null);
+  assert.equal(shortcut({ key: "p", ctrlKey: true, altKey: true }), null);
+  assert.equal(shortcutLabel("power", false), "Ctrl+P");
+  assert.equal(shortcutLabel("controls", true), "⌘⇧A");
+  for (const [action] of SHORTCUTS) assert.ok(shortcutLabel(action, false), action);
+});
+
+test("the phone fits the window in its frame, and zooms", () => {
+  const phone = { width: 720, height: 1600 };
+  const fit = deviceLayout({ width: 400, height: 800 }, phone, "fit");
+  assert.ok(fit.frame.width <= 400 - 2 * MARGIN + 1 && fit.frame.height <= 800 - 2 * MARGIN + 1, JSON.stringify(fit));
+  assert.equal(fit.frame.width, fit.screen.width + 2 * fit.bezel);
+  assert.ok(Math.abs(fit.screen.width / fit.screen.height - 0.45) < 0.01);
+  const side = deviceLayout({ width: 900, height: 500 }, { width: 1600, height: 720 }, "fit");
+  assert.ok(side.screen.width > side.screen.height && side.frame.height <= 500 - 2 * MARGIN + 1);
+  const actual = deviceLayout({ width: 400, height: 800 }, phone, 1);
+  assert.deepEqual(actual.screen, { width: 720, height: 1600 });
+  assert.equal(zoomStep(0.4, 1), 0.5);
+  assert.equal(zoomStep(0.5, 1), 0.67);
+  assert.equal(zoomStep(0.5, -1), 0.33);
+  assert.equal(zoomStep(2, 1), ZOOMS[ZOOMS.length - 1]);
+  assert.equal(zoomStep(0.2, -1), ZOOMS[0]);
+  assert.equal(zoomLabel("fit", 0.456), "Fit (46%)");
+  assert.equal(zoomLabel(1.25, 1.25), "125%");
+});
+
+test("a place is a latitude and a longitude", () => {
+  assert.deepEqual(readPlace("-6.2088", " 106,8456"), { latitude: -6.2088, longitude: 106.8456 });
+  assert.equal(readPlace("91", "0"), null);
+  assert.equal(readPlace("", "0"), null);
+  assert.equal(readPlace("north", "0"), null);
+  assert.ok(TOOL_ICONS.includes("rotateLeft") && TOOL_ICONS.includes("camera"));
 });

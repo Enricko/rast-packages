@@ -16,6 +16,9 @@ account's window through to the socket it listens on:
   H.264 (Android's own `screenrecord`), one access unit per binary message
   (`/ws?video=0`: without the video, for a browser that cannot show it).
 * `GET /screenshot` is a PNG of the screen now.
+* The window's side toolbar and extended controls (location, cellular,
+  battery, phone calls and messages, fingerprint) speak to the emulator's
+  console, as Android Studio's do.
 * adb's server listens on `~/.android/rast-adb.sock`, which the person's VS
   Code sees as well: `adb`, Gradle and Flutter there find this phone.
 
@@ -24,6 +27,7 @@ Python's standard library only.
 
 import asyncio
 import base64
+import datetime
 import hashlib
 import json
 import os
@@ -62,6 +66,15 @@ KEYS = {
     "left": 21, "right": 22, "up": 19, "down": 20, "pageup": 92, "pagedown": 93,
     "end": 123, "movehome": 122, "menu": 82,
 }
+SCREENSHOTS = Path("Pictures") / "Android Emulator"
+# What the extended controls may set, as the emulator's console names it.
+NETWORK_SPEEDS = ("full", "lte", "evdo", "hsdpa", "umts", "edge", "gprs", "hscsd", "gsm")
+NETWORK_DELAYS = ("none", "umts", "edge", "gprs")
+REGISTRATIONS = ("home", "roaming", "searching", "denied", "unregistered", "off", "on")
+BATTERY_STATUS = ("charging", "discharging", "not-charging", "full", "unknown")
+BATTERY_HEALTH = ("good", "overheat", "dead", "overvoltage", "failure", "unknown")
+CHARGERS = {"ac": "on", "none": "off"}
+PHONE_NUMBER = re.compile(r"^\+?[0-9]{1,20}$")
 
 
 def log(*words):
@@ -375,6 +388,122 @@ def on_panel(x: float, y: float, rotation: int) -> tuple:
     return ((x, y), (WIDTH - 1 - y, x), (WIDTH - 1 - x, HEIGHT - 1 - y), (y, HEIGHT - 1 - x))[rotation]
 
 
+def number_in(message: dict, name: str, low: float, high: float) -> float:
+    value = message.get(name)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+        raise ValueError(f"give {name} as a number from {low:g} to {high:g}")
+    return value
+
+
+def one_of(message: dict, name: str, choices) -> str:
+    value = str(message.get(name, "")).lower()
+    if value not in choices:
+        raise ValueError(f"{name} is one of: {', '.join(choices)}")
+    return value
+
+
+def phone_number(message: dict) -> str:
+    number = re.sub(r"[\s()\-.]", "", str(message.get("number", "")))
+    if not PHONE_NUMBER.fullmatch(number):
+        raise ValueError("give a phone number of digits, like +15555550100")
+    return number
+
+
+def console_commands(message: dict) -> list:
+    """The emulator console's commands for one of the extended controls
+    (`what`), checked: nothing the person typed starts a second command."""
+    what = message.get("what")
+    if what == "location":
+        lat = number_in(message, "latitude", -90, 90)
+        lng = number_in(message, "longitude", -180, 180)
+        alt = number_in(message, "altitude", -1000, 10000) if message.get("altitude") is not None else 0
+        return [f"geo fix {lng:.6f} {lat:.6f} {alt:g}"]
+    if what == "battery":
+        commands = []
+        if message.get("level") is not None:
+            commands.append(f"power capacity {int(number_in(message, 'level', 0, 100))}")
+        if message.get("charger") is not None:
+            commands.append(f"power ac {CHARGERS[one_of(message, 'charger', CHARGERS)]}")
+        if message.get("status") is not None:
+            commands.append(f"power status {one_of(message, 'status', BATTERY_STATUS)}")
+        if message.get("health") is not None:
+            commands.append(f"power health {one_of(message, 'health', BATTERY_HEALTH)}")
+        return commands
+    if what == "cellular":
+        commands = []
+        if message.get("network") is not None:
+            commands.append(f"network speed {one_of(message, 'network', NETWORK_SPEEDS)}")
+        if message.get("delay") is not None:
+            commands.append(f"network delay {one_of(message, 'delay', NETWORK_DELAYS)}")
+        if message.get("signal") is not None:
+            commands.append(f"gsm signal-profile {int(number_in(message, 'signal', 0, 4))}")
+        if message.get("voice") is not None:
+            commands.append(f"gsm voice {one_of(message, 'voice', REGISTRATIONS)}")
+        if message.get("data") is not None:
+            commands.append(f"gsm data {one_of(message, 'data', REGISTRATIONS)}")
+        return commands
+    if what == "call":
+        return [f"gsm call {phone_number(message)}"]
+    if what == "hangup":
+        return [f"gsm cancel {phone_number(message)}"]
+    if what == "sms":
+        text = " ".join("".join(c for c in str(message.get("text", "")) if c.isprintable() or c.isspace()).split())
+        if not text or len(text) > 640:
+            raise ValueError("write a message of up to 640 letters")
+        return [f"sms send {phone_number(message)} {text}"]
+    if what == "fingerprint":
+        return [f"finger touch {int(number_in(message, 'finger', 1, 10))}"]
+    if what == "fingerprint-up":
+        return ["finger remove"]
+    raise ValueError(f"no control {what!r}")
+
+
+def battery_of(said: str) -> dict:
+    """`power display`'s answer as the window's battery controls show it."""
+    seen = {}
+    for line in said.splitlines():
+        key, _, value = line.partition(":")
+        seen[key.strip().lower()] = value.strip().lower()
+    battery = {}
+    if seen.get("capacity", "").isdigit():
+        battery["level"] = int(seen["capacity"])
+    if "ac" in seen:
+        battery["charger"] = "ac" if seen["ac"] == "online" else "none"
+    status = seen.get("status", "").replace(" ", "-")
+    if status in BATTERY_STATUS:
+        battery["status"] = status
+    health = seen.get("health", "").replace(" ", "")
+    for known in BATTERY_HEALTH:
+        if health.startswith(known.replace("-", "")):
+            battery["health"] = known
+    return battery
+
+
+def device_of(config: str) -> dict:
+    """The phone as the window's device panel shows it (its config.ini)."""
+    seen = dict(line.split("=", 1) for line in config.splitlines() if "=" in line)
+    number = lambda key, default: int(seen[key]) if seen.get(key, "").isdigit() else default  # noqa: E731
+    return {
+        "name": seen.get("avd.ini.displayname", "RAST phone"),
+        "android": "Android 14.0", "api": 34,
+        "abi": seen.get("abi.type", "x86_64"),
+        "width": number("hw.lcd.width", WIDTH), "height": number("hw.lcd.height", HEIGHT),
+        "density": number("hw.lcd.density", DENSITY),
+        "memory": number("hw.ramSize", 2048), "cores": number("hw.cpu.ncore", 4),
+        "storage": seen.get("disk.dataPartition.size", "6G"),
+        "serial": SERIAL,
+    }
+
+
+def screenshot_name(now: datetime.datetime) -> str:
+    return f"Screenshot_{now:%Y%m%d_%H%M%S}.png"
+
+
+def turned(rotation: int, direction: str) -> int:
+    """Android's rotation after the toolbar's Rotate left or right."""
+    return (rotation + (1 if direction == "left" else 3)) % 4
+
+
 class Phone:
     def __init__(self):
         self.config = json.loads((PACKAGE / "sdk.json").read_text())
@@ -388,7 +517,10 @@ class Phone:
         self.work = None
         self.watching = []
         self.rotation = 0
-        self.on_side = False
+        # The rotation the person chose (Android's, quarter turns); 0 lets
+        # apps turn the screen as they like.
+        self.locked = 0
+        self.asking_console = asyncio.Lock()
         self.refreshed = 0.0
         self.typing = asyncio.Lock()
         self.env = {
@@ -497,7 +629,7 @@ class Phone:
             raise OSError("This server offers no hardware virtualization (KVM) to the phone.")
         await self.off()
         started = time.monotonic()
-        self.rotation, self.on_side = 0, False
+        self.rotation, self.locked = 0, 0
         await self.set("booting")
         write_phone(AVDS)
         quiet = {"stdin": asyncio.subprocess.DEVNULL, "stdout": None, "stderr": None}
@@ -584,8 +716,8 @@ class Phone:
                     said = line.decode().strip()
                     # The emulator turns Android's auto-rotate on some time
                     # after the start, which drops the person's choice.
-                    if self.on_side and said.startswith("free"):
-                        await self.shell("wm user-rotation lock 1")
+                    if self.locked and said.startswith("free"):
+                        await self.shell(f"wm user-rotation lock {self.locked}")
                     turn = int(said.rsplit("_", 1)[-1] or 0) // 90 % 4
                     if turn != self.rotation and self.state["state"] == "ready":
                         self.rotation = turn
@@ -639,14 +771,85 @@ class Phone:
                     await process.wait()
         self.adb_server = None
 
-    async def open_console(self) -> None:
-        """The emulator's console: touches go this way, it is the quickest."""
+    async def console_connection(self) -> tuple:
         reader, writer = await asyncio.open_connection("127.0.0.1", CONSOLE)
         await asyncio.wait_for(reader.readuntil(b"OK\r\n"), 5)
         token = HOME / ".emulator_console_auth_token"
         if token.exists():
             writer.write(f"auth {token.read_text().strip()}\r\n".encode())
             await asyncio.wait_for(reader.readuntil(b"OK\r\n"), 5)
+        return reader, writer
+
+    async def ask_console(self, commands: list) -> str:
+        """Commands of the emulator's console, one connection of their own
+        (the touches' connection never waits for an answer)."""
+        if any("\r" in command or "\n" in command for command in commands):
+            raise ValueError("one line per command")
+        said = []
+        async with self.asking_console:
+            reader, writer = await self.console_connection()
+            try:
+                for command in commands:
+                    writer.write(f"{command}\r\n".encode())
+                    lines = []
+                    while True:
+                        line = (await asyncio.wait_for(reader.readline(), 10)).decode(errors="replace").strip()
+                        if not line and reader.at_eof():
+                            raise OSError("the emulator closed its console")
+                        if line == "OK":
+                            break
+                        if line.startswith("KO"):
+                            raise ValueError(line[2:].strip(" :") or f"the emulator refused {command.split()[0]}")
+                        lines.append(line)
+                    said.append("\n".join(lines))
+            finally:
+                writer.close()
+        return "\n".join(said)
+
+    async def control(self, message: dict) -> dict:
+        await self.ask_console(console_commands(message))
+        return await self.controls()
+
+    async def controls(self) -> dict:
+        """What the extended controls show now."""
+        return {"battery": battery_of(await self.ask_console(["power display"]))}
+
+    async def save_screenshot(self) -> str:
+        """A picture of the screen in the person's Pictures, as File Station
+        shows it."""
+        picture = await self.screenshot()
+        folder = HOME / SCREENSHOTS
+        folder.mkdir(parents=True, exist_ok=True)
+        file = folder / screenshot_name(datetime.datetime.now())
+        file.write_bytes(picture)
+        return f"/{file.relative_to(HOME)}"
+
+    def device(self) -> dict:
+        config = AVDS / f"{AVD}.avd" / "config.ini"
+        try:
+            text = config.read_text()
+        except OSError:
+            text = ""
+        return {**device_of(text), "state": self.state.get("state")}
+
+    async def power_off(self) -> None:
+        await self.off()
+        await self.set("off")
+
+    async def wipe(self) -> None:
+        """Wipe data, as Android Studio's Device Manager does: the phone
+        starts as new, with no apps or files of the person's in it."""
+        await self.off()
+        await self.set("booting")
+        folder = AVDS / f"{AVD}.avd"
+        if folder.is_dir() and not folder.is_symlink():
+            await asyncio.to_thread(shutil.rmtree, folder)
+        log("the phone's data was wiped in the window")
+        await self.boot()
+
+    async def open_console(self) -> None:
+        """The emulator's console: touches go this way, it is the quickest."""
+        reader, writer = await self.console_connection()
 
         async def drain():
             while await reader.read(4096):
@@ -667,12 +870,13 @@ class Phone:
             await asyncio.sleep(seconds / steps)
         self.touch(to_x, to_y, False)
 
-    async def key(self, name: str) -> None:
+    async def key(self, name: str, long=False) -> None:
+        """A key of the phone; `long`: held, as for the power menu."""
         code = KEYS.get(str(name).lower())
         if code is None:
             raise ValueError(f"no key {name!r}; keys: {', '.join(KEYS)}")
         async with self.typing:
-            await self.adb("shell", f"input keyevent {code}")
+            await self.adb("shell", f"input keyevent {'--longpress ' if long else ''}{code}")
 
     async def type(self, text: str) -> None:
         if not text.isascii():
@@ -722,13 +926,18 @@ class Phone:
             "elements": found,
         }
 
-    async def turn(self) -> str:
-        """Turn the phone on its side, or upright again."""
-        self.on_side = not self.on_side
-        await self.shell(f"wm user-rotation lock {int(self.on_side)}")
+    async def turn(self, direction=None) -> str:
+        """Turn the phone a quarter left or right (the toolbar), or on its
+        side and upright again (RAST AI)."""
+        if direction in ("left", "right"):
+            wanted = turned(self.rotation, direction)
+        else:
+            wanted = 0 if self.locked % 2 else 1
+        self.locked = wanted
+        await self.shell(f"wm user-rotation lock {wanted}")
         for _ in range(12):
-            if bool(self.rotation % 2) == self.on_side:
-                return "on its side" if self.on_side else "upright"
+            if self.rotation == wanted:
+                return "on its side" if wanted % 2 else "upright"
             await asyncio.sleep(0.2)
         return "kept by the app in front"
 
@@ -762,10 +971,18 @@ class Phone:
             return self.begin(self.start())
         if kind == "start":
             return self.begin(self.start())
+        if kind == "device":
+            return self.device()
+        if kind == "wipe":
+            if self.state["state"] in ("licence", "installing"):
+                raise OSError("The phone is not set up yet.")
+            return self.begin(self.wipe())
+        if kind == "poweroff":
+            return self.begin(self.power_off())
         if self.state["state"] != "ready":
             raise OSError("The phone is off or still starting.")
         if kind == "key":
-            return await self.key(message.get("key", ""))
+            return await self.key(message.get("key", ""), message.get("long") is True)
         if kind == "text":
             return await self.type(str(message.get("text", "")))
         if kind == "tap":
@@ -781,7 +998,13 @@ class Phone:
         if kind == "install":
             return await self.install_app(str(message.get("path", "")))
         if kind == "rotate":
-            return await self.turn()
+            return await self.turn(message.get("direction"))
+        if kind == "control":
+            return await self.control(message)
+        if kind == "controls":
+            return await self.controls()
+        if kind == "snap":
+            return await self.save_screenshot()
         if kind == "refresh":
             return self.refresh()
         if kind == "screen":

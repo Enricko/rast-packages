@@ -9,6 +9,39 @@ It needs RAST 0.13.1, Docker (App Center → Docker), an x86-64 server with
 hardware virtualization (KVM, "VT-x" or "AMD-V" in the BIOS), about 12 GB of
 free space and 5 GB of memory while a phone is on.
 
+## The window
+
+It looks and works like the emulator in Android Studio:
+
+- **The phone** sits in a device frame that turns with the screen. It fits the
+  window as you resize it, or shows at a set zoom (20% to 200%) that you can
+  scroll around.
+- **The side toolbar** has power (hold it for the power menu), volume up and
+  down, rotate left and right, take a screenshot, zoom in, zoom out and fit,
+  back, home and overview, install an `.apk`, and the extended controls.
+  Screenshots go to `~/Pictures/Android Emulator` in the person's files.
+- **Extended controls** (the `⋯` button, or Ctrl+Shift+A):
+  - *Location*: a latitude and longitude, a few known places, or this
+    computer's own location (`geo fix`).
+  - *Cellular*: network type, delay, signal strength, voice and data
+    registration.
+  - *Battery*: charge level, charger, charging status and health.
+  - *Phone*: a call or an SMS to the phone from any number.
+  - *Fingerprint*: touch the sensor with one of ten fingers.
+  - *Device*: what the phone is (model, Android version, screen, memory,
+    storage), with cold boot, power off and wipe data.
+  - *Shortcuts*: the keyboard shortcuts.
+
+Keyboard shortcuts, with Ctrl (⌘ on a Mac): P power, = and - volume, ← and →
+rotate, S screenshot, H home, Backspace back, O overview, M menu;
+Ctrl+Shift+= / - / 0 zoom in, out and fit.
+
+The extended controls speak to the emulator's console (`127.0.0.1:5554`
+inside the container); `bin/rast-android` builds each command from checked
+values only. The camera is off in this phone, so it has no camera controls,
+and there is one phone per administrator, so the Device page has no list of
+virtual devices to create.
+
 ## Google's part
 
 The phone is Google's Android Emulator. The Android SDK licence does not allow
