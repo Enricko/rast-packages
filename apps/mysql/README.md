@@ -49,15 +49,18 @@ Changing root's password (in phpMyAdmin or with `ALTER USER`) makes
 
 ## The package
 
-`package.py build` downloads MySQL's own Linux build (8.4 LTS, "Linux -
-Generic", glibc 2.28, x86-64, minimal) from cdn.mysql.com and checks its
-signature with MySQL's release key, pinned in `mysql-release-key.asc`
-(fingerprint `BCA4 3417 C3B4 85DD 128E  C6D4 B7B3 B788 A8D3 785C`). It keeps
-the server, the client tools, their libraries and the server's messages, and
-adds the two libraries MySQL is linked with that Ubuntu 24.04 has under other
-names (`libaio.so.1`, `libnuma.so.1`, from Ubuntu's own packages).
-`package.py smoke` runs the laid out server as RAST does, for a made-up home
-folder.
+`package.py build` takes MySQL's own build for Ubuntu 24.04 (8.4 LTS) from
+MySQL's APT repository, repo.mysql.com: it checks the repository's index
+(`InRelease`) against MySQL's signature with the release key pinned in
+`mysql-release-key.asc` (fingerprint
+`BCA4 3417 C3B4 85DD 128E  C6D4 B7B3 B788 A8D3 785C`), and each `.deb`
+against the SHA-256 that signed index lists. It keeps the server, the usual
+client tools, MySQL's own libraries and plugins and the server's messages and
+character sets, and adds the libraries of the Ubuntu packages MySQL depends
+on (from Ubuntu's own signed archive), since RAST's containers do not have
+them all. The workflow runs `package.py smoke` in RAST's own container image
+(`src/sandbox` at the pinned RAST commit), as an account's user with the
+package mounted read-only, the way RAST runs it.
 
 `upstream.json` holds the MySQL version; the package's version is MySQL's,
 with `build` as a fourth number for a change to RAST's own part. A tag

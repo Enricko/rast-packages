@@ -88,44 +88,105 @@ class Handshake(unittest.TestCase):
             self.assertIsNone(program.handshake(path))
 
 
-class Archive(unittest.TestCase):
-    def archive(self, members):
-        data = io.BytesIO()
-        with tarfile.open(fileobj=data, mode="w") as tar:
-            for name, kind, link in members:
-                info = tarfile.TarInfo(name)
-                info.type = kind
-                info.linkname = link
-                tar.addfile(info, io.BytesIO(b""))
-        data.seek(0)
-        return tarfile.open(fileobj=data)
+class Repository(unittest.TestCase):
+    RELEASE = (
+        "Origin: MySQL\nSuite: noble\nMD5Sum:\n d41d8cd98f00b204e9800998ecf8427e 10 mysql-8.4-lts/binary-amd64/Packages\n"
+        "SHA256:\n " + "a" * 64 + " 1234 mysql-8.4-lts/binary-amd64/Packages\n "
+        + "b" * 64 + " 99 mysql-8.4-lts/binary-amd64/Packages.gz\n bad line\n"
+    )
+    PACKAGES = """Package: mysql-community-server-core
+Version: 8.4.12-1ubuntu24.04
+Architecture: amd64
+Filename: pool/mysql-8.4-lts/m/mysql-community/mysql-community-server-core_8.4.12-1ubuntu24.04_amd64.deb
+SHA256: 11
 
-    def test_only_the_server_tools_and_their_files_are_kept(self):
-        top = "mysql-8.4.13-linux-glibc2.28-x86_64-minimal"
-        with self.archive([
-            (top, tarfile.DIRTYPE, ""),
-            (f"{top}/bin/mysqld", tarfile.REGTYPE, ""),
-            (f"{top}/bin/mysql", tarfile.REGTYPE, ""),
-            (f"{top}/bin/mysql_config", tarfile.REGTYPE, ""),
-            (f"{top}/lib/private/libssl.so.3", tarfile.REGTYPE, ""),
-            (f"{top}/lib/private/libssl.so", tarfile.SYMTYPE, "libssl.so.3"),
-            (f"{top}/man/man1/mysql.1", tarfile.REGTYPE, ""),
-            (f"{top}/LICENSE", tarfile.REGTYPE, ""),
-        ]) as tar:
-            kept = [member.name.split("/", 1)[1] for member in package.safe_members(tar, top)]
-        self.assertEqual(kept, ["bin/mysqld", "bin/mysql", "lib/private/libssl.so.3", "lib/private/libssl.so", "LICENSE"])
+Package: mysql-community-server-core
+Version: 8.4.13-1ubuntu24.04
+Architecture: amd64
+Depends: libaio1t64 (>= 0.3.93), libc6 (>= 2.38), libnuma1 (>= 2.0.11), libssl3t64 (>= 3.0.0),
+ libstdc++6 (>= 13.1), mysql-common (>= 8.4.13-1ubuntu24.04), zlib1g | libz-ng
+Filename: pool/mysql-8.4-lts/m/mysql-community/mysql-community-server-core_8.4.13-1ubuntu24.04_amd64.deb
+SHA256: 22
 
-    def test_nothing_points_out_of_the_package(self):
-        top = "mysql-x"
-        for members in (
-            [("other/bin/mysqld", tarfile.REGTYPE, "")],
-            [(f"{top}/../../etc/passwd", tarfile.REGTYPE, "")],
-            [(f"{top}/lib/evil", tarfile.SYMTYPE, "/etc/shadow")],
-            [(f"{top}/lib/evil", tarfile.SYMTYPE, "../../../etc/shadow")],
-            [(f"{top}/lib/dev", tarfile.CHRTYPE, "")],
-        ):
-            with self.archive(members) as tar, self.assertRaises(SystemExit):
-                package.safe_members(tar, top)
+Package: mysql-community-client-core
+Version: 8.4.13-1ubuntu24.04
+Architecture: amd64
+SHA256: 33
+
+Package: mysql-community-client
+Version: 8.4.13-1ubuntu24.04
+Architecture: amd64
+
+Package: mysql-common
+Version: 8.4.13-1ubuntu24.04
+Architecture: all
+"""
+
+    def test_only_the_sha256_section_is_read(self):
+        hashes = package.release_hashes(self.RELEASE)
+        self.assertEqual(hashes["mysql-8.4-lts/binary-amd64/Packages"], ("a" * 64, 1234))
+        self.assertEqual(hashes["mysql-8.4-lts/binary-amd64/Packages.gz"], ("b" * 64, 99))
+        self.assertEqual(len(hashes), 2)
+
+    def test_the_pinned_version_is_taken(self):
+        picked = package.chosen(package.stanzas(self.PACKAGES), "8.4.13")
+        self.assertEqual(set(picked), set(package.MYSQL_PACKAGES))
+        self.assertEqual(picked["mysql-community-server-core"]["SHA256"], "22")
+        with self.assertRaises(SystemExit) as missing:
+            package.chosen(package.stanzas(self.PACKAGES), "8.4.14")
+        self.assertIn("8.4.13-1ubuntu24.04", str(missing.exception))
+        # 8.4.1 is not 8.4.13.
+        with self.assertRaises(SystemExit):
+            package.chosen(package.stanzas(self.PACKAGES), "8.4.1")
+
+    def test_libraries_mysql_depends_on_are_bundled_but_glibcs(self):
+        server = package.chosen(package.stanzas(self.PACKAGES), "8.4.13")["mysql-community-server-core"]
+        self.assertEqual(package.depends(server), {"libaio1t64", "libnuma1", "libssl3t64", "zlib1g"})
+
+    def test_a_file_must_match_its_signed_hash(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "x.deb"
+            path.write_bytes(b"mysql")
+            package.checked(path, package.sha256(path), 5)
+            for sha, size in ((package.sha256(path), 6), ("0" * 64, 5)):
+                with self.assertRaises(SystemExit):
+                    package.checked(path, sha, size)
+
+
+class Layout(unittest.TestCase):
+    def test_the_debs_files_are_laid_out_as_rast_mysql_runs_them(self):
+        with tempfile.TemporaryDirectory() as work:
+            root, out = Path(work) / "root", Path(work) / "out"
+            for path in [*(f"usr/bin/{p}" for p in package.KEPT_PROGRAMS if p != "mysqld"), "usr/sbin/mysqld",
+                         "usr/bin/mysql_config_editor", "usr/lib/mysql/plugin/component_x.so",
+                         "usr/lib/mysql/private/libprotobuf-lite.so.24", "usr/share/mysql-8.4/english/errmsg.sys",
+                         "usr/share/mysql-8.4/charsets/Index.xml", "usr/share/doc/mysql-community-server-core/copyright"]:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text("x")
+            package.lay_out_mysql(root, out)
+            self.assertTrue((out / "mysql/bin/mysqld").is_file())
+            self.assertFalse((out / "mysql/bin/mysql_config_editor").exists())
+            self.assertTrue((out / "mysql/lib/mysql/private/libprotobuf-lite.so.24").is_file())
+            self.assertTrue((out / "mysql/lib/mysql/plugin/component_x.so").is_file())
+            self.assertTrue((out / "mysql/share/english/errmsg.sys").is_file())
+            self.assertTrue((out / "mysql/share/charsets/Index.xml").is_file())
+            self.assertTrue((out / "licenses/mysql-copyright.txt").is_file())
+            # Where the server looks for them.
+            options = program.server_file()
+            self.assertIn(f"plugin-dir={program.MYSQL / 'lib/mysql/plugin'}", options)
+            self.assertIn(f"character-sets-dir={program.MYSQL / 'share/charsets'}", options)
+            self.assertIn(f"lc-messages-dir={program.MYSQL / 'share'}", options)
+
+    def test_a_link_out_of_the_package_is_refused(self):
+        with tempfile.TemporaryDirectory() as work:
+            root, out = Path(work) / "root", Path(work) / "out"
+            for path in [*(f"usr/bin/{p}" for p in package.KEPT_PROGRAMS), "usr/lib/mysql/plugin/a.so",
+                         "usr/share/mysql-8.4/english/errmsg.sys", "usr/share/mysql-8.4/charsets/Index.xml"]:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text("x")
+            os.symlink("/etc/shadow", root / "usr/lib/mysql/plugin/evil.so")
+            with self.assertRaises(SystemExit):
+                package.lay_out_mysql(root, out)
 
 
 class Signature(unittest.TestCase):
@@ -135,12 +196,12 @@ class Signature(unittest.TestCase):
             made = subprocess.run([*gpg, "--quick-gen-key", "someone@example.com", "ed25519", "sign", "1d"], capture_output=True)
             if made.returncode != 0:
                 self.skipTest("gpg cannot make a key here")
-            archive = Path(home) / "mysql.tar.xz"
-            archive.write_bytes(b"not mysql")
-            signature = Path(home) / "mysql.tar.xz.asc"
-            subprocess.run([*gpg, "--armor", "--detach-sign", "-o", str(signature), str(archive)], check=True, capture_output=True)
+            release = Path(home) / "Release"
+            release.write_text("Origin: MySQL\nSHA256:\n")
+            signed = Path(home) / "InRelease"
+            subprocess.run([*gpg, "--clearsign", "-o", str(signed), str(release)], check=True, capture_output=True)
             with self.assertRaises(SystemExit) as refused:
-                package.verify(archive, signature)
+                package.verified_release(signed)
             self.assertIn(package.KEY_FINGERPRINT, str(refused.exception))
 
     def test_the_pinned_key_is_mysqls(self):
@@ -158,7 +219,6 @@ class Versions(unittest.TestCase):
     def test_the_package_version_is_mysqls_with_rasts_build(self):
         self.assertRegex(package.package_version(), r"^8\.4\.\d+(\.\d+)?$")
         self.assertTrue(package.package_version().startswith(package.pinned()))
-        self.assertEqual(package.archive_name("8.4.13"), "mysql-8.4.13-linux-glibc2.28-x86_64-minimal.tar.xz")
 
 
 if __name__ == "__main__":

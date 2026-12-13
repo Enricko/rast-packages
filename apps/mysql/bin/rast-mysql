@@ -7,9 +7,9 @@ administrator's) while the account has MySQL switched on:
 
     rast-mysql serve <socket>
 
-* The server is MySQL's own Linux build (`mysql/` in this package). Its
-  databases, its log and its settings are in the account's home folder,
-  below `~/.local/share/rast-mysql/`:
+* The server is MySQL's own build for Ubuntu 24.04 (`mysql/` in this
+  package). Its databases, its log and its settings are in the account's
+  home folder, below `~/.local/share/rast-mysql/`:
 
       data/        the databases (MySQL's data directory)
       mysqld.sock  where the account's programs connect (no TCP port)
@@ -134,6 +134,8 @@ def server_file() -> str:
         # LOAD DATA INFILE and SELECT … INTO OUTFILE: this folder only.
         f"secure-file-priv={FILES}\n"
         f"lc-messages-dir={MYSQL / 'share'}\n"
+        f"character-sets-dir={MYSQL / 'share' / 'charsets'}\n"
+        f"plugin-dir={MYSQL / 'lib' / 'mysql' / 'plugin'}\n"
         # The account's programs connect through the socket only.
         "skip-networking=ON\n"
         "mysqlx=OFF\n"

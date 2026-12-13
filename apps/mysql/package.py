@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """MySQL for RAST's App Center (package `mysql`, app `mysql`).
 
-The package is MySQL's own Linux build ("Linux - Generic", glibc 2.28,
-x86-64, minimal) from cdn.mysql.com, checked against MySQL's signature with
-the release key pinned here (mysql-release-key.asc, fingerprint
-KEY_FINGERPRINT), laid out as `mysql/`. Beside it are RAST's program that runs
-it for one account (`bin/rast-mysql`), the two libraries the server is linked
-with that Ubuntu 24.04 does not bring by those names (`lib/`, Ubuntu's own,
-from its signed archive) and RAST's window (`ui/`, built by
-scripts/build-ui.sh). upstream.json holds the MySQL version this repository
-releases now: the package's version is MySQL's, with `build` (when above 0)
-as a fourth number for a change to RAST's own part.
+The package is MySQL's own build for Ubuntu 24.04, from MySQL's APT
+repository (repo.mysql.com): the repository's index is checked against
+MySQL's signature with the release key pinned here (mysql-release-key.asc,
+fingerprint KEY_FINGERPRINT), and each .deb against the SHA-256 that index
+lists. Their files are laid out as `mysql/` (bin/, lib/mysql/ and share/).
+Beside it are the libraries MySQL is linked with that Ubuntu 24.04 does not
+bring in RAST's containers (`lib/`, Ubuntu's own, from its signed archive),
+RAST's program that runs it for one account (`bin/rast-mysql`) and RAST's
+window (`ui/`, built by scripts/build-ui.sh). upstream.json holds the MySQL
+version this repository releases now: the package's version is MySQL's, with
+`build` (when above 0) as a fourth number for a change to RAST's own part.
 
     package.py check
         upstream.json and the package's files are well formed.
@@ -19,9 +20,9 @@ as a fourth number for a change to RAST's own part.
     package.py pinned
         Print the MySQL version it holds (8.4.13).
     package.py build <dir>
-        Download MySQL, verify its signature, and lay the package out in <dir>
-        (without ui/). Run on Ubuntu 24.04: the libraries come from its signed
-        archive (apt-get download).
+        Download MySQL, verify it, and lay the package out in <dir> (without
+        ui/). Run on Ubuntu 24.04: the libraries come from its signed archive
+        (apt-get download).
     package.py smoke <dir>
         Run the laid out package's server as RAST does, for a made-up home
         folder: it starts, answers on its socket, keeps a database across a
@@ -32,14 +33,16 @@ Run with `python3 -I`.
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
+import lzma
 import os
 import re
 import shutil
 import signal
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 import urllib.request
@@ -53,25 +56,23 @@ KEY_FILE = HERE / "mysql-release-key.asc"
 KEY_FINGERPRINT = "BCA43417C3B485DD128EC6D4B7B3B788A8D3785C"
 PROGRAM = "bin/rast-mysql"
 VERSION = re.compile(r"^8\.4\.(0|[1-9]\d*)$")
-# MySQL's own servers only.
-DOWNLOADS = (
-    "https://cdn.mysql.com/Downloads/MySQL-8.4/{name}",
-    "https://downloads.mysql.com/archives/get/p/23/file/{name}",
+# MySQL's APT repository for Ubuntu 24.04, and the packages taken from it.
+REPOSITORY = "https://repo.mysql.com/apt/ubuntu"
+SUITE = "noble"
+COMPONENT = "mysql-8.4-lts"
+ARCHITECTURE = "amd64"
+MYSQL_PACKAGES = (
+    "mysql-community-server-core",
+    "mysql-community-client-core",
+    "mysql-community-client",
+    "mysql-common",
 )
-SIGNATURES = (
-    "https://dev.mysql.com/downloads/gpg/?file={name}&p=23",
-    "https://downloads.mysql.com/archives/gpg/?file={name}&p=23",
-)
-# What of MySQL's build the package keeps: the server, the usual client
-# tools, their libraries and the server's messages and character sets.
+# What of their files the package keeps: the server, the usual client tools,
+# their own libraries and plugins, and the server's messages and character sets.
 KEPT_PROGRAMS = ("mysqld", "mysql", "mysqladmin", "mysqldump", "mysqlcheck", "mysqlimport", "mysqlshow", "mysqlbinlog")
-KEPT_TOP = ("bin", "lib", "share", "LICENSE", "README")
-# Ubuntu 24.04 packages, and the libraries taken from each as the name MySQL
-# asks for (Ubuntu 24.04 renamed libaio.so.1; its ABI on x86-64 is the same).
-LIBRARIES = {
-    "libaio1t64": [("libaio.so.1t64", "libaio.so.1")],
-    "libnuma1": [("libnuma.so.1", "libnuma.so.1")],
-}
+# Their dependencies that RAST's containers have already, or that are not
+# libraries.
+NOT_BUNDLED = re.compile(r"^(libc6|libgcc-s1|libstdc\+\+6|mysql-.*|debconf.*|adduser|perl.*|psmisc|passwd|lsb-base|init-system-helpers|libsystemd0)$")
 SMOKE_TIMEOUT = 180
 
 
@@ -94,127 +95,217 @@ def package_version() -> str:
     return f"{pinned()}.{build}" if build else pinned()
 
 
-def archive_name(version: str) -> str:
-    return f"mysql-{version}-linux-glibc2.28-x86_64-minimal.tar.xz"
+def get(url: str, dest: Path) -> None:
+    request = urllib.request.Request(url, headers={"User-Agent": "rast-packages"})
+    try:
+        with urllib.request.urlopen(request, timeout=300) as answer, dest.open("wb") as out:
+            if not answer.geturl().startswith(REPOSITORY + "/"):
+                fail(f"{url} sent elsewhere: {answer.geturl()}")
+            shutil.copyfileobj(answer, out)
+    except OSError as error:
+        fail(f"could not download {url}: {error}")
 
 
-def download(urls: tuple, name: str, dest: Path) -> None:
-    errors = []
-    for url in urls:
-        url = url.format(name=name)
-        request = urllib.request.Request(url, headers={"User-Agent": "rast-packages"})
-        try:
-            with urllib.request.urlopen(request, timeout=120) as answer, dest.open("wb") as out:
-                if not answer.geturl().startswith(("https://cdn.mysql.com/", "https://dev.mysql.com/", "https://downloads.mysql.com/")):
-                    raise OSError(f"sent elsewhere: {answer.geturl()}")
-                shutil.copyfileobj(answer, out)
-            if dest.stat().st_size > 0:
-                print(f"{name}: {url}")
-                return
-        except OSError as error:
-            errors.append(f"{url}: {error}")
-    fail(f"could not download {name}: {'; '.join(errors)}")
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for block in iter(lambda: file.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
-def verify(archive: Path, signature: Path) -> None:
-    """MySQL's signature with the pinned key, and no other."""
+def verified_release(signed: Path) -> str:
+    """The text of the repository's InRelease, if MySQL's key signed it."""
     with tempfile.TemporaryDirectory() as home:
         gpg = ["gpg", "--homedir", home, "--batch", "--no-tty"]
         subprocess.run([*gpg, "--import", str(KEY_FILE)], check=True, capture_output=True)
+        plain = Path(home) / "Release"
         out = subprocess.run(
-            [*gpg, "--status-fd", "1", "--verify", str(signature), str(archive)],
+            [*gpg, "--status-fd", "1", "--output", str(plain), "--decrypt", str(signed)],
             capture_output=True,
             text=True,
         )
-    signed = [
-        line.split()
-        for line in out.stdout.splitlines()
-        if line.startswith("[GNUPG:] VALIDSIG ")
-    ]
-    # VALIDSIG <signing key> … <primary key>
-    if not any(KEY_FINGERPRINT in (fields[2], fields[-1]) for fields in signed):
-        fail(f"{archive.name} is not signed with MySQL's key {KEY_FINGERPRINT}:\n{out.stdout}{out.stderr}")
-    print(f"{archive.name}: signed with {KEY_FINGERPRINT}")
+        signed_by = [line.split() for line in out.stdout.splitlines() if line.startswith("[GNUPG:] VALIDSIG ")]
+        # VALIDSIG <signing key> … <primary key>
+        if out.returncode != 0 or not any(KEY_FINGERPRINT in (fields[2], fields[-1]) for fields in signed_by):
+            fail(f"{signed.name} is not signed with MySQL's key {KEY_FINGERPRINT}:\n{out.stdout}{out.stderr}")
+        print(f"{SUITE} InRelease: signed with {KEY_FINGERPRINT}")
+        return plain.read_text()
 
 
-def safe_members(archive: tarfile.TarFile, top: str) -> list[tarfile.TarInfo]:
-    """The members under `top/` that the package keeps, none pointing out."""
-    kept = []
-    for member in archive.getmembers():
-        parts = Path(member.name).parts
-        if not parts or parts[0] != top or ".." in parts or member.name.startswith("/"):
-            fail(f"unexpected member {member.name!r}")
-        if len(parts) == 1:
+def release_hashes(release: str) -> dict[str, tuple[str, int]]:
+    """The SHA256 section of a Release file: path -> (sha256, size)."""
+    hashes, inside = {}, False
+    for line in release.splitlines():
+        if not line.startswith(" "):
+            inside = line.strip() == "SHA256:"
             continue
-        if parts[1] not in KEPT_TOP:
-            continue
-        if parts[1] == "bin" and len(parts) > 2 and parts[2] not in KEPT_PROGRAMS:
-            continue
-        if not (member.isfile() or member.isdir() or member.issym()):
-            fail(f"unexpected member type {member.name!r}")
-        if member.issym():
-            target = Path(member.name).parent / member.linkname
-            if member.linkname.startswith("/") or ".." in Path(os.path.normpath(target)).parts:
-                fail(f"{member.name!r} points outside the archive")
-        kept.append(member)
-    return kept
+        if inside:
+            fields = line.split()
+            if len(fields) == 3 and re.fullmatch(r"[0-9a-f]{64}", fields[0]) and fields[1].isdigit():
+                hashes[fields[2]] = (fields[0], int(fields[1]))
+    return hashes
 
 
-def fetch(version: str, out: Path) -> None:
-    name = archive_name(version)
-    top = name[: -len(".tar.xz")]
+def stanzas(text: str) -> list[dict[str, str]]:
+    """A Packages file's paragraphs (continuation lines are kept)."""
+    found = []
+    for block in re.split(r"\n\s*\n", text.strip()):
+        fields, last = {}, None
+        for line in block.splitlines():
+            if line[:1] in (" ", "\t") and last:
+                fields[last] += "\n" + line.strip()
+            elif ":" in line:
+                last, value = line.split(":", 1)
+                fields[last] = value.strip()
+        if fields:
+            found.append(fields)
+    return found
+
+
+def chosen(packages: list[dict[str, str]], version: str) -> dict[str, dict[str, str]]:
+    """The MYSQL_PACKAGES of `version` (8.4.13 is 8.4.13-1ubuntu24.04)."""
+    picked = {}
+    for name in MYSQL_PACKAGES:
+        matches = [
+            stanza for stanza in packages
+            if stanza.get("Package") == name
+            and stanza.get("Architecture") in (ARCHITECTURE, "all")
+            and re.fullmatch(re.escape(version) + r"-\d+ubuntu24\.04", stanza.get("Version", ""))
+        ]
+        if not matches:
+            versions = sorted({s.get("Version", "") for s in packages if s.get("Package") == name})
+            fail(f"the repository has no {name} {version} (it has {', '.join(versions) or 'none'})")
+        picked[name] = matches[-1]
+    return picked
+
+
+def checked(path: Path, sha: str, size: int) -> None:
+    if path.stat().st_size != size or sha256(path) != sha:
+        fail(f"{path.name} does not match the SHA-256 the signed index lists")
+
+
+def depends(stanza: dict[str, str]) -> set[str]:
+    """The Ubuntu packages a .deb depends on (the first of each choice)."""
+    names = set()
+    for part in stanza.get("Depends", "").replace("\n", " ").split(","):
+        name = part.split("|")[0].strip().split(" ")[0].split(":")[0]
+        if name and not NOT_BUNDLED.match(name):
+            names.add(name)
+    return names
+
+
+def fetch(version: str, out: Path) -> set[str]:
+    """MySQL's .debs of `version`, laid out in out/mysql; returns what they depend on."""
     with tempfile.TemporaryDirectory() as work:
         work = Path(work)
-        archive, signature = work / name, work / f"{name}.asc"
-        download(DOWNLOADS, name, archive)
-        download(SIGNATURES, name, signature)
-        verify(archive, signature)
-        unpacked = work / "unpacked"
-        unpacked.mkdir()
-        with tarfile.open(archive) as tar:
-            tar.extractall(unpacked, members=safe_members(tar, top), filter="tar")
-        dest = out / "mysql"
-        if dest.exists():
-            shutil.rmtree(dest)
-        shutil.move(str(unpacked / top), dest)
-    for program in ("mysqld", "mysql"):
-        if not os.access(out / "mysql" / "bin" / program, os.X_OK):
-            fail(f"{name} holds no bin/{program}")
+        get(f"{REPOSITORY}/dists/{SUITE}/InRelease", work / "InRelease")
+        hashes = release_hashes(verified_release(work / "InRelease"))
+        index = f"{COMPONENT}/binary-{ARCHITECTURE}/Packages"
+        for suffix, opener in (("", open), (".gz", gzip.open), (".xz", lzma.open)):
+            if index + suffix in hashes:
+                break
+        else:
+            fail(f"the signed index lists no {index}")
+        sha, size = hashes[index + suffix]
+        packages_file = work / ("Packages" + suffix)
+        get(f"{REPOSITORY}/dists/{SUITE}/{index}{suffix}", packages_file)
+        checked(packages_file, sha, size)
+        with opener(packages_file, "rt", encoding="utf-8") as file:
+            picked = chosen(stanzas(file.read()), version)
+        root = work / "root"
+        needs: set[str] = set()
+        for name, stanza in picked.items():
+            filename = stanza["Filename"]
+            if ".." in filename.split("/") or filename.startswith("/"):
+                fail(f"{name}: unexpected file name {filename!r}")
+            deb = work / Path(filename).name
+            get(f"{REPOSITORY}/{filename}", deb)
+            checked(deb, stanza["SHA256"], int(stanza["Size"]))
+            subprocess.run(["dpkg-deb", "-x", str(deb), str(root)], check=True)
+            needs |= depends(stanza)
+            print(f"{deb.name}: SHA-256 as signed")
+        lay_out_mysql(root, out)
+    return needs
 
 
-def ubuntu_libraries(out: Path) -> None:
+def lay_out_mysql(root: Path, out: Path) -> None:
+    """The .debs' files as the package keeps them: mysql/bin, mysql/lib/mysql
+    (plugins and MySQL's own libraries) and mysql/share (messages, character
+    sets)."""
+    dest = out / "mysql"
+    if dest.exists():
+        shutil.rmtree(dest)
+    (dest / "bin").mkdir(parents=True)
+    for program in KEPT_PROGRAMS:
+        found = [p for p in (root / "usr/sbin" / program, root / "usr/bin" / program) if p.is_file()]
+        if not found:
+            fail(f"MySQL's packages hold no {program}")
+        shutil.copy2(found[0], dest / "bin" / program)
+    library = root / "usr/lib/mysql"
+    if not (library / "plugin").is_dir():
+        fail("MySQL's packages hold no usr/lib/mysql/plugin")
+    # $ORIGIN/../lib/mysql/private from bin/, as from usr/sbin and usr/bin.
+    shutil.copytree(library, dest / "lib" / "mysql", symlinks=True)
+    messages = next(iter(sorted(root.glob("usr/share/mysql*/english/errmsg.sys"))), None)
+    charsets = next(iter(sorted(root.glob("usr/share/mysql*/charsets/Index.xml"))), None)
+    if messages is None or charsets is None:
+        fail("MySQL's packages hold no messages (english/errmsg.sys) or character sets")
+    shutil.copytree(messages.parent.parent, dest / "share", symlinks=True)
+    if not (dest / "share" / "charsets").is_dir():
+        shutil.copytree(charsets.parent, dest / "share" / "charsets", symlinks=True)
+    for link in dest.rglob("*"):
+        if link.is_symlink():
+            target = os.path.normpath(link.parent / os.readlink(link))
+            if os.readlink(link).startswith("/") or not target.startswith(str(dest)):
+                fail(f"{link.relative_to(dest)} points outside the package")
+    docs = next(iter(sorted(root.glob("usr/share/doc/mysql-community-server-core"))), None)
+    (out / "licenses").mkdir(exist_ok=True)
+    for name in ("LICENSE", "copyright"):
+        source = docs / name if docs else None
+        if source and source.is_file():
+            shutil.copyfile(source, out / "licenses" / ("mysql.txt" if name == "LICENSE" else "mysql-copyright.txt"))
+    if not (out / "licenses" / "mysql.txt").exists() and not (out / "licenses" / "mysql-copyright.txt").exists():
+        fail("MySQL's packages hold no licence")
+
+
+def ubuntu_libraries(out: Path, needs: set[str]) -> None:
+    """The libraries of the Ubuntu packages MySQL depends on, from Ubuntu's archive."""
     (out / "lib").mkdir(exist_ok=True)
     (out / "licenses").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as work:
         os.chmod(work, 0o755)
         # apt checks each file against Ubuntu's signed lists.
-        subprocess.run(["apt-get", "download", *(f"{name}:amd64" for name in LIBRARIES)], cwd=work, check=True)
-        for name, libraries in LIBRARIES.items():
+        subprocess.run(["apt-get", "download", *(f"{name}:amd64" for name in sorted(needs))], cwd=work, check=True)
+        for name in sorted(needs):
             debs = list(Path(work).glob(f"{name}_*.deb"))
             if len(debs) != 1:
                 fail(f"apt-get downloaded {len(debs)} files for {name}")
             root = Path(work) / name
             subprocess.run(["dpkg-deb", "-x", str(debs[0]), str(root)], check=True)
-            for library, as_name in libraries:
-                found = next(iter(root.rglob(library)), None)
-                if found is None:
-                    fail(f"{name} holds no {library}")
-                shutil.copyfile(found.resolve(), out / "lib" / as_name)
-                os.chmod(out / "lib" / as_name, 0o644)
-            shutil.copyfile(root / "usr/share/doc" / name / "copyright", out / "licenses" / f"{name}.txt")
-            print(f"{debs[0].name}: {', '.join(as_name for _, as_name in libraries)}")
+            libraries = [path for path in root.rglob("*.so*") if path.is_file() and not path.is_symlink()]
+            for library in libraries:
+                shutil.copyfile(library, out / "lib" / library.name)
+                os.chmod(out / "lib" / library.name, 0o644)
+                # The names programs ask for (libfoo.so.1 -> libfoo.so.1.2.3).
+            for link in root.rglob("*.so*"):
+                if link.is_symlink() and (out / "lib" / Path(os.readlink(link)).name).exists() and not (out / "lib" / link.name).exists():
+                    os.symlink(Path(os.readlink(link)).name, out / "lib" / link.name)
+            copyright = root / "usr/share/doc" / name / "copyright"
+            if copyright.is_file():
+                shutil.copyfile(copyright, out / "licenses" / f"{name}.txt")
+            print(f"{debs[0].name}: {', '.join(sorted(l.name for l in libraries)) or 'no libraries'}")
 
 
 def build(out: Path) -> None:
     check()
     out.mkdir(parents=True, exist_ok=True)
-    fetch(pinned(), out)
-    ubuntu_libraries(out)
+    needs = fetch(pinned(), out)
+    ubuntu_libraries(out, needs)
     (out / "bin").mkdir(exist_ok=True)
     shutil.copyfile(HERE / PROGRAM, out / PROGRAM)
     os.chmod(out / PROGRAM, 0o755)
     (out / "VERSION").write_text(package_version() + "\n")
-    shutil.copyfile(out / "mysql" / "LICENSE", out / "licenses" / "mysql.txt")
     print(f"mysql {package_version()}: laid out in {out}")
 
 

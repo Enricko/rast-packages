@@ -2,8 +2,9 @@ name: MySQL
 
 # MySQL's App Center package (`mysql`, app `mysql`), from apps/mysql. On
 # every change its files, tests and window are checked, and the package is
-# built and checked whole: MySQL's own Linux build, verified against MySQL's
-# signature with the pinned release key, and run as RAST runs it.
+# built and checked whole: MySQL's own build for Ubuntu 24.04 from MySQL's APT
+# repository, verified through its index signed with the pinned release key,
+# and run in RAST's own container image as RAST runs it.
 #
 # A tag `mysql-v<version>` (the version from upstream.json) publishes the
 # release: the package for linux-x86_64, SHA256SUMS and build-provenance
@@ -77,7 +78,18 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           python3 -I package.py build ../../pkg/mysql
-          python3 -I package.py smoke ../../pkg/mysql
+      - name: Run it as RAST does
+        working-directory: .
+        run: |
+          set -euo pipefail
+          # RAST's own container image (src/sandbox), the package read-only at
+          # its mount, an account's uid.
+          docker build -q -t rast-shell rast-src/src/sandbox
+          chmod -R a+rX pkg/mysql apps/mysql
+          docker run --rm --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+            --read-only --tmpfs /tmp:exec --network none -e HOME=/tmp/home \
+            -v "$PWD/pkg/mysql:/opt/rast-mysql:ro" -v "$PWD/apps/mysql:/src:ro" \
+            rast-shell python3 -I /src/package.py smoke /opt/rast-mysql
       - name: Pack
         working-directory: .
         env:
@@ -126,4 +138,4 @@ jobs:
           set -euo pipefail
           gh release create "mysql-v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "MySQL ${VERSION}" --latest=false \
-            --notes "Each account's own MySQL server, run by RAST in a container of the account's (package mysql, for RAST's App Center). MySQL Community Server, from MySQL's own Linux build, verified against MySQL's signature."
+            --notes "Each account's own MySQL server, run by RAST in a container of the account's (package mysql, for RAST's App Center). MySQL Community Server, MySQL's own build for Ubuntu 24.04, verified against MySQL's signed APT repository."
