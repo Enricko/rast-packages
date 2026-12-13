@@ -1,0 +1,278 @@
+#!/usr/bin/python3 -I
+"""phpMyAdmin for one RAST account.
+
+RAST runs this in a container of the account's (its home folder, no
+capabilities, a read-only system, no network unless it is an
+administrator's) while the account has a phpMyAdmin window open, and passes
+`/phpmyadmin/` through to the socket it listens on:
+
+    rast-phpmyadmin serve <socket>
+
+* phpMyAdmin (`www/phpmyadmin/`) runs in PHP's own web server (`php/`, PHP
+  from Ubuntu 24.04 with the extensions phpMyAdmin needs), which listens on a
+  free port on the container's own loopback; `<socket>` is passed through to
+  it. The web server serves phpMyAdmin's pages, scripts, styles and pictures
+  and nothing else (`router.php`).
+* phpMyAdmin signs in to the account's own MySQL server (RAST's `mysql`
+  app) as its `root`, through the server's socket and with the password in
+  `~/.local/share/rast-mysql/client.cnf` (`config.inc.php`). RAST has signed
+  the person in already, so phpMyAdmin asks nothing.
+* phpMyAdmin's sessions, its secret and its temporary files are in
+  `~/.local/share/rast-phpmyadmin/`; the account's own phpMyAdmin settings
+  can go in `config.user.inc.php` there.
+
+Python's standard library only.
+"""
+
+import asyncio
+import os
+import secrets
+import shutil
+import signal
+import socket as sockets
+import stat
+import sys
+import time
+from pathlib import Path
+
+PACKAGE = Path(__file__).resolve().parent.parent
+PHP_DIR = PACKAGE / "php"
+PHP = PHP_DIR / "bin" / "php"
+EXTENSIONS = PHP_DIR / "extensions.txt"
+WWW = PACKAGE / "www"
+ROUTER = PACKAGE / "router.php"
+HOME = Path(os.environ.get("HOME", "/nonexistent"))
+STATE = HOME / ".local" / "share" / "rast-phpmyadmin"
+SESSIONS = STATE / "sessions"
+TMP = STATE / "tmp"
+SECRET = STATE / "secret"
+# Sessions older than this are removed at the start.
+SESSION_DAYS = 7
+READY_LIMIT = 20
+WORKERS = 4
+CHUNK = 1 << 16
+
+
+def log(*words) -> None:
+    print("rast-phpmyadmin:", *words, file=sys.stderr, flush=True)
+
+
+def version() -> str:
+    return (PACKAGE / "VERSION").read_text().strip()
+
+
+def private_folder(path: Path) -> None:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+def prepare() -> None:
+    """The account's phpMyAdmin folder, its secret and no stale files."""
+    for folder in (STATE, SESSIONS, TMP):
+        private_folder(folder)
+    if not SECRET.is_file() or len(SECRET.read_text().strip()) != 64:
+        descriptor = os.open(SECRET, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w") as file:
+            file.write(secrets.token_hex(32) + "\n")
+    os.chmod(SECRET, 0o600)
+    old = time.time() - SESSION_DAYS * 86400
+    for entry in SESSIONS.iterdir():
+        try:
+            if entry.is_file() and entry.stat().st_mtime < old:
+                entry.unlink()
+        except OSError:
+            pass
+    for entry in TMP.iterdir():
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            entry.unlink(missing_ok=True)
+
+
+def extensions() -> list:
+    """`-d` options that load the bundled extensions, in their order."""
+    options = [f"extension_dir={PHP_DIR / 'ext'}"]
+    for line in EXTENSIONS.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("zend:"):
+            options.append(f"zend_extension={PHP_DIR / 'ext' / line[5:]}.so")
+        else:
+            options.append(f"extension={line}")
+    return options
+
+
+def php_command(port: int) -> list:
+    settings = extensions() + [
+        "memory_limit=512M",
+        "max_execution_time=600",
+        "upload_max_filesize=256M",
+        "post_max_size=256M",
+        "max_input_vars=10000",
+        "display_errors=0",
+        "log_errors=1",
+        "error_log=",
+        "expose_php=0",
+        "session.save_path=" + str(SESSIONS),
+        "session.gc_maxlifetime=86400",
+        "session.cookie_httponly=1",
+        "session.cookie_samesite=Strict",
+        "session.use_strict_mode=1",
+        "sys_temp_dir=" + str(TMP),
+        "upload_tmp_dir=" + str(TMP),
+        "opcache.enable_cli=1",
+        "opcache.validate_timestamps=1",
+        "opcache.revalidate_freq=2",
+        "date.timezone=" + timezone(),
+        "variables_order=EGPCS",
+    ]
+    command = [str(PHP), "-n"]
+    for setting in settings:
+        command += ["-d", setting]
+    return command + ["-q", "-S", f"127.0.0.1:{port}", "-t", str(WWW), str(ROUTER)]
+
+
+def timezone() -> str:
+    """The account's time zone if TZ names one PHP knows, or UTC."""
+    zone = os.environ.get("TZ", "").lstrip(":")
+    if zone and all(part.replace("_", "").replace("-", "").replace("+", "").isalnum() for part in zone.split("/")):
+        return zone
+    return "UTC"
+
+
+def php_env() -> dict:
+    env = {
+        key: value for key, value in os.environ.items()
+        if key in ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ")
+    }
+    env["PATH"] = "/usr/bin:/bin"
+    env["LD_LIBRARY_PATH"] = str(PHP_DIR / "lib")
+    env["PHP_CLI_SERVER_WORKERS"] = str(WORKERS)
+    env["RAST_PHPMYADMIN_STATE"] = str(STATE)
+    return env
+
+
+def free_port() -> int:
+    with sockets.socket(sockets.AF_INET, sockets.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def signal_group(pid: int, signum: int) -> None:
+    """PHP's web server and its workers (their own process group)."""
+    try:
+        os.killpg(pid, signum)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+async def answers(port: int) -> bool:
+    try:
+        _, writer = await asyncio.open_connection("127.0.0.1", port)
+    except OSError:
+        return False
+    writer.close()
+    return True
+
+
+async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        while data := await reader.read(CHUNK):
+            writer.write(data)
+            await writer.drain()
+        if writer.can_write_eof():
+            writer.write_eof()
+    except (ConnectionError, OSError):
+        pass
+
+
+async def relay(port: int, client_reader, client_writer) -> None:
+    try:
+        server_reader, server_writer = await asyncio.open_connection("127.0.0.1", port)
+    except OSError:
+        client_writer.close()
+        return
+    try:
+        await asyncio.gather(pipe(client_reader, server_writer), pipe(server_reader, client_writer))
+    finally:
+        for writer in (client_writer, server_writer):
+            writer.close()
+
+
+async def php_messages(stream: asyncio.StreamReader) -> None:
+    """PHP's messages, without its workers' harmless "Failed to poll event"."""
+    while line := await stream.readline():
+        if b"Failed to poll event" not in line:
+            sys.stderr.buffer.write(line)
+            sys.stderr.flush()
+
+
+async def serve(socket: str) -> None:
+    prepare()
+    port = free_port()
+    php = await asyncio.create_subprocess_exec(
+        *php_command(port), env=php_env(), cwd=str(STATE),
+        stdin=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    messages = asyncio.ensure_future(php_messages(php.stderr))
+    loop = asyncio.get_running_loop()
+    stopping = asyncio.Event()
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(signum, stopping.set)
+
+    deadline = time.monotonic() + READY_LIMIT
+    while not await answers(port):
+        if php.returncode is not None:
+            sys.exit(f"rast-phpmyadmin: PHP stopped ({php.returncode})")
+        if stopping.is_set() or time.monotonic() > deadline:
+            signal_group(php.pid, signal.SIGKILL)
+            await php.wait()
+            sys.exit("rast-phpmyadmin: PHP did not start")
+        await asyncio.sleep(0.1)
+
+    path = Path(socket)
+    if path.is_socket():
+        path.unlink()
+    old = os.umask(0o177)
+    try:
+        server = await asyncio.start_unix_server(lambda r, w: relay(port, r, w), path=socket)
+    finally:
+        os.umask(old)
+    os.chmod(socket, stat.S_IRUSR | stat.S_IWUSR)
+    log("phpMyAdmin", version(), "is ready")
+
+    ended = asyncio.ensure_future(php.wait())
+    stop = asyncio.ensure_future(stopping.wait())
+    await asyncio.wait([ended, stop], return_when=asyncio.FIRST_COMPLETED)
+    server.close()
+    if php.returncode is None:
+        signal_group(php.pid, signal.SIGTERM)
+        try:
+            await asyncio.wait_for(php.wait(), 5)
+        except asyncio.TimeoutError:
+            signal_group(php.pid, signal.SIGKILL)
+            await php.wait()
+    # PHP's workers, if any outlived it.
+    signal_group(php.pid, signal.SIGKILL)
+    stop.cancel()
+    try:
+        await asyncio.wait_for(messages, 2)
+    except asyncio.TimeoutError:
+        messages.cancel()
+    if not stopping.is_set():
+        sys.exit(f"rast-phpmyadmin: PHP stopped ({php.returncode})")
+
+
+def main(argv: list) -> None:
+    if argv == ["--version"]:
+        print(version())
+    elif len(argv) == 2 and argv[0] == "serve":
+        asyncio.run(serve(argv[1]))
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

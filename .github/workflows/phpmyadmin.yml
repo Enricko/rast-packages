@@ -1,0 +1,143 @@
+name: phpMyAdmin
+
+# phpMyAdmin's App Center package (`phpmyadmin`, app `phpmyadmin`), from
+# apps/phpmyadmin. On every change its files, tests and window are checked,
+# and the package is built and checked whole, in an ubuntu:24.04 container
+# (its PHP is copied from Ubuntu's own packages): phpMyAdmin's release,
+# verified against phpMyAdmin's signature with the pinned release key, run as
+# RAST runs it against a MySQL server of the test's own.
+#
+# A tag `phpmyadmin-v<version>` (the version from upstream.json) publishes the
+# release: the package for linux-x86_64, SHA256SUMS and build-provenance
+# attestations. The catalog workflow finds it
+# (packages.phpmyadmin.releaseRepos), verifies it and lists it.
+
+on:
+  push:
+    branches: [main]
+    tags: ["phpmyadmin-v*"]
+    paths:
+      - "apps/phpmyadmin/**"
+      - "icons/phpmyadmin.svg"
+      - ".github/workflows/phpmyadmin.yml"
+  pull_request:
+    paths:
+      - "apps/phpmyadmin/**"
+      - "icons/phpmyadmin.svg"
+      - ".github/workflows/phpmyadmin.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phpmyadmin-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Check and build
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.what.outputs.version }}
+    defaults:
+      run:
+        working-directory: apps/phpmyadmin
+    steps:
+      - uses: actions/checkout@v5
+      - name: Package files and tests
+        run: |
+          set -euo pipefail
+          python3 -I package.py check
+          python3 -I -m unittest discover -s . -p "test_*.py" -v
+      - name: Version and RAST commit
+        id: what
+        run: |
+          set -euo pipefail
+          version=$(python3 -I package.py version)
+          if [[ "$GITHUB_REF" == refs/tags/* && "${GITHUB_REF_NAME#phpmyadmin-v}" != "$version" ]]; then
+            echo "VERSION says $version, the tag is $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "rev=$(tr -d '[:space:]' < rast-commit.txt)" >> "$GITHUB_OUTPUT"
+      - name: RAST at the pinned commit
+        uses: actions/checkout@v5
+        with:
+          repository: Enricko/rast
+          ref: ${{ steps.what.outputs.rev }}
+          path: rast-src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install RAST's frontend packages
+        working-directory: rast-src/frontend
+        run: npm ci --no-audit --no-fund
+      - name: Check, test and bundle the window
+        run: scripts/build-ui.sh ../../rast-src ../../pkg/phpmyadmin/ui
+      - name: Lay out and check the package
+        working-directory: .
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/work" -w /work/apps/phpmyadmin ubuntu:24.04 bash -c '
+            set -euo pipefail
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              ca-certificates gnupg python3 xz-utils \
+              php8.3-cli php8.3-mysql php8.3-mbstring php8.3-xml php8.3-zip php8.3-opcache \
+              mysql-server-core-8.0 mysql-client-core-8.0
+            python3 -I package.py build ../../pkg/phpmyadmin
+            chmod -R a+rX ../../pkg/phpmyadmin
+            # MySQL does not run as root.
+            useradd -m smoke
+            su smoke -s /bin/bash -c "python3 -I package.py smoke ../../pkg/phpmyadmin"
+            chown -R "$(stat -c %u:%g /work)" ../../pkg
+          '
+      - name: Pack
+        working-directory: .
+        env:
+          VERSION: ${{ steps.what.outputs.version }}
+        run: |
+          set -euo pipefail
+          cp LICENSE pkg/phpmyadmin/LICENSE
+          cp apps/phpmyadmin/THIRD-PARTY-NOTICES.md pkg/phpmyadmin/
+          mkdir -p dist
+          tar -C pkg --owner=0 --group=0 --numeric-owner --sort=name --mtime='2000-01-01 00:00Z' \
+            -czf "dist/phpmyadmin-${VERSION}-linux-x86_64.tar.gz" phpmyadmin
+          (cd dist && sha256sum phpmyadmin-*.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          tar -tzvf dist/phpmyadmin-*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phpmyadmin
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish the release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/phpmyadmin-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: phpmyadmin
+          path: dist
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/phpmyadmin-*.tar.gz
+            dist/SHA256SUMS
+      - name: Publish (not marked latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "phpmyadmin-v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "phpMyAdmin ${VERSION}" --latest=false \
+            --notes "phpMyAdmin for each account's own MySQL server, run by RAST in a container of the account's (package phpmyadmin, for RAST's App Center; it needs the mysql package). phpMyAdmin's own release, verified against phpMyAdmin's signature, with Ubuntu 24.04's PHP 8.3."
