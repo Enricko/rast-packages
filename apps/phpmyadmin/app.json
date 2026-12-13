@@ -1,0 +1,11 @@
+{
+  "id": "phpmyadmin",
+  "window": {
+    "entry": "ui/app.js",
+    "styles": ["ui/app.css"],
+    "sdk": 1,
+    "singleton": true,
+    "defaultSize": { "w": 1180, "h": 760 },
+    "minSize": { "w": 640, "h": 420 }
+  }
+}

@@ -1,0 +1,332 @@
+#!/usr/bin/python3 -I
+"""The MySQL server of one RAST account.
+
+RAST runs this in a container of the account's (its home folder, no
+capabilities, a read-only system, no network unless it is an
+administrator's) while the account has MySQL switched on:
+
+    rast-mysql serve <socket>
+
+* The server is MySQL's own build for Ubuntu 24.04 (`mysql/` in this
+  package). Its databases, its log and its settings are in the account's
+  home folder, below `~/.local/share/rast-mysql/`:
+
+      data/        the databases (MySQL's data directory)
+      mysqld.sock  where the account's programs connect (no TCP port)
+      client.cnf   [client] options: that socket, user root and its password
+      conf.d/      the account's own server options (*.cnf), read last
+      mysqld.log   the server's log
+
+* The first start creates the data directory, with one account, `root` at
+  `localhost`, whose password is made up then and kept in client.cnf
+  (readable by the account only). phpMyAdmin signs in with it, and so can the
+  account's programs in Terminal and VS Code:
+  `mysql --defaults-file=~/.local/share/rast-mysql/client.cnf`, or the socket
+  and the password from that file.
+* Once the server answers, `<socket>` answers too (RAST waits for it):
+  `GET /` is `{"version", "server", "socket"}`. When the server stops, so
+  does this program; asked to stop (SIGTERM), it stops the server cleanly.
+
+Python's standard library only.
+"""
+
+import asyncio
+import json
+import os
+import secrets
+import signal
+import socket as sockets
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PACKAGE = Path(__file__).resolve().parent.parent
+MYSQL = PACKAGE / "mysql"
+HOME = Path(os.environ.get("HOME", "/nonexistent"))
+BASE = HOME / ".local" / "share" / "rast-mysql"
+DATA = BASE / "data"
+SOCKET = BASE / "mysqld.sock"
+CLIENT = BASE / "client.cnf"
+SERVER = BASE / "server.cnf"
+CONF_D = BASE / "conf.d"
+LOG = BASE / "mysqld.log"
+TMP = BASE / "tmp"
+FILES = BASE / "files"
+PASSWORD_SET = BASE / ".root-password-set"
+INIT_FILE = BASE / "init.sql"
+# A log larger than this is moved to mysqld.log.1 at the next start.
+LOG_LIMIT = 16 << 20
+# What RAST gives a clean shutdown before it stops the container (25 s).
+SHUTDOWN = 22
+READY_LIMIT = 600
+
+
+class Failed(Exception):
+    """The server cannot start; the message says where to look."""
+
+
+def log(*words) -> None:
+    print(time.strftime("%Y-%m-%dT%H:%M:%S"), *words, file=sys.stderr, flush=True)
+
+
+def version() -> str:
+    return (PACKAGE / "VERSION").read_text().strip()
+
+
+def private_folder(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write `text` readable by the account only, replacing `path` at once."""
+    part = path.with_name(path.name + ".part")
+    part.unlink(missing_ok=True)
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as out:
+        out.write(text)
+    os.replace(part, path)
+
+
+def read_client() -> dict:
+    """client.cnf's [client] options."""
+    options, section = {}, None
+    try:
+        lines = CLIENT.read_text().splitlines()
+    except OSError:
+        return {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+        elif section == "client" and "=" in line:
+            name, value = line.split("=", 1)
+            options[name.strip()] = value.strip()
+    return options
+
+
+def client_file(password: str) -> str:
+    return (
+        "# The account's own MySQL server (RAST's MySQL app). Kept up to date by\n"
+        "# RAST: change root's password in phpMyAdmin and it stops working.\n"
+        "[client]\n"
+        f"socket={SOCKET}\n"
+        "user=root\n"
+        f"password={password}\n"
+    )
+
+
+def server_file() -> str:
+    """Options RAST sets each start; the account's own come after, from conf.d/."""
+    return (
+        "# Written by RAST's MySQL app at each start: put your own options in\n"
+        f"# {CONF_D}/*.cnf instead.\n"
+        "[mysqld]\n"
+        f"basedir={MYSQL}\n"
+        f"datadir={DATA}\n"
+        f"socket={SOCKET}\n"
+        f"pid-file={BASE / 'mysqld.pid'}\n"
+        f"log-error={LOG}\n"
+        f"tmpdir={TMP}\n"
+        # LOAD DATA INFILE and SELECT … INTO OUTFILE: this folder only.
+        f"secure-file-priv={FILES}\n"
+        f"lc-messages-dir={MYSQL / 'share'}\n"
+        f"character-sets-dir={MYSQL / 'share' / 'charsets'}\n"
+        f"plugin-dir={MYSQL / 'lib' / 'mysql' / 'plugin'}\n"
+        # The account's programs connect through the socket only.
+        "skip-networking=ON\n"
+        "mysqlx=OFF\n"
+        "skip-name-resolve=ON\n"
+        # A server for one person's projects: Performance Schema alone takes
+        # some hundreds of megabytes.
+        "performance-schema=OFF\n"
+        "innodb-buffer-pool-size=128M\n"
+        "max-connections=64\n"
+        "character-set-server=utf8mb4\n"
+        "collation-server=utf8mb4_0900_ai_ci\n"
+        f"!includedir {CONF_D}\n"
+    )
+
+
+def prepare() -> None:
+    for folder in (BASE, TMP, FILES, CONF_D):
+        private_folder(folder)
+    readme = CONF_D / "README"
+    if not readme.exists():
+        readme.write_text(
+            "Your own MySQL server options: files named *.cnf here, with a [mysqld]\n"
+            "section, are read after RAST's (server.cnf). Switch MySQL off and on in\n"
+            "its window to use them.\n"
+        )
+    for stale in TMP.iterdir():
+        if stale.is_file() or stale.is_symlink():
+            stale.unlink(missing_ok=True)
+    # This account's server runs here only: what a server that stopped hard
+    # left behind is stale.
+    for stale in (SOCKET, Path(str(SOCKET) + ".lock"), BASE / "mysqld.pid"):
+        stale.unlink(missing_ok=True)
+    try:
+        if LOG.stat().st_size > LOG_LIMIT:
+            os.replace(LOG, LOG.with_name(LOG.name + ".1"))
+    except FileNotFoundError:
+        pass
+    write_private(SERVER, server_file())
+
+
+def server_env() -> dict:
+    """The server finds the libraries this package brings (`lib/`)."""
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = ":".join(filter(None, (str(PACKAGE / "lib"), env.get("LD_LIBRARY_PATH"))))
+    return env
+
+
+def mysqld(*options: str) -> list:
+    return [str(MYSQL / "bin" / "mysqld"), f"--defaults-file={SERVER}", *options]
+
+
+def initialize() -> None:
+    """A data directory, once: root@localhost without a password until the
+    first start sets one (see `start`)."""
+    if DATA.exists() and any(DATA.iterdir()):
+        return
+    private_folder(DATA)
+    log("creating the data directory", DATA)
+    done = subprocess.run(mysqld("--initialize-insecure"), stdin=subprocess.DEVNULL, env=server_env())
+    if done.returncode != 0:
+        # A half made data directory would never start: the next try begins anew.
+        for path in sorted(DATA.rglob("*"), reverse=True):
+            if path.is_dir() and not path.is_symlink():
+                path.rmdir()
+            else:
+                path.unlink()
+        raise Failed(f"mysqld --initialize-insecure failed ({done.returncode}); see {LOG}")
+    PASSWORD_SET.unlink(missing_ok=True)
+
+
+def handshake(path: Path, timeout: float = 2.0) -> str | None:
+    """The server's version from its greeting on the socket, if it answers."""
+    try:
+        with sockets.socket(sockets.AF_UNIX, sockets.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(str(path))
+            data = conn.recv(256)
+    except OSError:
+        return None
+    # Packet header (4 bytes), protocol version 10, then the version text.
+    if len(data) < 6 or data[4] != 10:
+        return None
+    end = data.find(b"\0", 5)
+    return data[5:end].decode("ascii", "replace") if end > 5 else None
+
+
+class Program:
+    def __init__(self) -> None:
+        self.server = None
+        self.version = None
+
+    async def answer(self, reader, writer) -> None:
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
+            method, target, _ = head.decode("latin-1").split("\r\n", 1)[0].split(" ", 2)
+            if method == "GET" and target.split("?", 1)[0] == "/":
+                status = "200 OK"
+                body = json.dumps({"version": version(), "server": self.version, "socket": str(SOCKET)}).encode()
+            else:
+                status, body = "404 Not Found", b'{"error":"not here"}'
+            writer.write(
+                f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+                "Cache-Control: no-store\r\nConnection: close\r\n\r\n".encode() + body
+            )
+            await writer.drain()
+        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError):
+            pass
+        finally:
+            writer.close()
+
+    async def start(self) -> None:
+        prepare()
+        await asyncio.to_thread(initialize)
+        options = []
+        password = read_client().get("password")
+        if not PASSWORD_SET.exists() or not password:
+            # root gets its password as the server starts, before anyone
+            # can connect.
+            password = secrets.token_urlsafe(24)
+            write_private(INIT_FILE, f"ALTER USER 'root'@'localhost' IDENTIFIED BY '{password}';\n")
+            write_private(CLIENT, client_file(password))
+            options.append(f"--init-file={INIT_FILE}")
+        elif read_client().get("socket") != str(SOCKET):
+            write_private(CLIENT, client_file(password))
+        log("starting mysqld")
+        self.server = await asyncio.create_subprocess_exec(
+            *mysqld(*options), stdin=subprocess.DEVNULL, start_new_session=True, env=server_env()
+        )
+        began = time.monotonic()
+        while self.server.returncode is None and time.monotonic() - began < READY_LIMIT:
+            self.version = await asyncio.to_thread(handshake, SOCKET)
+            if self.version:
+                break
+            await asyncio.sleep(0.25)
+        if not self.version:
+            await self.stop()
+            raise Failed(f"mysqld did not start; see {LOG}")
+        if options:
+            INIT_FILE.unlink(missing_ok=True)
+            PASSWORD_SET.write_text("")
+        log("mysqld", self.version, "answers on", SOCKET)
+
+    async def stop(self) -> None:
+        if not self.server or self.server.returncode is not None:
+            return
+        self.server.send_signal(signal.SIGTERM)
+        try:
+            await asyncio.wait_for(self.server.wait(), SHUTDOWN)
+        except asyncio.TimeoutError:
+            log("mysqld did not stop in time; stopping it now")
+            self.server.kill()
+            await self.server.wait()
+
+
+async def serve(socket: str) -> None:
+    program = Program()
+    stop = asyncio.Event()
+    for name in (signal.SIGTERM, signal.SIGINT):
+        asyncio.get_running_loop().add_signal_handler(name, stop.set)
+    starting = asyncio.create_task(program.start())
+    await asyncio.wait([starting, asyncio.create_task(stop.wait())], return_when=asyncio.FIRST_COMPLETED)
+    if not starting.done():
+        starting.cancel()
+        await program.stop()
+        return
+    try:
+        starting.result()
+    except Failed as error:
+        raise SystemExit(str(error)) from None
+    Path(socket).unlink(missing_ok=True)
+    listener = await asyncio.start_unix_server(program.answer, socket)
+    os.chmod(socket, 0o600)
+    log("rast-mysql", version(), "listens")
+    ended = asyncio.create_task(program.server.wait())
+    await asyncio.wait([ended, asyncio.create_task(stop.wait())], return_when=asyncio.FIRST_COMPLETED)
+    listener.close()
+    Path(socket).unlink(missing_ok=True)
+    if ended.done():
+        raise SystemExit(f"mysqld stopped ({program.server.returncode}); see {LOG}")
+    await program.stop()
+    log("mysqld stopped")
+
+
+def main(argv: list) -> None:
+    if argv == ["--version"]:
+        print(version())
+    elif len(argv) == 2 and argv[0] == "serve":
+        asyncio.run(serve(argv[1]))
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

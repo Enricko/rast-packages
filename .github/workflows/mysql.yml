@@ -1,0 +1,141 @@
+name: MySQL
+
+# MySQL's App Center package (`mysql`, app `mysql`), from apps/mysql. On
+# every change its files, tests and window are checked, and the package is
+# built and checked whole: MySQL's own build for Ubuntu 24.04 from MySQL's APT
+# repository, verified through its index signed with the pinned release key,
+# and run in RAST's own container image as RAST runs it.
+#
+# A tag `mysql-v<version>` (the version from upstream.json) publishes the
+# release: the package for linux-x86_64, SHA256SUMS and build-provenance
+# attestations. The catalog workflow finds it (packages.mysql.releaseRepos),
+# verifies it and lists it.
+
+on:
+  push:
+    branches: [main]
+    tags: ["mysql-v*"]
+    paths:
+      - "apps/mysql/**"
+      - "icons/mysql.svg"
+      - ".github/workflows/mysql.yml"
+  pull_request:
+    paths:
+      - "apps/mysql/**"
+      - "icons/mysql.svg"
+      - ".github/workflows/mysql.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mysql-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Check and build
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.what.outputs.version }}
+    defaults:
+      run:
+        working-directory: apps/mysql
+    steps:
+      - uses: actions/checkout@v5
+      - name: Package files and tests
+        run: |
+          set -euo pipefail
+          python3 -I package.py check
+          python3 -I -m unittest discover -s . -p "test_*.py" -v
+      - name: Version and RAST commit
+        id: what
+        run: |
+          set -euo pipefail
+          version=$(python3 -I package.py version)
+          if [[ "$GITHUB_REF" == refs/tags/* && "${GITHUB_REF_NAME#mysql-v}" != "$version" ]]; then
+            echo "VERSION says $version, the tag is $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "rev=$(tr -d '[:space:]' < rast-commit.txt)" >> "$GITHUB_OUTPUT"
+      - name: RAST at the pinned commit
+        uses: actions/checkout@v5
+        with:
+          repository: Enricko/rast
+          ref: ${{ steps.what.outputs.rev }}
+          path: rast-src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install RAST's frontend packages
+        working-directory: rast-src/frontend
+        run: npm ci --no-audit --no-fund
+      - name: Check, test and bundle the window
+        run: scripts/build-ui.sh ../../rast-src ../../pkg/mysql/ui
+      - name: Lay out and check the package
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          python3 -I package.py build ../../pkg/mysql
+      - name: Run it as RAST does
+        working-directory: .
+        run: |
+          set -euo pipefail
+          # RAST's own container image (src/sandbox), the package read-only at
+          # its mount, an account's uid.
+          docker build -q -t rast-shell rast-src/src/sandbox
+          chmod -R a+rX pkg/mysql apps/mysql
+          docker run --rm --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+            --read-only --tmpfs /tmp:exec --network none -e HOME=/tmp/home \
+            -v "$PWD/pkg/mysql:/opt/rast-mysql:ro" -v "$PWD/apps/mysql:/src:ro" \
+            rast-shell python3 -I /src/package.py smoke /opt/rast-mysql
+      - name: Pack
+        working-directory: .
+        env:
+          VERSION: ${{ steps.what.outputs.version }}
+        run: |
+          set -euo pipefail
+          cp LICENSE pkg/mysql/LICENSE
+          cp apps/mysql/THIRD-PARTY-NOTICES.md pkg/mysql/
+          mkdir -p dist
+          tar -C pkg --owner=0 --group=0 --numeric-owner --sort=name --mtime='2000-01-01 00:00Z' \
+            -czf "dist/mysql-${VERSION}-linux-x86_64.tar.gz" mysql
+          (cd dist && sha256sum mysql-*.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          tar -tzvf dist/mysql-*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mysql
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish the release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/mysql-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mysql
+          path: dist
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/mysql-*.tar.gz
+            dist/SHA256SUMS
+      - name: Publish (not marked latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "mysql-v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "MySQL ${VERSION}" --latest=false \
+            --notes "Each account's own MySQL server, run by RAST in a container of the account's (package mysql, for RAST's App Center). MySQL Community Server, MySQL's own build for Ubuntu 24.04, verified against MySQL's signed APT repository."
