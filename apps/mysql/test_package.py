@@ -108,6 +108,11 @@ Depends: libaio1t64 (>= 0.3.93), libc6 (>= 2.38), libnuma1 (>= 2.0.11), libssl3t
 Filename: pool/mysql-8.4-lts/m/mysql-community/mysql-community-server-core_8.4.13-1ubuntu24.04_amd64.deb
 SHA256: 22
 
+Package: mysql-community-server-core
+Version: 8.4.13.1-1ubuntu24.04
+Architecture: amd64
+SHA256: 44
+
 Package: mysql-community-client-core
 Version: 8.4.13-1ubuntu24.04
 Architecture: amd64
@@ -135,6 +140,9 @@ Architecture: all
         with self.assertRaises(SystemExit) as missing:
             package.chosen(package.stanzas(self.PACKAGES), "8.4.14")
         self.assertIn("8.4.13-1ubuntu24.04", str(missing.exception))
+        # MySQL's rebuild 8.4.13.1 is its own version.
+        with self.assertRaises(SystemExit):
+            package.chosen(package.stanzas(self.PACKAGES), "8.4.13.1")
         # 8.4.1 is not 8.4.13.
         with self.assertRaises(SystemExit):
             package.chosen(package.stanzas(self.PACKAGES), "8.4.1")

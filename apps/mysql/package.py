@@ -55,7 +55,8 @@ KEY_FILE = HERE / "mysql-release-key.asc"
 # 8.4.7 and later with (https://dev.mysql.com/doc/refman/8.4/en/checking-gpg-signature.html).
 KEY_FINGERPRINT = "BCA43417C3B485DD128EC6D4B7B3B788A8D3785C"
 PROGRAM = "bin/rast-mysql"
-VERSION = re.compile(r"^8\.4\.(0|[1-9]\d*)$")
+# 8.4.13, or 8.4.13.1 for a rebuild MySQL publishes as its own release.
+VERSION = re.compile(r"^8\.4\.(0|[1-9]\d*)(\.[1-9]\d*)?$")
 # MySQL's APT repository for Ubuntu 24.04, and the packages taken from it.
 REPOSITORY = "https://repo.mysql.com/apt/ubuntu"
 SUITE = "noble"
@@ -92,6 +93,8 @@ def package_version() -> str:
     build = json.loads(UPSTREAM_FILE.read_text()).get("build", 0)
     if isinstance(build, bool) or not isinstance(build, int) or not 0 <= build < 1000:
         fail(f"upstream.json: not a build number: {build!r}")
+    if build and pinned().count(".") == 3:
+        fail("upstream.json: MySQL's version has four numbers already, so it takes no build")
     return f"{pinned()}.{build}" if build else pinned()
 
 
@@ -164,7 +167,8 @@ def stanzas(text: str) -> list[dict[str, str]]:
 
 
 def chosen(packages: list[dict[str, str]], version: str) -> dict[str, dict[str, str]]:
-    """The MYSQL_PACKAGES of `version` (8.4.13 is 8.4.13-1ubuntu24.04)."""
+    """The MYSQL_PACKAGES of `version` (8.4.13 is 8.4.13-1ubuntu24.04, 8.4.13.1
+    is 8.4.13.1-1ubuntu24.04)."""
     picked = {}
     for name in MYSQL_PACKAGES:
         matches = [
@@ -366,7 +370,8 @@ def smoke(root: Path) -> None:
         process = serve(root, home, sock)
         try:
             version = client(root, home, "SELECT VERSION()")
-            if not version.startswith(pinned()):
+            # The server says 8.4.13 for MySQL's rebuild 8.4.13.1 too.
+            if not version.startswith(".".join(pinned().split(".")[:3])):
                 fail(f"the server says it is {version!r}")
             client(root, home, "CREATE DATABASE shop; CREATE TABLE shop.t (id INT PRIMARY KEY); INSERT INTO shop.t VALUES (7)")
             for variable, wanted in (("skip_networking", "1"), ("performance_schema", "0")):
