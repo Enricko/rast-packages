@@ -1,16 +1,24 @@
 <?php
 /**
- * phpMyAdmin's settings in RAST (package `phpmyadmin`): the account's own
- * MySQL server (RAST's `mysql` app), signed in as its `root` with the
- * password RAST's MySQL keeps in the account's home folder, through the
- * server's socket there. RAST signs the account in; phpMyAdmin asks nothing.
+ * phpMyAdmin's settings in RAST (package `phpmyadmin`). RAST has signed the
+ * person in, so phpMyAdmin asks nothing. It opens one of two MySQL servers:
+ *
+ * 1. the account's own (RAST's `mysql` app), as its `root`, with the password
+ *    RAST's MySQL keeps in the account's home folder, through its socket there;
+ * 2. for administrators, the one the whole server uses (RAST 0.13.5): RAST
+ *    opens its socket in /run/mysqld, which only this container sees, and
+ *    sends the way in with each request.
+ *
+ * Each request knows the server it is for and no other: phpMyAdmin would turn
+ * to its default server for one it does not know, and show or change the
+ * wrong databases.
  */
 
 declare(strict_types=1);
 
 $home = getenv('HOME') ?: '/nonexistent';
 $mysql = $home . '/.local/share/rast-mysql';
-$state = getenv('RAST_PHPMYADMIN_STATE') ?: $home . '/.local/share/rast-phpmyadmin';
+$state = getenv('RAST_PHPMYADMIN_STATE') ?: '/nonexistent';
 
 /** client.cnf's [client] options (written by RAST's MySQL app). */
 $client = [];
@@ -33,13 +41,24 @@ $cfg['blowfish_secret'] = is_string($secret) && strlen(trim($secret)) === 64
     ? hex2bin(trim($secret))
     : random_bytes(32);
 
-$i = 1;
-$cfg['Servers'][$i]['verbose'] = 'Your MySQL';
+// The same variable as in phpMyAdmin's Config::selectServer().
+$i = ($_REQUEST['server'] ?? '') === '2' ? 2 : 1;
+if ($i === 1) {
+    $cfg['Servers'][$i]['verbose'] = 'Your MySQL';
+    $cfg['Servers'][$i]['socket'] = $client['socket'] ?? $mysql . '/mysqld.sock';
+    $cfg['Servers'][$i]['user'] = $client['user'] ?? 'root';
+    $cfg['Servers'][$i]['password'] = $client['password'] ?? '';
+} else {
+    // "<user>:<password>" from RAST, which drops a browser's header of this
+    // name. Closed, it sends none, and phpMyAdmin signs in to nothing.
+    $way_in = explode(':', (string) ($_SERVER['HTTP_X_RAST_SERVER_MYSQL'] ?? ''), 2);
+    $cfg['Servers'][$i]['verbose'] = "This server's MySQL";
+    $cfg['Servers'][$i]['socket'] = '/run/mysqld/mysqld.sock';
+    $cfg['Servers'][$i]['user'] = $way_in[0];
+    $cfg['Servers'][$i]['password'] = $way_in[1] ?? '';
+}
 $cfg['Servers'][$i]['auth_type'] = 'config';
 $cfg['Servers'][$i]['host'] = 'localhost';
-$cfg['Servers'][$i]['socket'] = $client['socket'] ?? $mysql . '/mysqld.sock';
-$cfg['Servers'][$i]['user'] = $client['user'] ?? 'root';
-$cfg['Servers'][$i]['password'] = $client['password'] ?? '';
 $cfg['Servers'][$i]['AllowNoPassword'] = false;
 $cfg['Servers'][$i]['compress'] = false;
 
@@ -65,8 +84,3 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
 $cfg['ZeroConf'] = true;
 $cfg['ExecTimeLimit'] = 600;
 $cfg['LoginCookieValidity'] = 86400;
-
-// The account's own settings, if it has any.
-if (is_file($state . '/config.user.inc.php')) {
-    include $state . '/config.user.inc.php';
-}
