@@ -66,6 +66,10 @@ package mounted read-only, the way RAST runs it.
 with `build` as a fourth number for a change to RAST's own part. A tag
 `mysql-v<version>` releases it (`.github/workflows/mysql.yml`).
 
+New MySQL releases come by themselves: `databases-upstream.yml` looks every
+hour, builds and runs a newer one, sets it in `upstream.json` on main,
+releases it and updates the catalog, so App Center offers the update.
+
 ```
 python3 -I package.py check
 python3 -I -m unittest discover -s . -p "test_*.py"

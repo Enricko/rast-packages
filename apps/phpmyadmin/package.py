@@ -22,6 +22,11 @@ phpMyAdmin needs the account's MySQL, which is RAST's `mysql` app.
         Print the package's version (5.2.3, or 5.2.3.1 for build 1).
     package.py pinned
         Print the phpMyAdmin version it holds (5.2.3).
+    package.py newest
+        Print the newest phpMyAdmin 5.2 when it is newer than the pinned one,
+        or nothing.
+    package.py set <version>
+        Pin that phpMyAdmin version in upstream.json.
     package.py build <dir>
         Download phpMyAdmin, verify its signature, and lay the package out in
         <dir> (without ui/). Run on Ubuntu 24.04 with the PHP_PACKAGES
@@ -61,6 +66,9 @@ KEY_FILE = HERE / "phpmyadmin-release-key.asc"
 KEY_FINGERPRINT = "3D06A59ECE730EB71B511C17CE752F178259BD92"
 PROGRAM = "bin/rast-phpmyadmin"
 VERSION = re.compile(r"^5\.2\.(0|[1-9]\d*)$")
+# What phpMyAdmin's own update check reads. It only says what to try: the
+# release itself is checked against its signature.
+VERSIONS = "https://www.phpmyadmin.net/home_page/version.json"
 DOWNLOAD = "https://files.phpmyadmin.net/phpMyAdmin/{version}/{name}"
 # Ubuntu 24.04's PHP and the extensions phpMyAdmin uses.
 PHP_PACKAGES = ("php8.3-cli", "php8.3-common", "php8.3-mysql", "php8.3-mbstring", "php8.3-xml", "php8.3-zip", "php8.3-opcache")
@@ -96,6 +104,38 @@ def package_version() -> str:
     if isinstance(build, bool) or not isinstance(build, int) or not 0 <= build < 1000:
         fail(f"upstream.json: not a build number: {build!r}")
     return f"{pinned()}.{build}" if build else pinned()
+
+
+def version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("."))
+
+
+def newest(listed: dict, current: str) -> str | None:
+    """The newest phpMyAdmin 5.2 listed, when it is newer than `current`."""
+    versions = [
+        entry["version"]
+        for entry in listed.get("releases", [])
+        if isinstance(entry, dict) and VERSION.match(str(entry.get("version", "")))
+    ]
+    best = max(versions, key=version_key, default=None)
+    return best if best and version_key(best) > version_key(current) else None
+
+
+def listed_versions() -> dict:
+    request = urllib.request.Request(VERSIONS, headers={"User-Agent": "rast-packages"})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as answer:
+            return json.loads(answer.read(1 << 20))
+    except (OSError, ValueError) as error:
+        fail(f"could not read {VERSIONS}: {error}")
+
+
+def pin(version: str) -> None:
+    if not VERSION.match(version):
+        fail(f"{version!r} is not a phpMyAdmin 5.2 version")
+    if version == pinned():
+        return  # with its build number
+    UPSTREAM_FILE.write_text(json.dumps({"version": version, "build": 0}, separators=(",", ":")) + "\n")
 
 
 def archive_name(version: str) -> str:
@@ -441,6 +481,10 @@ def main(argv: list[str]) -> None:
         print(package_version())
     elif command == "pinned" and not args:
         print(pinned())
+    elif command == "newest" and not args:
+        print(newest(listed_versions(), pinned()) or "")
+    elif command == "set" and len(args) == 1:
+        pin(args[0])
     elif command == "build" and len(args) == 1:
         build(Path(args[0]).resolve())
     elif command == "smoke" and len(args) == 1:

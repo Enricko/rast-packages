@@ -1,0 +1,92 @@
+name: MySQL and phpMyAdmin upstream releases
+
+# Looks for a newer MySQL 8.4 (MySQL's signed APT repository) and a newer
+# phpMyAdmin 5.2 every hour. A newer one is built, verified against its
+# publisher's signature and run as RAST runs it by the mysql and phpmyadmin
+# workflows. One that passes is set in upstream.json on main, released and
+# listed by the catalog workflow, so App Center offers it as an update. One
+# that fails is not released: App Center keeps the one before it, and the
+# next run tries again.
+
+on:
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: databases-upstream
+  cancel-in-progress: false
+
+jobs:
+  newest:
+    name: Newer upstream releases
+    runs-on: ubuntu-24.04
+    outputs:
+      mysql: ${{ steps.newest.outputs.mysql }}
+      phpmyadmin: ${{ steps.newest.outputs.phpmyadmin }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+      - name: Ask MySQL and phpMyAdmin
+        id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for app in mysql phpmyadmin; do
+            if ! version=$(python3 -I "apps/$app/package.py" newest); then
+              echo "::warning::could not ask for $app's newest version"
+              failed=1
+              continue
+            fi
+            released=$(python3 -I "apps/$app/package.py" version)
+            if [[ -z "$version" ]] && ! gh release view "$app-v$released" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              # Set on main, but its release did not finish.
+              version=$(python3 -I "apps/$app/package.py" pinned)
+            fi
+            echo "$app=$version" >> "$GITHUB_OUTPUT"
+            echo "$app $released: ${version:+releasing }${version:-up to date}" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$failed"
+
+  mysql:
+    name: MySQL
+    needs: newest
+    if: ${{ !cancelled() && needs.newest.outputs.mysql != '' }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/mysql.yml
+    with:
+      version: ${{ needs.newest.outputs.mysql }}
+
+  phpmyadmin:
+    name: phpMyAdmin
+    needs: newest
+    if: ${{ !cancelled() && needs.newest.outputs.phpmyadmin != '' }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/phpmyadmin.yml
+    with:
+      version: ${{ needs.newest.outputs.phpmyadmin }}
+
+  catalog:
+    name: Publish the catalog
+    needs: [mysql, phpmyadmin]
+    if: ${{ !cancelled() && (needs.mysql.result == 'success' || needs.phpmyadmin.result == 'success') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Run the catalog workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run catalog.yml -R "$GITHUB_REPOSITORY" --ref main

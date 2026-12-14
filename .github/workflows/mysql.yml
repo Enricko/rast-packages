@@ -24,12 +24,20 @@ on:
       - "apps/mysql/**"
       - "icons/mysql.svg"
       - ".github/workflows/mysql.yml"
+  # databases-upstream.yml calls it with a newer MySQL: it is built and run
+  # like any other, then set in upstream.json on main and released.
+  workflow_call:
+    inputs:
+      version:
+        description: "The MySQL version to release"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: mysql-${{ github.ref }}
+  group: mysql-${{ github.ref }}-${{ inputs.version }}
   cancel-in-progress: false
 
 jobs:
@@ -43,6 +51,11 @@ jobs:
         working-directory: apps/mysql
     steps:
       - uses: actions/checkout@v5
+      - name: The called version
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python3 -I package.py set "$VERSION"
       - name: Package files and tests
         run: |
           set -euo pipefail
@@ -113,13 +126,36 @@ jobs:
   release:
     name: Publish the release
     needs: package
-    if: startsWith(github.ref, 'refs/tags/mysql-v')
+    if: startsWith(github.ref, 'refs/tags/mysql-v') || inputs.version != ''
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.version != '' && 'main' || github.sha }}
+      - name: Set the version that passed on main
+        id: commit
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$VERSION" ]]; then
+            python3 -I apps/mysql/package.py set "$VERSION"
+            if ! git diff --quiet; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git commit -q -m "chore(mysql): MySQL $VERSION from upstream" apps/mysql/upstream.json
+              for attempt in 1 2 3; do
+                git push -q origin HEAD:main && break
+                [[ "$attempt" == 3 ]] && exit 1
+                git pull -q --rebase origin main
+              done
+            fi
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           name: mysql
@@ -134,8 +170,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.package.outputs.version }}
+          COMMIT: ${{ steps.commit.outputs.sha }}
         run: |
           set -euo pipefail
           gh release create "mysql-v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "MySQL ${VERSION}" --latest=false \
+            --target "$COMMIT" --title "MySQL ${VERSION}" --latest=false \
             --notes "Each account's own MySQL server, run by RAST in a container of the account's (package mysql, for RAST's App Center). MySQL Community Server, MySQL's own build for Ubuntu 24.04, verified against MySQL's signed APT repository."
