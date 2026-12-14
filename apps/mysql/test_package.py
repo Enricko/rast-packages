@@ -147,6 +147,33 @@ Architecture: all
         with self.assertRaises(SystemExit):
             package.chosen(package.stanzas(self.PACKAGES), "8.4.1")
 
+    def test_the_newest_version_has_all_its_packages(self):
+        listed = package.stanzas(self.PACKAGES)
+        # 8.4.13.1 has its server only, so far.
+        self.assertEqual(package.newest(listed, "8.4.12"), "8.4.13")
+        self.assertIsNone(package.newest(listed, "8.4.13"))
+        rest = [
+            {"Package": name, "Version": "8.4.13.1-1ubuntu24.04", "Architecture": "amd64"}
+            for name in package.MYSQL_PACKAGES
+        ]
+        self.assertEqual(package.newest(listed + rest, "8.4.13"), "8.4.13.1")
+        self.assertIsNone(package.newest([], "8.4.13"))
+
+    def test_a_version_is_pinned_without_its_build_number(self):
+        original = package.UPSTREAM_FILE
+        with tempfile.TemporaryDirectory() as work:
+            package.UPSTREAM_FILE = Path(work) / "upstream.json"
+            try:
+                package.UPSTREAM_FILE.write_text('{"version":"8.4.13","build":2}')
+                package.pin("8.4.13")
+                self.assertEqual(package.package_version(), "8.4.13.2")
+                package.pin("8.4.14")
+                self.assertEqual(package.package_version(), "8.4.14")
+                with self.assertRaises(SystemExit):
+                    package.pin("9.0.1; id")
+            finally:
+                package.UPSTREAM_FILE = original
+
     def test_libraries_mysql_depends_on_are_bundled_but_glibcs(self):
         server = package.chosen(package.stanzas(self.PACKAGES), "8.4.13")["mysql-community-server-core"]
         self.assertEqual(package.depends(server), {"libaio1t64", "libnuma1", "libssl3t64", "zlib1g"})

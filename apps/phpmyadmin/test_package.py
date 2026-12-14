@@ -163,6 +163,27 @@ class Release(unittest.TestCase):
         fingerprints = [line.split(":")[9] for line in out.stdout.splitlines() if line.startswith("fpr:")]
         self.assertEqual(fingerprints[0], package.KEY_FINGERPRINT)
 
+    def test_the_newest_5_2_is_found(self):
+        listed = {"releases": [{"version": v} for v in ("6.0.0", "5.2.10", "5.2.9", "4.9.11", "5.2.11-rc1")] + ["?"]}
+        self.assertEqual(package.newest(listed, "5.2.3"), "5.2.10")
+        self.assertIsNone(package.newest(listed, "5.2.10"))
+        self.assertIsNone(package.newest({}, "5.2.3"))
+
+    def test_a_version_is_pinned_without_its_build_number(self):
+        original = package.UPSTREAM_FILE
+        with tempfile.TemporaryDirectory() as work:
+            package.UPSTREAM_FILE = Path(work) / "upstream.json"
+            try:
+                package.UPSTREAM_FILE.write_text('{"version":"5.2.3","build":2}')
+                package.pin("5.2.3")
+                self.assertEqual(package.package_version(), "5.2.3.2")
+                package.pin("5.2.4")
+                self.assertEqual(package.package_version(), "5.2.4")
+                with self.assertRaises(SystemExit):
+                    package.pin("9.0.1; id")
+            finally:
+                package.UPSTREAM_FILE = original
+
     def test_versions(self):
         self.assertTrue(package.VERSION.match(package.pinned()))
         upstream = json.loads(package.UPSTREAM_FILE.read_text())

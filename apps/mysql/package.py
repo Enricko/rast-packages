@@ -19,6 +19,11 @@ version this repository releases now: the package's version is MySQL's, with
         Print the package's version (8.4.13, or 8.4.13.1 for build 1).
     package.py pinned
         Print the MySQL version it holds (8.4.13).
+    package.py newest
+        Print the newest MySQL 8.4 in MySQL's signed repository when it is
+        newer than the pinned one, or nothing.
+    package.py set <version>
+        Pin that MySQL version in upstream.json.
     package.py build <dir>
         Download MySQL, verify it, and lay the package out in <dir> (without
         ui/). Run on Ubuntu 24.04: the libraries come from its signed archive
@@ -33,6 +38,7 @@ Run with `python3 -I`.
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import hashlib
 import json
@@ -199,24 +205,57 @@ def depends(stanza: dict[str, str]) -> set[str]:
     return names
 
 
+def signed_index(work: Path) -> list[dict[str, str]]:
+    """What MySQL's repository has, from its index signed with the pinned key."""
+    get(f"{REPOSITORY}/dists/{SUITE}/InRelease", work / "InRelease")
+    hashes = release_hashes(verified_release(work / "InRelease"))
+    index = f"{COMPONENT}/binary-{ARCHITECTURE}/Packages"
+    for suffix, opener in (("", open), (".gz", gzip.open), (".xz", lzma.open)):
+        if index + suffix in hashes:
+            break
+    else:
+        fail(f"the signed index lists no {index}")
+    sha, size = hashes[index + suffix]
+    packages_file = work / ("Packages" + suffix)
+    get(f"{REPOSITORY}/dists/{SUITE}/{index}{suffix}", packages_file)
+    checked(packages_file, sha, size)
+    with opener(packages_file, "rt", encoding="utf-8") as file:
+        return stanzas(file.read())
+
+
+def version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("."))
+
+
+def newest(packages: list[dict[str, str]], current: str) -> str | None:
+    """The newest MySQL 8.4 all MYSQL_PACKAGES are there for, when it is newer
+    than `current`."""
+    found = []
+    for name in MYSQL_PACKAGES:
+        found.append({
+            match.group(1)
+            for stanza in packages
+            if stanza.get("Package") == name and stanza.get("Architecture") in (ARCHITECTURE, "all")
+            and (match := re.fullmatch(r"([0-9.]+)-\d+ubuntu24\.04", stanza.get("Version", "")))
+            and VERSION.match(match.group(1))
+        })
+    best = max(set.intersection(*found), key=version_key, default=None)
+    return best if best and version_key(best) > version_key(current) else None
+
+
+def pin(version: str) -> None:
+    if not VERSION.match(version):
+        fail(f"{version!r} is not a MySQL 8.4 version")
+    if version == pinned():
+        return  # with its build number
+    UPSTREAM_FILE.write_text(json.dumps({"version": version, "build": 0}, separators=(",", ":")) + "\n")
+
+
 def fetch(version: str, out: Path) -> set[str]:
     """MySQL's .debs of `version`, laid out in out/mysql; returns what they depend on."""
     with tempfile.TemporaryDirectory() as work:
         work = Path(work)
-        get(f"{REPOSITORY}/dists/{SUITE}/InRelease", work / "InRelease")
-        hashes = release_hashes(verified_release(work / "InRelease"))
-        index = f"{COMPONENT}/binary-{ARCHITECTURE}/Packages"
-        for suffix, opener in (("", open), (".gz", gzip.open), (".xz", lzma.open)):
-            if index + suffix in hashes:
-                break
-        else:
-            fail(f"the signed index lists no {index}")
-        sha, size = hashes[index + suffix]
-        packages_file = work / ("Packages" + suffix)
-        get(f"{REPOSITORY}/dists/{SUITE}/{index}{suffix}", packages_file)
-        checked(packages_file, sha, size)
-        with opener(packages_file, "rt", encoding="utf-8") as file:
-            picked = chosen(stanzas(file.read()), version)
+        picked = chosen(signed_index(work), version)
         root = work / "root"
         needs: set[str] = set()
         for name, stanza in picked.items():
@@ -418,6 +457,13 @@ def main(argv: list[str]) -> None:
         print(package_version())
     elif command == "pinned" and not args:
         print(pinned())
+    elif command == "newest" and not args:
+        # Only the version goes to standard output.
+        with tempfile.TemporaryDirectory() as work, contextlib.redirect_stdout(sys.stderr):
+            found = newest(signed_index(Path(work)), pinned())
+        print(found or "")
+    elif command == "set" and len(args) == 1:
+        pin(args[0])
     elif command == "build" and len(args) == 1:
         build(Path(args[0]).resolve())
     elif command == "smoke" and len(args) == 1:
