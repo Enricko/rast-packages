@@ -18,8 +18,8 @@ export function mountPhpMyAdmin(ctx: AppContext): AppInstance {
   ctx.root.classList.add("pma");
   const text = h("p", { class: "pma-text" }, "Starting phpMyAdmin…");
   const spinner = h("div", { class: "pma-spinner" });
-  const retry = h("button", { class: "pma-retry", type: "button", hidden: true }, "Try again");
-  const store = h("button", { class: "pma-store", type: "button", hidden: true }, "Open App Center");
+  const retry = h("button", { class: "btn pma-retry", type: "button", hidden: true }, "Try again");
+  const store = h("button", { class: "btn btn-primary pma-store", type: "button", hidden: true }, "Open App Center");
   const status = h("div", { class: "pma-status" }, spinner, text, h("div", { class: "pma-actions" }, store, retry));
   const frame = h("iframe", { class: "pma-frame", title: "phpMyAdmin", hidden: true }) as HTMLIFrameElement;
   frame.allow = "clipboard-read; clipboard-write";

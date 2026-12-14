@@ -22,7 +22,7 @@
   gap: 12px;
   padding: 24px;
   text-align: center;
-  color: var(--text-secondary, #666);
+  color: var(--text-dim, #666);
 }
 
 .pma-status[hidden],
