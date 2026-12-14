@@ -792,7 +792,7 @@
       "name": "MySQL",
       "description": "Each account's own MySQL 8.4 server, run by RAST in a container of the account's: its databases stay in the home folder, it listens on a socket there and on no port, and it keeps running until switched off. Connect from Terminal, VS Code and your programs; manage it with phpMyAdmin. Needs Docker. Released by this repository's mysql workflow (apps/mysql).",
       "homepage": "https://github.com/Enricko/rast-packages/tree/main/apps/mysql",
-      "license": "GPL-2.0-only WITH Universal-FOSS-exception-1.0 AND AGPL-3.0-only AND LGPL-2.1-or-later",
+      "license": "GPL-2.0-only AND AGPL-3.0-only AND LGPL-2.1-or-later",
       "icon": "icons/mysql.svg",
       "keepPatches": 2,
       "githubAttestations": true,
