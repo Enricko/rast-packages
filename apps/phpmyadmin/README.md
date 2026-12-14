@@ -37,6 +37,12 @@ MySQL server keeps running.
 - Its sessions, secret, uploads and temporary files are in the container's own
   `/tmp`: everything else the account runs shares its home folder, and could
   change what phpMyAdmin does there.
+- It has no configuration storage: every `pma__…` table is off, and with them
+  saved queries, history, designer pages and the like. phpMyAdmin takes those
+  tables from any database that is open and runs the query kept there under a
+  table's name when the table is shown. A web app can write in its own
+  database, and phpMyAdmin's account may do everything. `smoke` plants such a
+  query on both servers.
 
 Like VS Code, phpMyAdmin is served on RAST's own address (it needs that to
 run in RAST's window). RAST takes its own cookies and sign-in headers off the

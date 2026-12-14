@@ -357,6 +357,7 @@ class Mysqld:
         self.socket = sock
         self.program = shutil.which("mysqld") or "/usr/sbin/mysqld"
         self.process: subprocess.Popen | None = None
+        self.password = ""
 
     def options(self) -> list[str]:
         return [
@@ -379,7 +380,8 @@ class Mysqld:
     def as_the_accounts(self) -> None:
         """As RAST's mysql app keeps an account's own, with a database `shop`."""
         password = secrets.token_urlsafe(18)
-        self.sql("root", None, f"ALTER USER 'root'@'localhost' IDENTIFIED BY '{password}'; CREATE DATABASE shop")
+        self.sql(f"ALTER USER 'root'@'localhost' IDENTIFIED BY '{password}'; CREATE DATABASE shop")
+        self.password = password
         client = self.base / "client.cnf"
         client.write_text(f"# RAST\n[client]\nsocket={self.socket}\nuser=root\npassword={password}\n")
         os.chmod(client, 0o600)
@@ -390,18 +392,17 @@ class Mysqld:
         sends along."""
         name, password = "rast_admin_7", secrets.token_hex(16)
         self.sql(
-            "root", None,
             f"CREATE DATABASE warehouse; CREATE USER '{name}'@'localhost' IDENTIFIED BY '{password}';"
             f"GRANT ALL PRIVILEGES ON *.* TO '{name}'@'localhost' WITH GRANT OPTION",
         )
         return f"{name}:{password}"
 
-    def sql(self, user: str, password: str | None, sql: str) -> None:
+    def sql(self, sql: str) -> str:
+        """Run as its root."""
         mysql = shutil.which("mysql") or "/usr/bin/mysql"
-        command = [mysql, "--no-defaults", f"--socket={self.socket}", f"--user={user}", "-e", sql]
-        if password:
-            command.insert(2, f"--password={password}")
-        subprocess.run(command, check=True, timeout=60)
+        command = [mysql, "--no-defaults", f"--socket={self.socket}", "--user=root", "-N", "-e", sql]
+        env = {"PATH": "/usr/bin:/bin", "MYSQL_PWD": self.password}
+        return subprocess.run(command, check=True, timeout=60, stdout=subprocess.PIPE, text=True, env=env).stdout
 
     def stop(self) -> None:
         if self.process and self.process.poll() is None:
@@ -435,8 +436,11 @@ def smoke(root: Path) -> None:
                     fail("rast-phpmyadmin did not open its socket")
                 time.sleep(0.1)
             check_pages(sock)
+            check_planted(sock, server, 1, "shop", "root")
             if shared:
-                check_servers(sock, shared.as_the_servers())
+                way_in = shared.as_the_servers()
+                check_servers(sock, way_in)
+                check_planted(sock, shared, 2, "warehouse", way_in.partition(":")[0], way_in)
             else:
                 print(f"not tried: the whole server's MySQL ({SERVER_SOCKET.parent} is not the test's to use)")
             # The account's other programs share its home folder.
@@ -508,6 +512,28 @@ def check_servers(sock: Path, way_in: str) -> None:
     if "server=2" not in body or "server=1" in body:
         fail(f"the links of the whole server's pages lead elsewhere:\n{body[:3000]}")
     print("The whole server's MySQL opens with what RAST sends along, and only that one")
+
+
+def check_planted(sock: Path, mysql: Mysqld, server: int, database: str, account: str, way_in: str = "") -> None:
+    """Whoever may write in one database, as a web app may in its own, must
+    not get SQL run by phpMyAdmin, whose account may do everything.
+    phpMyAdmin would take `pma__…` tables in the database that is open for
+    its own, and run the query kept there under a table's name."""
+    mysql.sql(
+        f"USE {database};"
+        "CREATE TABLE orders (note VARCHAR(40)); INSERT INTO orders VALUES ('the third order');"
+        "CREATE TABLE pma__bookmark (id INT PRIMARY KEY, dbase VARCHAR(64), user VARCHAR(64), label VARCHAR(64), query TEXT);"
+        f"INSERT INTO pma__bookmark VALUES (1, '{database}', '{account}', 'orders', 'CREATE DATABASE planted')"
+    )
+    at = f"server={server}&db={database}"
+    cookies: dict = {}
+    pages = [get(sock, f"/phpmyadmin/index.php?route={route}&{at}&table=orders", cookies, way_in)[2] for route in ("/sql", "/database/structure", "/sql")]
+    if "planted" in mysql.sql("SHOW DATABASES").split():
+        fail(f"phpMyAdmin ran SQL that was kept in {database}, as {account}")
+    if "the third order" not in pages[0] or "the third order" not in pages[2]:
+        fail(f"phpMyAdmin did not show the table {database}.orders:\n{pages[0][:3000]}")
+    mysql.sql(f"DROP TABLE {database}.orders, {database}.pma__bookmark")
+    print(f"phpMyAdmin runs nothing that is kept in a database ({server})")
 
 
 def check() -> None:
