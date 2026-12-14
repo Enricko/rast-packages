@@ -1,13 +1,19 @@
 # phpMyAdmin
 
-phpMyAdmin for each account's own MySQL server, as an App Center package
-(`phpmyadmin`, desktop app id `phpmyadmin`). It needs the `mysql` package
-(App Center → MySQL), RAST 0.13.4 and Docker.
+phpMyAdmin for each account's own MySQL server and, for administrators, for
+the MySQL the whole server uses, as an App Center package (`phpmyadmin`,
+desktop app id `phpmyadmin`). It needs RAST 0.13.4, Docker and one of the two:
+the `mysql` package (App Center → MySQL → For each account) or, with RAST
+0.13.5, the server's own MySQL or MariaDB (App Center → MySQL).
 
 ## How RAST runs it
 
-Opening the window starts the account's MySQL server if it is off, then runs
-`bin/rast-phpmyadmin serve <socket>` in a container of the account's, the way
+With both servers there, a switch above phpMyAdmin chooses, and the window
+opens the one shown last. Another app opens a database with the parameters
+`{ server: "account" | "server", database }`.
+
+Opening the window on the account's own MySQL starts that server if it is off.
+RAST runs `bin/rast-phpmyadmin serve <socket>` in a container of the account's, the way
 RAST runs VS Code (the account's home folder, no capabilities, a read-only
 system, no network unless the account is an administrator's, the limits of
 Control Panel → App resources), and shows it at `/phpmyadmin/` behind RAST's
@@ -21,10 +27,16 @@ MySQL server keeps running.
 - It signs in to the account's MySQL server as `root`, through its socket and
   with the password in `~/.local/share/rast-mysql/client.cnf`
   (`rast/config.inc.php`). RAST has signed the person in, so phpMyAdmin asks
-  for nothing, and only that account's server is reachable.
-- Its sessions, secret and temporary files are in
-  `~/.local/share/rast-phpmyadmin/`. The account's own phpMyAdmin settings can
-  go in `config.user.inc.php` there.
+  for nothing.
+- An administrator's signs in to the whole server's MySQL (`?server=2`) as
+  `rast_admin_<account>`, a MySQL account RAST makes with a new password each
+  time and locks when phpMyAdmin stops. RAST opens the socket in
+  `/run/mysqld`, in this container only, and sends the password along with
+  each request (`X-Rast-Server-Mysql`; it drops a browser's header of that
+  name). A request knows the server it is for and no other.
+- Its sessions, secret, uploads and temporary files are in the container's own
+  `/tmp`: everything else the account runs shares its home folder, and could
+  change what phpMyAdmin does there.
 
 Like VS Code, phpMyAdmin is served on RAST's own address (it needs that to
 run in RAST's window). RAST takes its own cookies and sign-in headers off the

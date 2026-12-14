@@ -6,6 +6,25 @@
   overflow: hidden;
 }
 
+.pma-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border, #ddd);
+}
+
+.pma-bar[hidden] {
+  display: none;
+}
+
+.pma-note {
+  color: var(--text-dim, #666);
+  font-size: 12.5px;
+}
+
 .pma-frame {
   flex: 1;
   width: 100%;

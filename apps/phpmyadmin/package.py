@@ -14,7 +14,8 @@ upstream.json holds the phpMyAdmin version this repository releases now: the
 package's version is phpMyAdmin's, with `build` (when above 0) as a fourth
 number for a change to RAST's own part.
 
-phpMyAdmin needs the account's MySQL, which is RAST's `mysql` app.
+phpMyAdmin opens the account's own MySQL, which is RAST's `mysql` app, or, for
+administrators, the one the whole server uses.
 
     package.py check
         upstream.json and the package's files are well formed.
@@ -35,7 +36,9 @@ phpMyAdmin needs the account's MySQL, which is RAST's `mysql` app.
         Run the laid out package as RAST does, for a made-up home folder with
         a MySQL server of its own (Ubuntu's `mysqld`, which must be
         installed): phpMyAdmin's pages answer on the socket, signed in to that
-        server, and nothing else of the package is served.
+        server, and nothing else of the package is served. Where /run/mysqld
+        is there for it and empty, a second one stands in for the MySQL the
+        whole server uses.
 
 Run with `python3 -I`.
 """
@@ -65,6 +68,9 @@ KEY_FILE = HERE / "phpmyadmin-release-key.asc"
 # (https://docs.phpmyadmin.net/en/latest/setup.html#verifying-phpmyadmin-releases).
 KEY_FINGERPRINT = "3D06A59ECE730EB71B511C17CE752F178259BD92"
 PROGRAM = "bin/rast-phpmyadmin"
+# Where RAST opens the whole server's MySQL for an administrator's
+# (rast/config.inc.php).
+SERVER_SOCKET = Path("/run/mysqld/mysqld.sock")
 VERSION = re.compile(r"^5\.2\.(0|[1-9]\d*)$")
 # What phpMyAdmin's own update check reads. It only says what to try: the
 # release itself is checked against its signature.
@@ -324,9 +330,11 @@ class UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self.path)
 
 
-def get(sock: Path, path: str, cookies: dict) -> tuple[int, dict, str]:
+def get(sock: Path, path: str, cookies: dict, way_in: str = "") -> tuple[int, dict, str]:
     connection = UnixConnection(sock)
     headers = {"Host": "rast.example", "Referer": "https://rast.example/"}
+    if way_in:
+        headers["X-Rast-Server-Mysql"] = way_in
     if cookies:
         headers["Cookie"] = "; ".join(f"{name}={value}" for name, value in cookies.items())
     connection.request("GET", path, headers=headers)
@@ -341,12 +349,12 @@ def get(sock: Path, path: str, cookies: dict) -> tuple[int, dict, str]:
 
 
 class Mysqld:
-    """A MySQL server of the smoke test's own, as RAST's mysql app keeps it."""
+    """A MySQL server of the smoke test's own."""
 
-    def __init__(self, home: Path):
-        self.base = home / ".local/share/rast-mysql"
+    def __init__(self, base: Path, sock: Path):
+        self.base = base
         self.data = self.base / "data"
-        self.socket = self.base / "mysqld.sock"
+        self.socket = sock
         self.program = shutil.which("mysqld") or "/usr/sbin/mysqld"
         self.process: subprocess.Popen | None = None
 
@@ -367,11 +375,26 @@ class Mysqld:
             if self.process.poll() is not None or time.monotonic() > deadline:
                 fail("the test's own mysqld did not start: " + (self.base / "mysqld.log").read_text()[-2000:])
             time.sleep(0.25)
+
+    def as_the_accounts(self) -> None:
+        """As RAST's mysql app keeps an account's own, with a database `shop`."""
         password = secrets.token_urlsafe(18)
         self.sql("root", None, f"ALTER USER 'root'@'localhost' IDENTIFIED BY '{password}'; CREATE DATABASE shop")
         client = self.base / "client.cnf"
         client.write_text(f"# RAST\n[client]\nsocket={self.socket}\nuser=root\npassword={password}\n")
         os.chmod(client, 0o600)
+
+    def as_the_servers(self) -> str:
+        """As the one the whole server uses, with a database `warehouse` and
+        the account RAST makes for an administrator's phpMyAdmin. What RAST
+        sends along."""
+        name, password = "rast_admin_7", secrets.token_hex(16)
+        self.sql(
+            "root", None,
+            f"CREATE DATABASE warehouse; CREATE USER '{name}'@'localhost' IDENTIFIED BY '{password}';"
+            f"GRANT ALL PRIVILEGES ON *.* TO '{name}'@'localhost' WITH GRANT OPTION",
+        )
+        return f"{name}:{password}"
 
     def sql(self, user: str, password: str | None, sql: str) -> None:
         mysql = shutil.which("mysql") or "/usr/bin/mysql"
@@ -395,8 +418,14 @@ def smoke(root: Path) -> None:
         home = Path(work) / "home"
         home.mkdir()
         sock = Path(work) / "http.sock"
-        server = Mysqld(home)
+        base = home / ".local/share/rast-mysql"
+        server = Mysqld(base, base / "mysqld.sock")
         server.start()
+        server.as_the_accounts()
+        shared = None
+        if os.access(SERVER_SOCKET.parent, os.W_OK) and not SERVER_SOCKET.exists():
+            shared = Mysqld(Path(work) / "server", SERVER_SOCKET)
+            shared.start()
         env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
         process = subprocess.Popen([str(root / PROGRAM), "serve", str(sock)], env=env)
         try:
@@ -406,12 +435,13 @@ def smoke(root: Path) -> None:
                     fail("rast-phpmyadmin did not open its socket")
                 time.sleep(0.1)
             check_pages(sock)
-            state = home / ".local/share/rast-phpmyadmin"
-            for folder in (state, state / "sessions"):
-                if folder.stat().st_mode & 0o077:
-                    fail(f"{folder} is open to others")
-            if not any((state / "sessions").iterdir()):
-                fail("phpMyAdmin kept no session")
+            if shared:
+                check_servers(sock, shared.as_the_servers())
+            else:
+                print(f"not tried: the whole server's MySQL ({SERVER_SOCKET.parent} is not the test's to use)")
+            # The account's other programs share its home folder.
+            if (home / ".local/share/rast-phpmyadmin").exists():
+                fail("phpMyAdmin keeps files in the home folder")
             if sock.stat().st_mode & 0o077:
                 fail("the socket is open to others")
         finally:
@@ -422,6 +452,8 @@ def smoke(root: Path) -> None:
                 process.kill()
                 fail("rast-phpmyadmin did not stop within 15 seconds of SIGTERM")
             server.stop()
+            if shared:
+                shared.stop()
         if process.returncode != 0:
             fail(f"rast-phpmyadmin stopped with {process.returncode}")
     print(f"phpmyadmin {package_version()} serves phpMyAdmin as RAST runs it, signed in to the account's MySQL")
@@ -455,12 +487,37 @@ def check_pages(sock: Path) -> None:
     print("phpMyAdmin's pages answer, signed in; nothing else is served")
 
 
+def check_servers(sock: Path, way_in: str) -> None:
+    """The whole server's MySQL, for the requests RAST sends the way in with,
+    and never one server in place of the other."""
+    databases = "/phpmyadmin/index.php?route=/server/databases"
+    for path, sent, shown, hidden in (
+        (f"{databases}&server=2", way_in, "warehouse", "shop"),
+        (f"{databases}&server=1", way_in, "shop", "warehouse"),
+        (databases, way_in, "shop", "warehouse"),
+        (f"{databases}&server=2", "", None, "shop"),
+        (f"{databases}&server=2", "rast_admin_7:wrong", None, "shop"),
+    ):
+        _, _, body = get(sock, path, {}, sent)
+        if hidden in body or "warehouse" in body and shown != "warehouse" or shown and shown not in body:
+            fail(f"{path} (with {'the' if sent == way_in else 'no'} way in) did not show {shown} only:\n{body[:3000]}")
+        if sent and sent.partition(":")[2] in body:
+            fail(f"{path} shows the password")
+    cookies: dict = {}
+    _, _, body = get(sock, "/phpmyadmin/index.php?route=/database/structure&db=warehouse&server=2", cookies, way_in)
+    if "server=2" not in body or "server=1" in body:
+        fail(f"the links of the whole server's pages lead elsewhere:\n{body[:3000]}")
+    print("The whole server's MySQL opens with what RAST sends along, and only that one")
+
+
 def check() -> None:
     version = package_version()
     app = json.loads((HERE / "app.json").read_text())
     window = app.get("window", {})
     if app.get("id") != "phpmyadmin" or "server" in app or window.get("adminOnly"):
         fail("app.json: the app is `phpmyadmin`, a window (RAST runs phpMyAdmin), granted like Terminal")
+    if "/run/mysqld/mysqld.sock" not in (HERE / "rast" / "config.inc.php").read_text():
+        fail(f"rast/config.inc.php does not name {SERVER_SOCKET}")
     if window.get("entry") != "ui/app.js" or window.get("styles") != ["ui/app.css"]:
         fail("app.json: the window is ui/app.js and ui/app.css")
     if not re.fullmatch(r"[0-9a-f]{40}", (HERE / "rast-commit.txt").read_text().strip()):
