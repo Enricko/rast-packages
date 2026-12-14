@@ -62,6 +62,23 @@ $cfg['Servers'][$i]['host'] = 'localhost';
 $cfg['Servers'][$i]['AllowNoPassword'] = false;
 $cfg['Servers'][$i]['compress'] = false;
 
+// phpMyAdmin can keep bookmarks, settings and more in `pma__…` tables. It
+// takes them from any database that is open, and runs the query kept there
+// under a table's name when that table is shown. Others write in those
+// databases (a web app in its own), and phpMyAdmin's account may do
+// everything, so it has no such tables at all. Each one is off by itself:
+// without ZeroConf and `pmadb` it would still look for them.
+foreach (
+    [
+        'bookmarktable', 'relation', 'table_info', 'table_coords', 'pdf_pages', 'column_info', 'history', 'recent',
+        'favorite', 'table_uiprefs', 'tracking', 'userconfig', 'users', 'usergroups', 'navigationhiding',
+        'savedsearches', 'central_columns', 'designer_settings', 'export_templates',
+    ] as $table
+) {
+    $cfg['Servers'][$i][$table] = false;
+}
+$cfg['ZeroConf'] = false;
+
 // RAST serves phpMyAdmin at /phpmyadmin/ on its own address, behind its
 // sign-in, and frames it in its window. The scheme is the page's: RAST
 // passes no X-Forwarded-Proto on.
@@ -81,6 +98,5 @@ $cfg['SendErrorReports'] = 'never';
 $cfg['ShowPhpInfo'] = false;
 $cfg['ShowChgPassword'] = false;
 $cfg['PmaNoRelation_DisableWarning'] = true;
-$cfg['ZeroConf'] = true;
 $cfg['ExecTimeLimit'] = 600;
 $cfg['LoginCookieValidity'] = 86400;
