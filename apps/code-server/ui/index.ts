@@ -128,7 +128,7 @@ export function mountVsCode(ctx: AppContext): AppInstance {
     const target = targetOf(params);
     if (target !== null && running && workspacePath(home, target, shared) === null) {
       ctx.toast.info(
-        "VS Code opens what is in your home folder and the shared folders you can use. Code Editor opens the other files.",
+        "VS Code opens what is in your home folder and the shared folders you can use. Notepad opens the other files.",
       );
       return;
     }

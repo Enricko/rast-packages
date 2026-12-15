@@ -97,6 +97,12 @@ have no catalog entry, so App Center offers neither. Their code and
 workflows stay in this repository; each comes back to the catalog with an
 entry in `catalog.config.json` and a release tag.
 
+**Code Editor** left the catalog and this repository on 2026-12-15: RAST's
+built-in Notepad reads and changes text files, and [VS Code](apps/code-server)
+is the editor for projects. Servers that have it keep it until it is
+uninstalled in App Center; its code and releases stay in the history (the last
+is `code-editor-v1.1.0`).
+
 Targets: `linux-x86_64` (ubuntu-24.04 runners) and `linux-aarch64`
 (ubuntu-24.04-arm runners). Each artifact is extracted and executed on a
 native runner of its target before it is published. The JVM-based providers
@@ -178,7 +184,7 @@ bump its revision in `catalog.config.json` (`"revisions": {"php@8.5.12": 2}`).
 [RAST itself](https://github.com/Enricko/rast). The full text is in
 [LICENSE](LICENSE). It covers this repository's own work: the catalog tooling
 and configuration, and the apps built here ([RAST AI](apps/ai-agent),
-[Code Editor](apps/code-editor), [RAST Web](apps/rast-web),
+[RAST Web](apps/rast-web),
 [RAST Browser](apps/rast-browser), [Android Emulator](apps/android-emulator),
 the windows and programs of [MySQL](apps/mysql) and
 [phpMyAdmin](apps/phpmyadmin), and the window of [VS Code](apps/code-server)).

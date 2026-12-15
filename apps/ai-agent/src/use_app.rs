@@ -188,7 +188,7 @@ Methods of every app's window (points are x from the left, y from the top, as in
 - ui.text {{text}}: type text at the cursor; ui.key {{key, shift?, alt?, cmd?}}: press a key (Enter, Tab, Escape, Left, Backspace, PageDown, B with cmd)\n\
 - ui.drag {{x, y, toX, toY}}: drag; ui.move {{x, y}}: point at; ui.scroll {{x, y, dy?, dx?}}: scroll at a point (windows on the server; in the person's window use keys such as PageDown)\n\
 - ui.inspect {{}}: the window's state (the open documents, the one in front)\n\
-- app.open {{path, line?}}: (RAST's own windows such as Code Editor and File Station) open a file or folder in it\n\
+- app.open {{path, line?}}: (RAST's own windows such as Notepad and File Station) open a file or folder in it\n\
 Methods of an app with commands of its own (its control channel):\n\
 - engine.commands {{search?}}: the app's commands (id, label, params, enabled); search with a word, e.g. \"insert\", since the full list is long\n\
 - engine.execute {{command, params?}}: run a command by its id (WordCraft: text.insert {{text}}, file.new, file.save)\n\
@@ -206,7 +206,7 @@ Methods of every app's window (the window is {w}×{h}; points are x from the lef
 - ui.text {{text}}: type text at the cursor; ui.key {{key, shift?, alt?, cmd?}}: press a key (Enter, Tab, Escape, Left, Backspace, F2, B with cmd)\n\
 - ui.scroll {{x, y, dy?, dx?}}: scroll at a point (dy positive: down); ui.drag {{x, y, toX, toY}}: drag; ui.move {{x, y}}: point at\n\
 - ui.inspect {{}}: the window's state (for RAST's own windows also the text it shows)\n\
-- app.open {{path, line?}}: (RAST's own windows such as Code Editor and File Station) open a file or folder in it\n\
+- app.open {{path, line?}}: (RAST's own windows such as Notepad and File Station) open a file or folder in it\n\
 Methods of an app with commands of its own (its control channel):\n\
 - engine.commands {{search?}}: the app's commands (id, label, params, enabled); search with a word, e.g. \"insert\", since the full list is long\n\
 - engine.execute {{command, params?}}: run a command by its id (WordCraft: text.insert {{text}}, file.save)\n\
@@ -630,7 +630,7 @@ mod tests {
     fn on_the_server_every_app_but_agent_and_terminal_is_offered() {
         let apps = [
             app("files", "File Station", false),
-            app("code", "Code Editor", false),
+            app("notepad", "Notepad", false),
             app("agent", "RAST AI", false),
             app("terminal", "Terminal", false),
             app("wordcraft", "WordCraft", true),
@@ -650,10 +650,10 @@ mod tests {
         };
         assert_eq!(ids(&available), ["wordcraft"]);
         available.desktop_apps = true;
-        assert_eq!(ids(&available), ["files", "code", "wordcraft"]);
+        assert_eq!(ids(&available), ["files", "notepad", "wordcraft"]);
         assert!(check(
             &available,
-            &json!({"app": "code", "method": "ui.screenshot"})
+            &json!({"app": "notepad", "method": "ui.screenshot"})
         )
         .is_ok());
         assert!(check(
@@ -661,13 +661,13 @@ mod tests {
             &json!({"app": "terminal", "method": "ui.text", "params": {"text": "ls"}})
         )
         .unwrap_err()
-        .contains("these may: files, code, wordcraft"));
+        .contains("these may: files, notepad, wordcraft"));
         let spec = spec(&available.usable_apps(), false, true, false).unwrap();
         assert!(spec.description.contains("ui.drag {x, y, toX, toY}: drag"));
         assert!(spec.description.contains("- app.open {path, line?}"));
         assert!(spec
             .description
-            .contains("- code (Code Editor; RAST's own window)"));
+            .contains("- notepad (Notepad; RAST's own window)"));
     }
 
     #[test]
