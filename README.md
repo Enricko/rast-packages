@@ -59,8 +59,15 @@ so the Package Center can show the familiar brand mark next to it:
   unmodified. Two have no Devicon logo and use the
   [Simple Icons](https://simpleicons.org/) (CC0) mark instead: Eclipse Temurin
   (filled with the Adoptium brand colour) and .NET (white on the .NET purple).
-  All trademarks and logos belong to their respective owners; they are used
-  here only to identify the runtime they represent. RAST draws them on a light
+  MySQL's is Devicon's dolphin (`mysql-original`) in the blue of MySQL's own
+  logo (`#00758F`), with App Center's light plate (`#EEF2F7`) in the file:
+  the desktop and the taskbar draw app icons on the theme's own tile, and on
+  a dark one the thin dolphin would not show. phpMyAdmin's is the phpMyAdmin
+  project's own symbol, `brand/phpMyAdmin-Logo-Symbol.svg` in
+  [phpmyadmin/data](https://github.com/phpmyadmin/data), unmodified.
+  All trademarks and logos belong to their respective owners (MySQL: Oracle;
+  phpMyAdmin: Software Freedom Conservancy); they are used here only to
+  identify the software they represent. RAST draws them on a light
   plate, so dark marks (Rust, Deno, Gradle) stay readable in a dark theme.
 * Package authors can embed an icon too: a `rast-package.json` manifest may
   carry the same `icon` object (`image/svg+xml` or `image/png`, decoded image
@@ -201,8 +208,9 @@ upstream; the [Android Emulator](apps/android-emulator) package holds
 nothing of Google's, which each person downloads under Google's own licence;
 [MySQL](apps/mysql) is MySQL Community Server (GPL-2.0 with the Universal FOSS
 Exception) and [phpMyAdmin](apps/phpmyadmin) is phpMyAdmin (GPL-2.0-or-later)
-with Ubuntu's PHP (PHP License); the [Devicon](https://devicon.dev/) icons are MIT and the
-Simple Icons marks CC0; each app's dependencies and fonts are listed in its
+with Ubuntu's PHP (PHP License); the [Devicon](https://devicon.dev/) icons are MIT, the
+Simple Icons marks CC0 and phpMyAdmin's symbol is the phpMyAdmin project's
+own; each app's dependencies and fonts are listed in its
 `THIRD-PARTY-NOTICES.md`. None of that changes with this repository's license.
 
 ## Keys
