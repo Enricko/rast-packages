@@ -62,7 +62,7 @@ export function mountVsCode(ctx: AppContext): AppInstance {
 
   ctx.root.classList.add("vsc");
   const text = h("p", { class: "vsc-text" }, "Starting VS Code…");
-  const button = h("button", { class: "vsc-retry", type: "button", hidden: true }, "Try again");
+  const button = h("button", { class: "btn vsc-retry", type: "button", hidden: true }, "Try again");
   const status = h("div", { class: "vsc-status" }, h("div", { class: "vsc-spinner" }), text, button);
   const frame = h("iframe", { class: "vsc-frame", title: "VS Code", hidden: true }) as HTMLIFrameElement;
   frame.allow = "clipboard-read; clipboard-write";

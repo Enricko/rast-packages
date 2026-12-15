@@ -15,11 +15,13 @@ administrator's) while the account has a phpMyAdmin window open, and passes
   and nothing else (`router.php`).
 * phpMyAdmin signs in to the account's own MySQL server (RAST's `mysql`
   app) as its `root`, through the server's socket and with the password in
-  `~/.local/share/rast-mysql/client.cnf` (`config.inc.php`). RAST has signed
-  the person in already, so phpMyAdmin asks nothing.
-* phpMyAdmin's sessions, its secret and its temporary files are in
-  `~/.local/share/rast-phpmyadmin/`; the account's own phpMyAdmin settings
-  can go in `config.user.inc.php` there.
+  `~/.local/share/rast-mysql/client.cnf`, or, for administrators, to the
+  MySQL the whole server uses, with what RAST sends along (`config.inc.php`).
+  RAST has signed the person in already, so phpMyAdmin asks nothing.
+* What phpMyAdmin keeps while it runs (sessions, its secret, its compiled
+  pages, uploads) is in the container's own `/tmp`. The other programs of the
+  account share its home folder: they could change those files, and with them
+  what phpMyAdmin does.
 
 Python's standard library only.
 """
@@ -32,6 +34,7 @@ import signal
 import socket as sockets
 import stat
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -41,13 +44,6 @@ PHP = PHP_DIR / "bin" / "php"
 EXTENSIONS = PHP_DIR / "extensions.txt"
 WWW = PACKAGE / "www"
 ROUTER = PACKAGE / "router.php"
-HOME = Path(os.environ.get("HOME", "/nonexistent"))
-STATE = HOME / ".local" / "share" / "rast-phpmyadmin"
-SESSIONS = STATE / "sessions"
-TMP = STATE / "tmp"
-SECRET = STATE / "secret"
-# Sessions older than this are removed at the start.
-SESSION_DAYS = 7
 READY_LIMIT = 20
 WORKERS = 4
 CHUNK = 1 << 16
@@ -61,32 +57,16 @@ def version() -> str:
     return (PACKAGE / "VERSION").read_text().strip()
 
 
-def private_folder(path: Path) -> None:
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
-
-
-def prepare() -> None:
-    """The account's phpMyAdmin folder, its secret and no stale files."""
-    for folder in (STATE, SESSIONS, TMP):
-        private_folder(folder)
-    if not SECRET.is_file() or len(SECRET.read_text().strip()) != 64:
-        descriptor = os.open(SECRET, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, "w") as file:
-            file.write(secrets.token_hex(32) + "\n")
-    os.chmod(SECRET, 0o600)
-    old = time.time() - SESSION_DAYS * 86400
-    for entry in SESSIONS.iterdir():
-        try:
-            if entry.is_file() and entry.stat().st_mtime < old:
-                entry.unlink()
-        except OSError:
-            pass
-    for entry in TMP.iterdir():
-        if entry.is_dir() and not entry.is_symlink():
-            shutil.rmtree(entry, ignore_errors=True)
-        else:
-            entry.unlink(missing_ok=True)
+def prepare() -> Path:
+    """A new folder for what phpMyAdmin keeps while it runs, this account's
+    only (mode 0700), with a secret of its own."""
+    state = Path(tempfile.mkdtemp(prefix="rast-phpmyadmin-"))
+    for name in ("sessions", "tmp"):
+        (state / name).mkdir(mode=0o700)
+    descriptor = os.open(state / "secret", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as file:
+        file.write(secrets.token_hex(32) + "\n")
+    return state
 
 
 def extensions() -> list:
@@ -103,7 +83,8 @@ def extensions() -> list:
     return options
 
 
-def php_command(port: int) -> list:
+def php_command(port: int, state: Path) -> list:
+    sessions, tmp = state / "sessions", state / "tmp"
     settings = extensions() + [
         "memory_limit=512M",
         "max_execution_time=600",
@@ -114,18 +95,20 @@ def php_command(port: int) -> list:
         "log_errors=1",
         "error_log=",
         "expose_php=0",
-        "session.save_path=" + str(SESSIONS),
+        "session.save_path=" + str(sessions),
         "session.gc_maxlifetime=86400",
         "session.cookie_httponly=1",
         "session.cookie_samesite=Strict",
         "session.use_strict_mode=1",
-        "sys_temp_dir=" + str(TMP),
-        "upload_tmp_dir=" + str(TMP),
+        "sys_temp_dir=" + str(tmp),
+        "upload_tmp_dir=" + str(tmp),
         "opcache.enable_cli=1",
         "opcache.validate_timestamps=1",
         "opcache.revalidate_freq=2",
         "date.timezone=" + timezone(),
         "variables_order=EGPCS",
+        # No cookie decides what a request is for.
+        "request_order=GP",
     ]
     command = [str(PHP), "-n"]
     for setting in settings:
@@ -141,7 +124,7 @@ def timezone() -> str:
     return "UTC"
 
 
-def php_env() -> dict:
+def php_env(state: Path) -> dict:
     env = {
         key: value for key, value in os.environ.items()
         if key in ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ")
@@ -149,7 +132,7 @@ def php_env() -> dict:
     env["PATH"] = "/usr/bin:/bin"
     env["LD_LIBRARY_PATH"] = str(PHP_DIR / "lib")
     env["PHP_CLI_SERVER_WORKERS"] = str(WORKERS)
-    env["RAST_PHPMYADMIN_STATE"] = str(STATE)
+    env["RAST_PHPMYADMIN_STATE"] = str(state)
     return env
 
 
@@ -208,11 +191,10 @@ async def php_messages(stream: asyncio.StreamReader) -> None:
             sys.stderr.flush()
 
 
-async def serve(socket: str) -> None:
-    prepare()
+async def serve(socket: str, state: Path) -> None:
     port = free_port()
     php = await asyncio.create_subprocess_exec(
-        *php_command(port), env=php_env(), cwd=str(STATE),
+        *php_command(port, state), env=php_env(state), cwd=str(state),
         stdin=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
@@ -269,7 +251,11 @@ def main(argv: list) -> None:
     if argv == ["--version"]:
         print(version())
     elif len(argv) == 2 and argv[0] == "serve":
-        asyncio.run(serve(argv[1]))
+        state = prepare()
+        try:
+            asyncio.run(serve(argv[1], state))
+        finally:
+            shutil.rmtree(state, ignore_errors=True)
     else:
         sys.exit(__doc__)
 
