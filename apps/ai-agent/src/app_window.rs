@@ -697,7 +697,7 @@ impl Window {
     }
 
     /// Open the window of RAST's own window code again with these
-    /// parameters (`{path}`, Code Editor's `{path, line}`, …).
+    /// parameters (`{path}`, Notepad's `{path, line}`, …).
     async fn open_with(&self, params: &Value) -> Result<(), String> {
         let shown = self
             .evaluate(

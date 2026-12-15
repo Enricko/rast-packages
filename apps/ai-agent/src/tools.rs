@@ -525,7 +525,7 @@ pub fn open_app_spec(
     Some(ToolSpec {
         name: OPEN_APP.into(),
         description: format!(
-            "Open one of the person's RAST apps in a window beside this chat, to show them something there: Code Editor at a file and line you wrote or are talking about, File Station at a folder, or another app. It only opens the window (reading and changing nothing), and only when the person would want it: when they ask, or to show a result.{server}The apps they may open:\n{list}",
+            "Open one of the person's RAST apps in a window beside this chat, to show them something there: Notepad at a file and line you wrote or are talking about, File Station at a folder, or another app. It only opens the window (reading and changing nothing), and only when the person would want it: when they ask, or to show a result.{server}The apps they may open:\n{list}",
             server = if person {
                 " An app you work in with use_app that has commands of its own (WordCraft, PdfCraft) opens in the person's own window of it on their desktop (while their RAST is closed: in a window on the server, which comes back to theirs when they open RAST): open_app opens it there (with a file: the file), for use_app to work on. RAST's own windows you work in run on the server. "
             } else if server {
@@ -538,7 +538,7 @@ pub fn open_app_spec(
             json!({
                 "app": {"type": "string", "enum": ids},
                 "path": {"type": "string", "description": "For apps that open a file or folder: its absolute path in the person's RAST files ('/' is their home folder)"},
-                "line": {"type": "integer", "description": "Code Editor: the line to show (1 is the first)"},
+                "line": {"type": "integer", "description": "Notepad: the line to show (1 is the first)"},
             }),
             &["app"],
         ),
@@ -2573,7 +2573,7 @@ mod tests {
         };
         let apps = vec![
             app("files", "File Station", &[]),
-            app("code", "Code Editor", &["text", ".py"]),
+            app("notepad", "Notepad", &["text", ".py"]),
         ];
         assert!(open_app_spec(&[], false, false).is_none());
         let spec = open_app_spec(&apps, false, false).unwrap();
@@ -2581,11 +2581,11 @@ mod tests {
             "- files (File Station): File Station does things. path: the folder to show"
         ));
         assert!(spec.description.contains(
-            "- code (Code Editor): Code Editor does things. path: a file it opens (text, .py)"
+            "- notepad (Notepad): Notepad does things. path: a file it opens (text, .py)"
         ));
         assert_eq!(
             spec.parameters["properties"]["app"]["enum"],
-            json!(["files", "code"])
+            json!(["files", "notepad"])
         );
         assert!(!asks_first(OPEN_APP, &json!({})));
         // Led by another account's agent, keeping something for later asks.
@@ -2602,8 +2602,8 @@ mod tests {
         };
         let open = |input: Value| open_app(&available, &input);
         assert_eq!(
-            open(json!({"app": "code", "path": "/src/main.py", "line": 12})).unwrap(),
-            "Code Editor is open at /src/main.py, line 12, beside the chat."
+            open(json!({"app": "notepad", "path": "/src/main.py", "line": 12})).unwrap(),
+            "Notepad is open at /src/main.py, line 12, beside the chat."
         );
         assert_eq!(
             open(json!({"app": "files"})).unwrap(),
@@ -2611,11 +2611,11 @@ mod tests {
         );
         assert!(open(json!({"app": "terminal"}))
             .unwrap_err()
-            .contains("they may open: files, code"));
-        assert!(open(json!({"app": "code", "path": "src/main.py"}))
+            .contains("they may open: files, notepad"));
+        assert!(open(json!({"app": "notepad", "path": "src/main.py"}))
             .unwrap_err()
             .contains("starting with '/'"));
-        assert!(open(json!({"app": "code", "line": 3}))
+        assert!(open(json!({"app": "notepad", "line": 3}))
             .unwrap_err()
             .contains("needs the file's path"));
 

@@ -96,7 +96,7 @@ export interface AskAbout {
 
 /**
  * The start of a message to RAST AI, for the person to finish: the same
- * words as Code Editor's "Ask AI", with paths RAST AI's own tools take.
+ * words as Ask AI in RAST's Notepad, with paths RAST AI's own tools take.
  */
 export function askText(home: string, about: AskAbout, shared: readonly string[] = []): string {
   const named = about.files.map((file) => {
