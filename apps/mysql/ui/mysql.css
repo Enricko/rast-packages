@@ -32,17 +32,17 @@
   border-radius: 999px;
   font-size: 12px;
   background: var(--surface-2, #eee);
-  color: var(--text-secondary, #555);
+  color: var(--text-dim, #555);
 }
 
 .mysql-pill[data-state="running"] {
-  background: rgba(46, 160, 67, 0.15);
-  color: #1f7a33;
+  background: var(--ok-soft, rgba(46, 160, 67, 0.15));
+  color: var(--ok-strong, #1f7a33);
 }
 
 .mysql-pill[data-state="starting"] {
-  background: rgba(212, 160, 23, 0.18);
-  color: #8a6400;
+  background: var(--warning-soft, rgba(212, 160, 23, 0.18));
+  color: var(--warning-strong, #8a6400);
 }
 
 .mysql-actions {
@@ -58,7 +58,7 @@
 .mysql-note,
 .mysql-hint {
   margin: 0;
-  color: var(--text-secondary, #555);
+  color: var(--text-dim, #555);
 }
 
 .mysql-details h3 {
@@ -75,7 +75,7 @@
 }
 
 .mysql-label {
-  color: var(--text-secondary, #555);
+  color: var(--text-dim, #555);
   font-size: 13px;
 }
 
@@ -86,8 +86,4 @@
   padding: 4px 6px;
   border-radius: 4px;
   background: var(--surface-2, #f3f3f3);
-}
-
-.mysql-copy {
-  font-size: 12px;
 }

@@ -22,8 +22,8 @@ export function mountMysql(ctx: AppContext): AppInstance {
   ctx.root.classList.add("mysql");
   const pill = h("span", { class: "mysql-pill" }, "…");
   const title = h("h2", { class: "mysql-title" }, "MySQL");
-  const toggle = h("button", { class: "mysql-toggle", type: "button", disabled: true }, "Switch on");
-  const admin = h("button", { class: "mysql-admin", type: "button", hidden: true }, "Open phpMyAdmin");
+  const toggle = h("button", { class: "btn mysql-toggle", type: "button", disabled: true }, "Switch on");
+  const admin = h("button", { class: "btn mysql-admin", type: "button", hidden: true }, "Open phpMyAdmin");
   const note = h("p", { class: "mysql-note" });
   const details = h("div", { class: "mysql-details", hidden: true });
   ctx.root.append(
@@ -39,7 +39,7 @@ export function mountMysql(ctx: AppContext): AppInstance {
 
   function row(label: string, value: string, copy = true): HTMLElement {
     const code = h("code", {}, value);
-    const button = h("button", { class: "mysql-copy", type: "button", title: `Copy ${label.toLowerCase()}` }, "Copy");
+    const button = h("button", { class: "btn btn-sm mysql-copy", type: "button", title: `Copy ${label.toLowerCase()}` }, "Copy");
     button.addEventListener("click", () => {
       void copyText(value).then((ok) => (ok ? ctx.toast.success("Copied") : ctx.toast.error("Could not copy")));
     });

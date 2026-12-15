@@ -47,30 +47,32 @@ class Program(unittest.TestCase):
         self.assertLess(options.index("extension=xml"), options.index("extension=dom"))
         self.assertIn(f"zend_extension={program.PHP_DIR / 'ext' / 'opcache'}.so", options)
 
-    def test_php_listens_on_loopback_and_keeps_its_files_in_the_home_folder(self):
+    def test_php_listens_on_loopback_and_keeps_its_files_to_itself(self):
         original = program.extensions
         program.extensions = lambda: []
         try:
-            command = program.php_command(4321)
+            command = program.php_command(4321, Path("/tmp/rast-phpmyadmin-x"))
         finally:
             program.extensions = original
         self.assertEqual(command[:2], [str(program.PHP), "-n"])
         self.assertIn("127.0.0.1:4321", command)
-        self.assertIn(f"session.save_path={program.SESSIONS}", command)
-        self.assertIn(f"sys_temp_dir={program.TMP}", command)
+        self.assertIn("session.save_path=/tmp/rast-phpmyadmin-x/sessions", command)
+        self.assertIn("sys_temp_dir=/tmp/rast-phpmyadmin-x/tmp", command)
+        self.assertIn("upload_tmp_dir=/tmp/rast-phpmyadmin-x/tmp", command)
+        # A cookie named "server" decides nothing.
+        self.assertIn("request_order=GP", command)
         self.assertIn("display_errors=0", command)
         self.assertEqual(command[-1], str(program.ROUTER))
-        self.assertTrue(str(program.SESSIONS).startswith(str(program.HOME)))
 
     def test_php_gets_only_what_it_needs_of_the_environment(self):
         os.environ["RAST_SECRET_TEST"] = "x"
         try:
-            env = program.php_env()
+            env = program.php_env(Path("/tmp/rast-phpmyadmin-x"))
         finally:
             del os.environ["RAST_SECRET_TEST"]
         self.assertNotIn("RAST_SECRET_TEST", env)
         self.assertEqual(env["LD_LIBRARY_PATH"], str(program.PHP_DIR / "lib"))
-        self.assertEqual(env["RAST_PHPMYADMIN_STATE"], str(program.STATE))
+        self.assertEqual(env["RAST_PHPMYADMIN_STATE"], "/tmp/rast-phpmyadmin-x")
 
     def test_a_time_zone_is_passed_on_only_when_it_is_a_name(self):
         for zone, wanted in (("Asia/Jakarta", "Asia/Jakarta"), (":Europe/Berlin", "Europe/Berlin"), ("", "UTC"), ("a b", "UTC"), ("x;y", "UTC")):
@@ -82,24 +84,20 @@ class Program(unittest.TestCase):
 
     def test_prepare_makes_a_private_folder_and_a_secret(self):
         with tempfile.TemporaryDirectory() as work:
-            saved = (program.STATE, program.SESSIONS, program.TMP, program.SECRET)
-            state = Path(work) / "state"
-            program.STATE, program.SESSIONS, program.TMP, program.SECRET = (
-                state, state / "sessions", state / "tmp", state / "secret",
-            )
+            original = tempfile.tempdir
+            tempfile.tempdir = work
             try:
-                program.prepare()
-                secret = program.SECRET.read_text()
-                (program.TMP / "twig").mkdir()
-                program.prepare()
-                self.assertEqual(program.SECRET.read_text(), secret)
-                self.assertEqual(list(program.TMP.iterdir()), [])
-                for folder in (state, state / "sessions", state / "tmp"):
-                    self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
-                self.assertEqual(program.SECRET.stat().st_mode & 0o777, 0o600)
-                self.assertEqual(len(secret.strip()), 64)
+                state, other = program.prepare(), program.prepare()
             finally:
-                program.STATE, program.SESSIONS, program.TMP, program.SECRET = saved
+                tempfile.tempdir = original
+            self.assertNotEqual(state, other)
+            self.assertEqual(state.parent, Path(work))
+            for folder in (state, state / "sessions", state / "tmp"):
+                self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+            secret = state / "secret"
+            self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(len(secret.read_text().strip()), 64)
+            self.assertNotEqual(secret.read_text(), (other / "secret").read_text())
 
 
 def release(names):
@@ -230,6 +228,46 @@ class Php(unittest.TestCase):
         self.assertEqual(shown["secret"], "ab" * 32)
         self.assertEqual(shown["temp"], str(state / "tmp"))
         self.assertFalse(shown["check"])
+
+    def servers(self, home, request, header=None):
+        """The servers phpMyAdmin knows in a request."""
+        env = {"HOME": home, "PATH": "/usr/bin:/bin"}
+        sent = f"$_SERVER['HTTP_X_RAST_SERVER_MYSQL'] = '{header}';" if header is not None else ""
+        code = (
+            f"$_REQUEST = {request}; {sent} include '{HERE / 'rast' / 'config.inc.php'}';"
+            "echo json_encode([$cfg['Servers'], isset($cfg['ServerDefault'])], JSON_FORCE_OBJECT);"
+        )
+        servers, default = json.loads(self.run_php(code, env)).values()
+        # phpMyAdmin's own default is 1: its links name any other server.
+        self.assertFalse(default)
+        return servers
+
+    def test_each_request_knows_one_server_only(self):
+        with tempfile.TemporaryDirectory() as home:
+            mysql = Path(home) / ".local/share/rast-mysql"
+            mysql.mkdir(parents=True)
+            (mysql / "client.cnf").write_text("[client]\nsocket=/home/a/own.sock\nuser=root\npassword=own\n")
+            way_in = "rast_admin_7:abcd-efgh:ijkl"
+            for request in ("[]", "['server' => '1']", "['server' => '3']", "['server' => ['2']]", "['server' => '2 ']"):
+                servers = self.servers(home, request, way_in)
+                self.assertEqual(list(servers), ["1"], request)
+                self.assertEqual((servers["1"]["socket"], servers["1"]["password"]), ("/home/a/own.sock", "own"))
+            servers = self.servers(home, "['server' => '2']", way_in)
+            self.assertEqual(list(servers), ["2"])
+            server = servers["2"]
+            self.assertEqual(server["socket"], "/run/mysqld/mysqld.sock")
+            self.assertEqual((server["user"], server["password"]), ("rast_admin_7", "abcd-efgh:ijkl"))
+            self.assertEqual(server["auth_type"], "config")
+            # RAST closed it: no way in, and not the account's own instead.
+            for header in (None, "", "rast_admin_7"):
+                server = self.servers(home, "['server' => '2']", header)["2"]
+                self.assertEqual(server["password"], "")
+                self.assertFalse(server["AllowNoPassword"])
+
+    def test_nothing_in_the_home_folder_is_run(self):
+        text = (HERE / "rast" / "config.inc.php").read_text()
+        self.assertNotIn("include", text)
+        self.assertNotIn("require", text)
 
     def test_a_strange_host_sets_no_address(self):
         with tempfile.TemporaryDirectory() as home:

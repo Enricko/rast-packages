@@ -102,6 +102,8 @@ jobs:
             chmod -R a+rX ../../pkg/phpmyadmin
             # MySQL does not run as root.
             useradd -m smoke
+            # Where the MySQL of a whole server listens (smoke starts one).
+            install -d -o smoke /run/mysqld
             su smoke -s /bin/bash -c "python3 -I package.py smoke ../../pkg/phpmyadmin"
             chown -R "$(stat -c %u:%g /work)" ../../pkg
           '
