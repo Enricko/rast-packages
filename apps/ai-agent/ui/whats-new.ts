@@ -11,6 +11,13 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.22.1",
+    date: "2026-12-15",
+    items: [
+      "RAST AI opens text files in RAST's new Notepad, at the file and line it means; Code Editor has left App Center.",
+    ],
+  },
+  {
     version: "1.22.0",
     date: "2026-12-12",
     items: [

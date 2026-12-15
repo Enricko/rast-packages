@@ -7,6 +7,15 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.22.1] - 2026-12-15
+
+Needs RAST 0.13.2 or later.
+
+### Changed
+
+- RAST AI opens text files in RAST's built-in **Notepad** at a file and line,
+  in place of Code Editor, which left App Center (`open_app`, `use_app`).
+
 ## [1.22.0] - 2026-12-12
 
 Needs RAST 0.13.2 or later.
