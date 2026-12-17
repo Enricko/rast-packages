@@ -1,4 +1,4 @@
-//! HTTP routes for RAST DB Studio below `/api/db`.
+//! HTTP routes for RAST DB Studio below `/api/db`, for administrators only.
 
 use std::{
     collections::BTreeMap,
@@ -8,6 +8,7 @@ use std::{
 };
 
 use axum::{
+    body::Body,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
@@ -20,15 +21,21 @@ use serde_json::{json, Value};
 use subtle::ConstantTimeEq as _;
 
 use crate::{
+    admin::{self, Access, UserInput},
+    backup,
     engine::{self, NewColumnDef, RowsQuery},
-    host::HostClient,
+    host::{HostClient, READ_CHUNK, UPLOAD_CHUNK},
+    import::{self, ImportBatch},
+    meta,
     model::{
-        make_id, read_store, write_store, Connection, Engine, QueryHistoryEntry, StoreData,
-        MAX_CONNECTIONS, MAX_HISTORY,
+        make_id, read_store, write_store, Connection, ConnectionInput, Engine, QueryHistoryEntry,
+        StoreData, MAX_CONNECTIONS, MAX_HISTORY,
     },
+    pool, sql,
 };
 
-const MAX_BODY: usize = 4 * 1024 * 1024;
+/// Request bodies: an import batch of 5000 wide rows fits.
+const MAX_BODY: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -41,6 +48,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(data_dir: PathBuf, token: String, host: HostClient) -> Self {
         let store = read_store(&data_dir);
+        backup::settle_after_restart(&data_dir);
         Self {
             data_dir,
             token: token.into(),
@@ -50,10 +58,7 @@ impl AppState {
     }
 
     fn snapshot(&self) -> StoreData {
-        self.store
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.store.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     fn find_conn(&self, id: &str) -> Result<Connection, Response> {
@@ -64,7 +69,7 @@ impl AppState {
             .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "not_found", "Connection not found"))
     }
 
-    fn mutate<T, F>(&self, f: F) -> Result<T, String>
+    pub fn mutate<T, F>(&self, f: F) -> Result<T, String>
     where
         F: FnOnce(&mut StoreData) -> Result<T, String>,
     {
@@ -72,6 +77,18 @@ impl AppState {
         let out = f(&mut guard)?;
         write_store(&self.data_dir, &guard)?;
         Ok(out)
+    }
+
+    /// Remember the SSH key a connection saw first.
+    pub fn learn_host_key(&self, id: &str, key: &str) {
+        let _ = self.mutate(|s| {
+            if let Some(conn) = s.connections.iter_mut().find(|c| c.id == id) {
+                if conn.ssh.host_key.is_empty() {
+                    conn.ssh.host_key = key.to_string();
+                }
+            }
+            Ok(())
+        });
     }
 }
 
@@ -83,41 +100,58 @@ pub fn unix_now() -> i64 {
 }
 
 pub fn router(state: AppState) -> Router {
+    let c = "/api/db/connections/{id}";
     Router::new()
         .route("/api/db/discover", get(discover))
         .route("/api/db/autoconnect", post(autoconnect))
-        .route("/api/db/connections", get(list_connections).post(create_connection))
         .route(
-            "/api/db/connections/{id}",
-            patch(update_connection).delete(delete_connection),
+            "/api/db/connections",
+            get(list_connections).post(create_connection),
         )
-        .route("/api/db/connections/{id}/test", post(test_connection))
+        .route("/api/db/connections/test", post(test_draft))
+        .route(c, patch(update_connection).delete(delete_connection))
+        .route(&format!("{c}/test"), post(test_connection))
+        .route(&format!("{c}/duplicate"), post(duplicate_connection))
         .route(
-            "/api/db/connections/{id}/databases",
+            &format!("{c}/databases"),
             get(list_databases).post(create_database),
         )
+        .route(&format!("{c}/databases/{{db}}"), delete(drop_database))
         .route(
-            "/api/db/connections/{id}/databases/{db}",
-            delete(drop_database),
-        )
-        .route(
-            "/api/db/connections/{id}/tables",
+            &format!("{c}/tables"),
             get(list_tables).post(create_table).delete(drop_table),
         )
+        .route(&format!("{c}/tables/truncate"), post(truncate_table))
+        .route(&format!("{c}/structure"), get(get_structure))
         .route(
-            "/api/db/connections/{id}/tables/truncate",
-            post(truncate_table),
-        )
-        .route("/api/db/connections/{id}/structure", get(get_structure))
-        .route(
-            "/api/db/connections/{id}/rows",
+            &format!("{c}/rows"),
             get(get_rows)
                 .post(insert_row)
                 .patch(update_row)
                 .delete(delete_row),
         )
-        .route("/api/db/connections/{id}/query", post(run_query))
-        .route("/api/db/connections/{id}/export", get(export_table))
+        .route(&format!("{c}/query"), post(run_query))
+        .route(&format!("{c}/explain"), post(explain))
+        .route(&format!("{c}/schema-map"), get(schema_map))
+        .route(&format!("{c}/import"), post(import_rows))
+        .route(&format!("{c}/export"), get(export_table))
+        .route(
+            &format!("{c}/users"),
+            get(list_users)
+                .post(create_user)
+                .patch(update_user)
+                .delete(drop_user),
+        )
+        .route(&format!("{c}/users/grants"), get(user_grants))
+        .route(&format!("{c}/users/access"), post(set_access))
+        .route(&format!("{c}/backups"), post(start_backup))
+        .route("/api/db/backups", get(list_backups))
+        .route("/api/db/backups/import", post(import_backup))
+        .route("/api/db/backups/{bid}", delete(delete_backup))
+        .route("/api/db/backups/{bid}/cancel", post(cancel_backup))
+        .route("/api/db/backups/{bid}/restore", post(restore_backup))
+        .route("/api/db/backups/{bid}/save", post(save_backup))
+        .route("/api/db/backups/{bid}/download", get(download_backup))
         .route("/api/db/history", get(list_history).delete(clear_history))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(state.clone(), admins_only))
@@ -136,6 +170,10 @@ fn bad(code: &str, msg: impl Into<String>) -> Response {
     refuse(StatusCode::BAD_REQUEST, code, msg)
 }
 
+fn not_found(msg: String) -> Response {
+    refuse(StatusCode::NOT_FOUND, "not_found", msg)
+}
+
 async fn admins_only(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let headers = request.headers();
     let given = headers
@@ -143,9 +181,13 @@ async fn admins_only(State(state): State<AppState>, request: Request, next: Next
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if state.token.is_empty() || !bool::from(given.as_bytes().ct_eq(state.token.as_bytes())) {
-        return refuse(StatusCode::UNAUTHORIZED, "not_rast", "Only RAST may access RAST DB Studio");
+        return refuse(
+            StatusCode::UNAUTHORIZED,
+            "not_rast",
+            "Only RAST may access RAST DB Studio",
+        );
     }
-    if !is_admin(headers) {
+    if admin_user(headers).is_none() {
         return refuse(
             StatusCode::FORBIDDEN,
             "admins_only",
@@ -155,20 +197,60 @@ async fn admins_only(State(state): State<AppState>, request: Request, next: Next
     next.run(request).await
 }
 
-fn admin_user_id(headers: &HeaderMap) -> Option<i64> {
-    headers
+/// The administrator making the request: their RAST id and name.
+fn admin_user(headers: &HeaderMap) -> Option<(i64, String)> {
+    let user = headers
         .get("x-rast-user")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .filter(|u| u["admin"] == true)
-        .and_then(|u| u["id"].as_i64())
+        .filter(|u| u["admin"] == true)?;
+    let id = user["id"].as_i64()?;
+    let name = user["username"]
+        .as_str()
+        .or_else(|| user["name"].as_str())
+        .unwrap_or("")
+        .to_string();
+    Some((id, name))
 }
 
-fn is_admin(headers: &HeaderMap) -> bool {
-    admin_user_id(headers).is_some()
+fn user_id(headers: &HeaderMap) -> i64 {
+    admin_user(headers).map(|(id, _)| id).unwrap_or(0)
+}
+
+fn user_name(headers: &HeaderMap) -> String {
+    admin_user(headers).map(|(_, n)| n).unwrap_or_default()
 }
 
 type Answer = Result<Response, Response>;
+
+fn db_or_default(conn: &Connection, database: String) -> String {
+    if database.trim().is_empty() {
+        conn.database.clone()
+    } else {
+        database
+    }
+}
+
+/// Changes are refused through a read-only connection.
+fn writable(conn: &Connection) -> Result<(), Response> {
+    if conn.read_only {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "read_only",
+            format!(
+                "{} is read-only: change that in its settings first",
+                conn.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn upstream(e: String) -> Response {
+    refuse(StatusCode::BAD_GATEWAY, "db_error", e)
+}
+
+// --- Connections ------------------------------------------------------------
 
 async fn discover(State(state): State<AppState>) -> Answer {
     let found = engine::discover_local(&state.data_dir).await;
@@ -176,12 +258,9 @@ async fn discover(State(state): State<AppState>) -> Answer {
 }
 
 async fn autoconnect(State(state): State<AppState>, headers: HeaderMap) -> Answer {
-    let Some(user_id) = admin_user_id(&headers) else {
-        return Err(refuse(StatusCode::FORBIDDEN, "admins_only", "Administrator required"));
-    };
     let ans = state
         .host
-        .post_json("/v1/db/local", &json!({ "userId": user_id }))
+        .post_json("/v1/db/local", &json!({ "userId": user_id(&headers) }))
         .await
         .map_err(|e| refuse(StatusCode::BAD_GATEWAY, "autoconnect_failed", e))?;
 
@@ -189,34 +268,37 @@ async fn autoconnect(State(state): State<AppState>, headers: HeaderMap) -> Answe
     let errors = ans["errors"].clone();
     let now = unix_now();
     let mut added = 0usize;
+    let mut changed = Vec::new();
 
     state
         .mutate(|store| {
             for srv in servers {
-                let Some(id) = srv["id"].as_str() else { continue };
+                let Some(id) = srv["id"].as_str() else {
+                    continue;
+                };
                 let engine = match srv["engine"].as_str() {
                     Some("postgres") => Engine::Postgres,
                     Some("mysql") => Engine::Mysql,
                     _ => continue,
                 };
-                let conn = Connection {
-                    id: id.to_string(),
-                    name: srv["name"].as_str().unwrap_or("Local Server").to_string(),
-                    engine,
-                    host: srv["host"].as_str().unwrap_or("127.0.0.1").to_string(),
-                    port: srv["port"].as_u64().unwrap_or(engine.default_port() as u64) as u16,
-                    username: srv["username"].as_str().unwrap_or("rast_db_studio").to_string(),
-                    password: srv["password"].as_str().unwrap_or("").to_string(),
-                    database: srv["database"].as_str().unwrap_or("").to_string(),
-                    file_path: String::new(),
-                    ssl: false,
-                    created_at: now,
-                };
+                let mut conn = Connection::new(id.to_string(), engine, now);
+                conn.name = srv["name"].as_str().unwrap_or("This server").to_string();
+                conn.host = srv["host"].as_str().unwrap_or("127.0.0.1").to_string();
+                conn.port = srv["port"].as_u64().unwrap_or(engine.default_port() as u64) as u16;
+                conn.username = srv["username"]
+                    .as_str()
+                    .unwrap_or("rast_db_studio")
+                    .to_string();
+                conn.password = srv["password"].as_str().unwrap_or("").to_string();
+                conn.database = srv["database"].as_str().unwrap_or("").to_string();
+                conn.local = true;
                 if let Some(existing) = store.connections.iter_mut().find(|c| c.id == id) {
                     existing.password = conn.password;
                     existing.host = conn.host;
                     existing.port = conn.port;
                     existing.username = conn.username;
+                    existing.local = true;
+                    changed.push(existing.id.clone());
                 } else {
                     store.connections.insert(0, conn);
                     added += 1;
@@ -225,7 +307,10 @@ async fn autoconnect(State(state): State<AppState>, headers: HeaderMap) -> Answe
             Ok(())
         })
         .map_err(|e| bad("save_failed", e))?;
-
+    for id in changed {
+        pool::forget(&id).await;
+    }
+    state.host.changed("connections").await;
     let items: Vec<Value> = state
         .snapshot()
         .connections
@@ -245,99 +330,35 @@ async fn list_connections(State(state): State<AppState>) -> Answer {
     Ok(Json(json!({ "items": items })).into_response())
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ConnectionInput {
-    name: String,
-    engine: Engine,
-    #[serde(default)]
-    host: String,
-    #[serde(default)]
-    port: u16,
-    #[serde(default)]
-    username: String,
-    #[serde(default)]
-    password: String,
-    #[serde(default)]
-    database: String,
-    #[serde(default)]
-    file_path: String,
-    #[serde(default)]
-    ssl: bool,
-}
-
 async fn create_connection(
     State(state): State<AppState>,
     Json(input): Json<ConnectionInput>,
 ) -> Answer {
-    let name = input.name.trim().to_string();
-    if name.is_empty() || name.len() > 80 {
-        return Err(bad("bad_name", "Connection name must be 1–80 characters"));
-    }
+    let engine = input
+        .engine
+        .ok_or_else(|| bad("bad_engine", "Choose PostgreSQL, MySQL or SQLite"))?;
     let now = unix_now();
-    let conn = Connection {
-        id: make_id("conn", now),
-        name,
-        engine: input.engine,
-        host: if input.engine == Engine::Sqlite {
-            String::new()
-        } else if input.host.trim().is_empty() {
-            "127.0.0.1".into()
-        } else {
-            input.host.trim().to_string()
-        },
-        port: if input.port == 0 {
-            input.engine.default_port()
-        } else {
-            input.port
-        },
-        username: if input.username.trim().is_empty() {
-            input.engine.default_user().into()
-        } else {
-            input.username.trim().to_string()
-        },
-        password: input.password,
-        database: if input.database.trim().is_empty() {
-            input.engine.default_database().into()
-        } else {
-            input.database.trim().to_string()
-        },
-        file_path: input.file_path.trim().to_string(),
-        ssl: input.ssl,
-        created_at: now,
-    };
-    if conn.engine == Engine::Sqlite && conn.file_path.is_empty() {
-        return Err(bad("bad_file", "SQLite requires a file name or path (e.g. app.db)"));
-    }
+    let mut conn = Connection::new(make_id("conn", now), engine, now);
+    input
+        .apply(&mut conn)
+        .map_err(|e| bad("bad_connection", e))?;
     let added = state
         .mutate(|s| {
             if s.connections.len() >= MAX_CONNECTIONS {
-                return Err(format!("At most {MAX_CONNECTIONS} connections are supported"));
+                return Err(format!("At most {MAX_CONNECTIONS} connections are kept"));
             }
             s.connections.push(conn.clone());
             Ok(conn)
         })
         .map_err(|e| bad("save_failed", e))?;
+    state.host.changed("connections").await;
     Ok(Json(json!({ "connection": added.public_view() })).into_response())
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ConnectionPatch {
-    name: Option<String>,
-    host: Option<String>,
-    port: Option<u16>,
-    username: Option<String>,
-    password: Option<String>,
-    database: Option<String>,
-    file_path: Option<String>,
-    ssl: Option<bool>,
 }
 
 async fn update_connection(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(patch): Json<ConnectionPatch>,
+    Json(input): Json<ConnectionInput>,
 ) -> Answer {
     let updated = state
         .mutate(|s| {
@@ -346,40 +367,36 @@ async fn update_connection(
                 .iter_mut()
                 .find(|c| c.id == id)
                 .ok_or_else(|| "Connection not found".to_string())?;
-            if let Some(name) = patch.name {
-                let t = name.trim();
-                if t.is_empty() || t.len() > 80 {
-                    return Err("Connection name must be 1–80 characters".into());
-                }
-                conn.name = t.to_string();
-            }
-            if let Some(host) = patch.host {
-                conn.host = host.trim().to_string();
-            }
-            if let Some(port) = patch.port {
-                conn.port = port;
-            }
-            if let Some(user) = patch.username {
-                conn.username = user.trim().to_string();
-            }
-            if let Some(pw) = patch.password {
-                if !pw.is_empty() {
-                    conn.password = pw;
-                }
-            }
-            if let Some(db) = patch.database {
-                conn.database = db.trim().to_string();
-            }
-            if let Some(fp) = patch.file_path {
-                conn.file_path = fp.trim().to_string();
-            }
-            if let Some(ssl) = patch.ssl {
-                conn.ssl = ssl;
-            }
-            Ok(conn.clone())
+            let mut next = conn.clone();
+            input.apply(&mut next)?;
+            *conn = next.clone();
+            Ok(next)
         })
         .map_err(|e| bad("update_failed", e))?;
+    pool::forget(&id).await;
+    state.host.changed("connections").await;
     Ok(Json(json!({ "connection": updated.public_view() })).into_response())
+}
+
+async fn duplicate_connection(State(state): State<AppState>, Path(id): Path<String>) -> Answer {
+    let source = state.find_conn(&id)?;
+    let now = unix_now();
+    let copy = state
+        .mutate(|s| {
+            if s.connections.len() >= MAX_CONNECTIONS {
+                return Err(format!("At most {MAX_CONNECTIONS} connections are kept"));
+            }
+            let mut copy = source.clone();
+            copy.id = make_id("conn", now);
+            copy.name = format!("{} (copy)", source.name).chars().take(80).collect();
+            copy.local = false;
+            copy.created_at = now;
+            s.connections.push(copy.clone());
+            Ok(copy)
+        })
+        .map_err(|e| bad("save_failed", e))?;
+    state.host.changed("connections").await;
+    Ok(Json(json!({ "connection": copy.public_view() })).into_response())
 }
 
 async fn delete_connection(State(state): State<AppState>, Path(id): Path<String>) -> Answer {
@@ -392,7 +409,9 @@ async fn delete_connection(State(state): State<AppState>, Path(id): Path<String>
             }
             Ok(())
         })
-        .map_err(|e| refuse(StatusCode::NOT_FOUND, "not_found", e))?;
+        .map_err(not_found)?;
+    pool::forget(&id).await;
+    state.host.changed("connections").await;
     Ok(Json(json!({ "ok": true })).into_response())
 }
 
@@ -401,14 +420,68 @@ async fn test_connection(State(state): State<AppState>, Path(id): Path<String>) 
     let res = engine::test_connection(&state.data_dir, &conn)
         .await
         .map_err(|e| refuse(StatusCode::BAD_GATEWAY, "connect_failed", e))?;
+    if let Some(key) = res.learned_key.as_deref() {
+        state.learn_host_key(&id, key);
+        state.host.changed("connections").await;
+    }
     Ok(Json(res).into_response())
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DraftInput {
+    /// Settings of a saved connection being edited: its secrets fill in
+    /// what the form left empty.
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(flatten)]
+    input: ConnectionInput,
+}
+
+/// Try settings before saving them, on a pool used once.
+async fn test_draft(State(state): State<AppState>, Json(draft): Json<DraftInput>) -> Answer {
+    let now = unix_now();
+    let mut conn = match draft.id.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) => state.find_conn(id)?,
+        None => {
+            let engine = draft
+                .input
+                .engine
+                .ok_or_else(|| bad("bad_engine", "Choose PostgreSQL, MySQL or SQLite"))?;
+            let mut conn = Connection::new(format!("draft-{now}"), engine, now);
+            conn.name = "Test".into();
+            conn
+        }
+    };
+    draft
+        .input
+        .apply(&mut conn)
+        .map_err(|e| bad("bad_connection", e))?;
+    conn.id = format!("draft-{now}-{}", conn.id);
+    let started = std::time::Instant::now();
+    let (pool, tunnel, host_key) = pool::probe(&conn)
+        .await
+        .map_err(|e| refuse(StatusCode::BAD_GATEWAY, "connect_failed", e))?;
+    let version = engine::server_version(&pool).await;
+    pool::close_probe(pool).await;
+    drop(tunnel);
+    let version = version.map_err(|e| refuse(StatusCode::BAD_GATEWAY, "connect_failed", e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "version": version,
+        "elapsedMs": started.elapsed().as_millis() as u64,
+        "sshHostKey": host_key,
+    }))
+    .into_response())
+}
+
+// --- Databases and tables ---------------------------------------------------
 
 async fn list_databases(State(state): State<AppState>, Path(id): Path<String>) -> Answer {
     let conn = state.find_conn(&id)?;
     let items = engine::list_databases(&state.data_dir, &conn)
         .await
-        .map_err(|e| refuse(StatusCode::BAD_GATEWAY, "db_error", e))?;
+        .map_err(upstream)?;
     Ok(Json(json!({ "items": items })).into_response())
 }
 
@@ -419,30 +492,51 @@ struct CreateDbInput {
 
 async fn create_database(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(input): Json<CreateDbInput>,
 ) -> Answer {
     let conn = state.find_conn(&id)?;
+    writable(&conn)?;
     engine::create_database(&conn, &input.name)
         .await
         .map_err(|e| bad("create_db_failed", e))?;
+    state
+        .host
+        .audit(
+            "db.database.create",
+            user_id(&headers),
+            &input.name,
+            "ok",
+            &conn.name,
+        )
+        .await;
     let items = engine::list_databases(&state.data_dir, &conn)
         .await
-        .map_err(|e| refuse(StatusCode::BAD_GATEWAY, "db_error", e))?;
+        .map_err(upstream)?;
+    state.host.changed(&format!("databases:{id}")).await;
     Ok(Json(json!({ "items": items })).into_response())
 }
 
 async fn drop_database(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((id, db)): Path<(String, String)>,
 ) -> Answer {
     let conn = state.find_conn(&id)?;
+    writable(&conn)?;
+    pool::forget(&id).await;
     engine::drop_database(&conn, &db)
         .await
         .map_err(|e| bad("drop_db_failed", e))?;
+    state
+        .host
+        .audit("db.database.drop", user_id(&headers), &db, "ok", &conn.name)
+        .await;
     let items = engine::list_databases(&state.data_dir, &conn)
         .await
-        .map_err(|e| refuse(StatusCode::BAD_GATEWAY, "db_error", e))?;
+        .map_err(upstream)?;
+    state.host.changed(&format!("databases:{id}")).await;
     Ok(Json(json!({ "items": items })).into_response())
 }
 
@@ -450,6 +544,8 @@ async fn drop_database(
 struct DbQuery {
     #[serde(default)]
     database: String,
+    #[serde(default)]
+    schema: String,
 }
 
 async fn list_tables(
@@ -458,15 +554,24 @@ async fn list_tables(
     Query(q): Query<DbQuery>,
 ) -> Answer {
     let conn = state.find_conn(&id)?;
-    let db = if q.database.is_empty() {
-        conn.database.clone()
-    } else {
-        q.database
-    };
+    let db = db_or_default(&conn, q.database);
     let items = engine::list_tables(&state.data_dir, &conn, &db)
         .await
-        .map_err(|e| refuse(StatusCode::BAD_GATEWAY, "db_error", e))?;
+        .map_err(upstream)?;
     Ok(Json(json!({ "items": items })).into_response())
+}
+
+async fn schema_map(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<DbQuery>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    let db = db_or_default(&conn, q.database);
+    let map = meta::schema_map(&conn, &db, &q.schema)
+        .await
+        .map_err(upstream)?;
+    Ok(Json(map).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -495,11 +600,8 @@ async fn create_table(
     Json(input): Json<CreateTableInput>,
 ) -> Answer {
     let conn = state.find_conn(&id)?;
-    let db = if input.database.is_empty() {
-        conn.database.clone()
-    } else {
-        input.database
-    };
+    writable(&conn)?;
+    let db = db_or_default(&conn, input.database);
     let sql = engine::create_table(
         &state.data_dir,
         &conn,
@@ -510,6 +612,7 @@ async fn create_table(
     )
     .await
     .map_err(|e| bad("create_table_failed", e))?;
+    state.host.changed(&format!("tables:{id}:{db}")).await;
     Ok(Json(json!({ "ok": true, "sql": sql })).into_response())
 }
 
@@ -519,14 +622,12 @@ async fn drop_table(
     Query(q): Query<TableQuery>,
 ) -> Answer {
     let conn = state.find_conn(&id)?;
-    let db = if q.database.is_empty() {
-        conn.database.clone()
-    } else {
-        q.database
-    };
+    writable(&conn)?;
+    let db = db_or_default(&conn, q.database);
     engine::drop_table(&state.data_dir, &conn, &db, &q.schema, &q.table)
         .await
         .map_err(|e| bad("drop_table_failed", e))?;
+    state.host.changed(&format!("tables:{id}:{db}")).await;
     Ok(Json(json!({ "ok": true })).into_response())
 }
 
@@ -545,14 +646,12 @@ async fn truncate_table(
     Json(input): Json<TableActionInput>,
 ) -> Answer {
     let conn = state.find_conn(&id)?;
-    let db = if input.database.is_empty() {
-        conn.database.clone()
-    } else {
-        input.database
-    };
+    writable(&conn)?;
+    let db = db_or_default(&conn, input.database);
     engine::truncate_table(&state.data_dir, &conn, &db, &input.schema, &input.table)
         .await
         .map_err(|e| bad("truncate_table_failed", e))?;
+    state.host.changed(&format!("tables:{id}:{db}")).await;
     Ok(Json(json!({ "ok": true })).into_response())
 }
 
@@ -562,16 +661,14 @@ async fn get_structure(
     Query(q): Query<TableQuery>,
 ) -> Answer {
     let conn = state.find_conn(&id)?;
-    let db = if q.database.is_empty() {
-        conn.database.clone()
-    } else {
-        q.database
-    };
+    let db = db_or_default(&conn, q.database);
     let st = engine::table_structure(&state.data_dir, &conn, &db, &q.schema, &q.table)
         .await
         .map_err(|e| bad("structure_failed", e))?;
     Ok(Json(st).into_response())
 }
+
+// --- Rows -------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -601,11 +698,7 @@ async fn get_rows(
     Query(p): Query<RowsParams>,
 ) -> Answer {
     let conn = state.find_conn(&id)?;
-    let db = if p.database.is_empty() {
-        conn.database.clone()
-    } else {
-        p.database
-    };
+    let db = db_or_default(&conn, p.database);
     let page = engine::table_rows(
         &state.data_dir,
         &conn,
@@ -641,14 +734,22 @@ async fn insert_row(
     Json(input): Json<InsertRowInput>,
 ) -> Answer {
     let conn = state.find_conn(&id)?;
-    let db = if input.database.is_empty() {
-        conn.database.clone()
-    } else {
-        input.database
-    };
-    engine::insert_row(&state.data_dir, &conn, &db, &input.schema, &input.table, &input.values)
-        .await
-        .map_err(|e| bad("insert_failed", e))?;
+    writable(&conn)?;
+    let db = db_or_default(&conn, input.database);
+    engine::insert_row(
+        &state.data_dir,
+        &conn,
+        &db,
+        &input.schema,
+        &input.table,
+        &input.values,
+    )
+    .await
+    .map_err(|e| bad("insert_failed", e))?;
+    state
+        .host
+        .changed(&format!("rows:{id}:{db}:{}", input.table))
+        .await;
     Ok(Json(json!({ "ok": true })).into_response())
 }
 
@@ -669,11 +770,8 @@ async fn update_row(
     Json(input): Json<UpdateRowInput>,
 ) -> Answer {
     let conn = state.find_conn(&id)?;
-    let db = if input.database.is_empty() {
-        conn.database.clone()
-    } else {
-        input.database
-    };
+    writable(&conn)?;
+    let db = db_or_default(&conn, input.database);
     let affected = engine::update_row(
         &state.data_dir,
         &conn,
@@ -685,6 +783,10 @@ async fn update_row(
     )
     .await
     .map_err(|e| bad("update_failed", e))?;
+    state
+        .host
+        .changed(&format!("rows:{id}:{db}:{}", input.table))
+        .await;
     Ok(Json(json!({ "ok": true, "rowsAffected": affected })).into_response())
 }
 
@@ -704,17 +806,44 @@ async fn delete_row(
     Json(input): Json<DeleteRowInput>,
 ) -> Answer {
     let conn = state.find_conn(&id)?;
-    let db = if input.database.is_empty() {
-        conn.database.clone()
-    } else {
-        input.database
-    };
-    let affected =
-        engine::delete_row(&state.data_dir, &conn, &db, &input.schema, &input.table, &input.pk)
-            .await
-            .map_err(|e| bad("delete_failed", e))?;
+    writable(&conn)?;
+    let db = db_or_default(&conn, input.database);
+    let affected = engine::delete_row(
+        &state.data_dir,
+        &conn,
+        &db,
+        &input.schema,
+        &input.table,
+        &input.pk,
+    )
+    .await
+    .map_err(|e| bad("delete_failed", e))?;
+    state
+        .host
+        .changed(&format!("rows:{id}:{db}:{}", input.table))
+        .await;
     Ok(Json(json!({ "ok": true, "rowsAffected": affected })).into_response())
 }
+
+async fn import_rows(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(mut batch): Json<ImportBatch>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    writable(&conn)?;
+    batch.database = db_or_default(&conn, batch.database);
+    let inserted = import::import_rows(&conn, &batch)
+        .await
+        .map_err(|e| bad("import_failed", e))?;
+    state
+        .host
+        .changed(&format!("rows:{id}:{}:{}", batch.database, batch.table))
+        .await;
+    Ok(Json(json!({ "inserted": inserted })).into_response())
+}
+
+// --- SQL --------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct QueryInput {
@@ -725,16 +854,13 @@ struct QueryInput {
 
 async fn run_query(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(input): Json<QueryInput>,
 ) -> Answer {
     let conn = state.find_conn(&id)?;
-    let db = if input.database.is_empty() {
-        conn.database.clone()
-    } else {
-        input.database
-    };
-    let res = engine::run_query(&state.data_dir, &conn, &db, &input.sql).await;
+    let db = db_or_default(&conn, input.database);
+    let res = sql::run_script(&conn, &db, &input.sql).await;
     let now = unix_now();
     let elapsed = res.as_ref().map(|r| r.elapsed_ms).unwrap_or(0);
     let _ = state.mutate(|s| {
@@ -749,6 +875,7 @@ async fn run_query(
                 ok: res.is_ok(),
                 elapsed_ms: elapsed,
                 ran_at: now,
+                user: user_name(&headers),
             },
         );
         if s.history.len() > MAX_HISTORY {
@@ -756,8 +883,22 @@ async fn run_query(
         }
         Ok(())
     });
+    state.host.changed("history").await;
     let out = res.map_err(|e| bad("query_failed", e))?;
     Ok(Json(out).into_response())
+}
+
+async fn explain(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<QueryInput>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    let db = db_or_default(&conn, input.database);
+    let plan = sql::explain(&conn, &db, &input.sql)
+        .await
+        .map_err(|e| bad("explain_failed", e))?;
+    Ok(Json(json!({ "plan": plan })).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -781,11 +922,7 @@ async fn export_table(
     Query(p): Query<ExportParams>,
 ) -> Answer {
     let conn = state.find_conn(&id)?;
-    let db = if p.database.is_empty() {
-        conn.database.clone()
-    } else {
-        p.database
-    };
+    let db = db_or_default(&conn, p.database);
     let (body, content_type) =
         engine::export_table(&state.data_dir, &conn, &db, &p.schema, &p.table, &p.format)
             .await
@@ -800,7 +937,14 @@ async fn export_table(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
-    let filename = format!("{}.{ext}", if safe_name.is_empty() { "export" } else { &safe_name });
+    let filename = format!(
+        "{}.{ext}",
+        if safe_name.is_empty() {
+            "export"
+        } else {
+            &safe_name
+        }
+    );
     Ok((
         [
             (header::CONTENT_TYPE, content_type.to_string()),
@@ -823,5 +967,474 @@ async fn clear_history(State(state): State<AppState>) -> Answer {
         s.history.clear();
         Ok(())
     });
+    state.host.changed("history").await;
     Ok(Json(json!({ "items": [] })).into_response())
+}
+
+// --- Users ------------------------------------------------------------------
+
+async fn list_users(State(state): State<AppState>, Path(id): Path<String>) -> Answer {
+    let conn = state.find_conn(&id)?;
+    let users = admin::list_users(&conn).await.map_err(upstream)?;
+    Ok(Json(json!({ "items": users })).into_response())
+}
+
+async fn create_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<UserInput>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    writable(&conn)?;
+    admin::create_user(&conn, &input)
+        .await
+        .map_err(|e| bad("user_failed", e))?;
+    state
+        .host
+        .audit(
+            "db.user.create",
+            user_id(&headers),
+            &input.name,
+            "ok",
+            &conn.name,
+        )
+        .await;
+    state.host.changed(&format!("users:{id}")).await;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+async fn update_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<UserInput>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    writable(&conn)?;
+    admin::update_user(&conn, &input)
+        .await
+        .map_err(|e| bad("user_failed", e))?;
+    state
+        .host
+        .audit(
+            "db.user.update",
+            user_id(&headers),
+            &input.name,
+            "ok",
+            &conn.name,
+        )
+        .await;
+    state.host.changed(&format!("users:{id}")).await;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct UserKey {
+    name: String,
+    #[serde(default)]
+    host: String,
+}
+
+async fn drop_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(key): Query<UserKey>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    writable(&conn)?;
+    admin::drop_user(&conn, &key.name, &key.host)
+        .await
+        .map_err(|e| bad("user_failed", e))?;
+    state
+        .host
+        .audit(
+            "db.user.drop",
+            user_id(&headers),
+            &key.name,
+            "ok",
+            &conn.name,
+        )
+        .await;
+    state.host.changed(&format!("users:{id}")).await;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+async fn user_grants(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(key): Query<UserKey>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    let grants = admin::grants(&conn, &key.name, &key.host)
+        .await
+        .map_err(|e| bad("grants_failed", e))?;
+    Ok(Json(grants).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct AccessInput {
+    name: String,
+    #[serde(default)]
+    host: String,
+    database: String,
+    access: Access,
+}
+
+async fn set_access(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<AccessInput>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    writable(&conn)?;
+    admin::set_access(
+        &conn,
+        &input.name,
+        &input.host,
+        &input.database,
+        input.access,
+    )
+    .await
+    .map_err(|e| bad("access_failed", e))?;
+    state
+        .host
+        .audit(
+            "db.user.access",
+            user_id(&headers),
+            &input.name,
+            "ok",
+            &format!("{}: {:?} on {}", conn.name, input.access, input.database),
+        )
+        .await;
+    state.host.changed(&format!("users:{id}")).await;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+// --- Backups ----------------------------------------------------------------
+
+async fn list_backups(State(state): State<AppState>) -> Answer {
+    Ok(Json(json!({ "items": backup::list(&state.data_dir) })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct BackupInput {
+    #[serde(default)]
+    database: String,
+    #[serde(default)]
+    what: String,
+}
+
+async fn start_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<BackupInput>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    let db = db_or_default(&conn, input.database);
+    if conn.engine != Engine::Sqlite && db.trim().is_empty() {
+        return Err(bad("bad_database", "Choose a database to back up"));
+    }
+    let made = backup::new_backup(&conn, &db, &input.what, &user_name(&headers), unix_now());
+    backup::save_meta(&state.data_dir, &made).map_err(|e| bad("backup_failed", e))?;
+    let job = made.clone();
+    let task_state = state.clone();
+    let uid = user_id(&headers);
+    tokio::spawn(async move {
+        let done = backup::run_backup(task_state.data_dir.clone(), conn, job).await;
+        task_state
+            .host
+            .audit("db.backup", uid, &done.database, &done.status, &done.error)
+            .await;
+        task_state.host.changed("backups").await;
+    });
+    state.host.changed("backups").await;
+    Ok(Json(json!({ "backup": made })).into_response())
+}
+
+async fn cancel_backup(State(state): State<AppState>, Path(bid): Path<String>) -> Answer {
+    let mut found = backup::find(&state.data_dir, &bid).map_err(not_found)?;
+    if found.status == "running" {
+        found.status = "cancelled".into();
+        let _ = backup::save_meta(&state.data_dir, &found);
+        backup::cancel(&bid);
+    }
+    state.host.changed("backups").await;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+async fn delete_backup(State(state): State<AppState>, Path(bid): Path<String>) -> Answer {
+    backup::delete(&state.data_dir, &bid).map_err(|e| bad("delete_failed", e))?;
+    state.host.changed("backups").await;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreInput {
+    connection_id: String,
+    #[serde(default)]
+    database: String,
+    /// Make this database first.
+    #[serde(default)]
+    create: bool,
+}
+
+async fn restore_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(bid): Path<String>,
+    Json(input): Json<RestoreInput>,
+) -> Answer {
+    let found = backup::find(&state.data_dir, &bid).map_err(not_found)?;
+    if found.status != "done" {
+        return Err(bad("not_ready", "This backup did not finish"));
+    }
+    let conn = state.find_conn(&input.connection_id)?;
+    writable(&conn)?;
+    let db = db_or_default(&conn, input.database);
+    if conn.engine != Engine::Sqlite && db.trim().is_empty() {
+        return Err(bad("bad_database", "Choose the database to restore into"));
+    }
+    if input.create && conn.engine != Engine::Sqlite {
+        engine::create_database(&conn, &db)
+            .await
+            .map_err(|e| bad("create_db_failed", e))?;
+        state.host.changed(&format!("databases:{}", conn.id)).await;
+    }
+    let job = make_id("r", unix_now());
+    let result = backup::restore(&state.data_dir, &conn, &found, &db, &job).await;
+    let uid = user_id(&headers);
+    let target = format!("{} / {db}", conn.name);
+    match result {
+        Ok(notices) => {
+            state
+                .host
+                .audit(
+                    "db.restore",
+                    uid,
+                    &db,
+                    "ok",
+                    &format!("{} into {target}", found.id),
+                )
+                .await;
+            state
+                .host
+                .changed(&format!("tables:{}:{db}", conn.id))
+                .await;
+            Ok(Json(json!({ "ok": true, "notices": notices })).into_response())
+        }
+        Err(e) => {
+            state.host.audit("db.restore", uid, &db, "failed", &e).await;
+            Err(bad("restore_failed", e))
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveInput {
+    /// A folder in the person's files.
+    dir: String,
+}
+
+/// Copy a backup into the person's files.
+async fn save_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(bid): Path<String>,
+    Json(input): Json<SaveInput>,
+) -> Answer {
+    let found = backup::find(&state.data_dir, &bid).map_err(not_found)?;
+    if found.status != "done" {
+        return Err(bad("not_ready", "This backup did not finish"));
+    }
+    let path = backup::file_path(&state.data_dir, &found);
+    let size = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| bad("save_failed", e.to_string()))?
+        .len();
+    let uid = user_id(&headers);
+    let (upload, name) = state
+        .host
+        .upload_init(uid, &input.dir, &found.download_name(), size)
+        .await
+        .map_err(|e| bad("save_failed", e))?;
+    let copied = async {
+        use tokio::io::AsyncReadExt as _;
+        let mut file = tokio::fs::File::open(&path)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut offset = 0u64;
+        let mut buf = vec![0u8; UPLOAD_CHUNK];
+        loop {
+            let mut filled = 0;
+            while filled < buf.len() {
+                let n = file
+                    .read(&mut buf[filled..])
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
+                break;
+            }
+            state
+                .host
+                .upload_chunk(&upload, offset, &buf[..filled])
+                .await?;
+            offset += filled as u64;
+        }
+        state.host.upload_complete(&upload).await
+    }
+    .await;
+    match copied {
+        Ok(entry) => {
+            let dir = input.dir.trim_end_matches('/');
+            Ok(
+                Json(json!({ "path": format!("{dir}/{name}"), "entry": entry["entry"] }))
+                    .into_response(),
+            )
+        }
+        Err(e) => {
+            state.host.upload_cancel(&upload).await;
+            Err(bad("save_failed", e))
+        }
+    }
+}
+
+/// Stream a backup to the browser.
+async fn download_backup(State(state): State<AppState>, Path(bid): Path<String>) -> Answer {
+    let found = backup::find(&state.data_dir, &bid).map_err(not_found)?;
+    let file = tokio::fs::File::open(backup::file_path(&state.data_dir, &found))
+        .await
+        .map_err(|_| not_found("This backup's file is gone".into()))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/gzip".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{}\"", found.download_name()),
+            ),
+        ],
+        Body::from_stream(file_stream(file)),
+    )
+        .into_response())
+}
+
+fn file_stream(
+    file: tokio::fs::File,
+) -> impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> {
+    futures_util::stream::unfold(Some(file), |file| async move {
+        use tokio::io::AsyncReadExt as _;
+        let mut file = file?;
+        let mut buf = vec![0u8; 256 * 1024];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(buf), Some(file)))
+            }
+            Err(e) => Some((Err(e), None)),
+        }
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportBackupInput {
+    /// A file in the person's files: .sql, .sql.gz, or for SQLite a
+    /// database file (gzipped or not).
+    path: String,
+    connection_id: String,
+    #[serde(default)]
+    database: String,
+}
+
+/// Bring a dump from the person's files in as a backup, ready to restore.
+async fn import_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ImportBackupInput>,
+) -> Answer {
+    let conn = state.find_conn(&input.connection_id)?;
+    let uid = user_id(&headers);
+    let db = db_or_default(&conn, input.database);
+    let mut made = backup::new_backup(&conn, &db, "all", &user_name(&headers), unix_now());
+    made.imported = true;
+    made.tool = input.path.rsplit('/').next().unwrap_or("").to_string();
+    let out = backup::file_path(&state.data_dir, &made);
+    crate::model::ensure_private_dir(&backup::dir(&state.data_dir))
+        .map_err(|e| bad("import_failed", e))?;
+    let copied = async {
+        let (first, size) = state
+            .host
+            .read_range(uid, &input.path, 0, READ_CHUNK)
+            .await?;
+        let gz = backup::is_gzip(&first);
+        if conn.engine == Engine::Sqlite && !gz && !first.starts_with(b"SQLite format 3\0") {
+            return Err("This file is not a SQLite database".to_string());
+        }
+        let target = out.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        let writer = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            use std::io::Write as _;
+            let file = std::fs::File::create(&target).map_err(|e| e.to_string())?;
+            if gz {
+                let mut w = std::io::BufWriter::new(file);
+                while let Some(chunk) = rx.blocking_recv() {
+                    w.write_all(&chunk).map_err(|e| e.to_string())?;
+                }
+                w.flush().map_err(|e| e.to_string())
+            } else {
+                let mut w = flate2::write::GzEncoder::new(
+                    std::io::BufWriter::new(file),
+                    flate2::Compression::new(6),
+                );
+                while let Some(chunk) = rx.blocking_recv() {
+                    w.write_all(&chunk).map_err(|e| e.to_string())?;
+                }
+                w.finish()
+                    .map_err(|e| e.to_string())?
+                    .flush()
+                    .map_err(|e| e.to_string())
+            }
+        });
+        let mut offset = first.len() as u64;
+        tx.send(first).await.map_err(|e| e.to_string())?;
+        while offset < size {
+            let (chunk, _) = state
+                .host
+                .read_range(uid, &input.path, offset, READ_CHUNK)
+                .await?;
+            if chunk.is_empty() {
+                break;
+            }
+            offset += chunk.len() as u64;
+            tx.send(chunk).await.map_err(|e| e.to_string())?;
+        }
+        drop(tx);
+        writer.await.map_err(|e| e.to_string())??;
+        Ok(())
+    }
+    .await;
+    match copied {
+        Ok(()) => {
+            made.status = "done".into();
+            made.size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+            made.finished_at = unix_now();
+            backup::save_meta(&state.data_dir, &made).map_err(|e| bad("import_failed", e))?;
+            state.host.changed("backups").await;
+            Ok(Json(json!({ "backup": made })).into_response())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&out);
+            Err(bad("import_failed", e))
+        }
+    }
 }

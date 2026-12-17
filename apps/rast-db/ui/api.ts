@@ -1,0 +1,277 @@
+// RAST DB Studio's server (`/api/db`, RAST's proxy to bin/rast-db): the
+// shapes it answers and one function per route.
+
+import type { ApiClient } from "../../core/api";
+import type { ForeignKey } from "./erd";
+import type { Dialect, MapTable } from "./sqltext";
+
+export const API = "/api/db";
+
+export type Engine = Dialect;
+export type SslMode = "disable" | "prefer" | "require" | "verify-ca" | "verify-full";
+
+export interface SshView {
+  enabled: boolean;
+  host: string;
+  port: number;
+  username: string;
+  auth: "password" | "key";
+  hasPassword: boolean;
+  hasPrivateKey: boolean;
+  hasPassphrase: boolean;
+  hostKey: string;
+}
+
+export interface Connection {
+  id: string;
+  name: string;
+  engine: Engine;
+  host: string;
+  port: number;
+  username: string;
+  hasPassword: boolean;
+  database: string;
+  filePath: string;
+  sslMode: SslMode;
+  sslCa: string;
+  hasSslCert: boolean;
+  hasSslKey: boolean;
+  ssh: SshView;
+  kind: "" | "development" | "test" | "production";
+  readOnly: boolean;
+  folder: string;
+  local: boolean;
+  createdAt: number;
+}
+
+/** What the connection form sends (empty secrets keep the saved ones). */
+export interface ConnectionInput {
+  name?: string;
+  engine?: Engine;
+  host?: string;
+  port?: number;
+  username?: string;
+  password?: string;
+  database?: string;
+  filePath?: string;
+  sslMode?: SslMode;
+  sslCa?: string;
+  sslCert?: string;
+  sslKey?: string;
+  ssh?: {
+    enabled?: boolean;
+    host?: string;
+    port?: number;
+    username?: string;
+    auth?: "password" | "key";
+    password?: string;
+    privateKey?: string;
+    passphrase?: string;
+  };
+  kind?: string;
+  readOnly?: boolean;
+  folder?: string;
+  clear?: string[];
+}
+
+export interface DatabaseInfo {
+  name: string;
+  sizeBytes: number | null;
+  protected: boolean;
+}
+
+export interface TableInfo {
+  schema: string;
+  name: string;
+  kind: string;
+  rowCount: number | null;
+  sizeBytes: number | null;
+}
+
+export interface ColumnInfo {
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  defaultValue: string | null;
+  primaryKey: boolean;
+  extra: string;
+}
+
+export interface TableStructure {
+  schema: string;
+  table: string;
+  columns: ColumnInfo[];
+  indexes: Array<{ name: string; unique: boolean; definition: string }>;
+  foreignKeys: Array<{ name: string; column: string; refTable: string; refColumn: string }>;
+}
+
+export interface RowsPage {
+  columns: string[];
+  primaryKeys: string[];
+  rows: Array<Record<string, unknown>>;
+  total: number;
+  limit: number;
+  offset: number;
+  elapsedMs: number;
+}
+
+export interface ResultSet {
+  columns: string[];
+  rows: unknown[][];
+  truncated: boolean;
+  rowsAffected: number | null;
+}
+
+export interface ScriptResult {
+  results: ResultSet[];
+  statements: number;
+  elapsedMs: number;
+}
+
+export interface SchemaMap {
+  tables: MapTable[];
+  foreignKeys: ForeignKey[];
+  truncated: boolean;
+}
+
+export interface DbUser {
+  name: string;
+  host: string;
+  canLogin: boolean;
+  superuser: boolean;
+  createDb: boolean;
+  createRole: boolean;
+  memberOf: string[];
+  plugin: string;
+  current: boolean;
+}
+
+export type Access = "none" | "read" | "write" | "all";
+
+export interface Backup {
+  id: string;
+  connectionId: string;
+  connectionName: string;
+  engine: Engine;
+  database: string;
+  what: "all" | "schema" | "data";
+  status: "running" | "done" | "failed" | "cancelled";
+  error: string;
+  size: number;
+  createdAt: number;
+  finishedAt: number;
+  tool: string;
+  imported: boolean;
+  user: string;
+}
+
+export interface HistoryEntry {
+  id: string;
+  connectionId: string;
+  connectionName: string;
+  database: string;
+  sql: string;
+  ok: boolean;
+  elapsedMs: number;
+  ranAt: number;
+  user: string;
+}
+
+export interface NewColumn {
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  primaryKey: boolean;
+  autoIncrement: boolean;
+  defaultValue: string;
+}
+
+const c = (id: string): string => `${API}/connections/${encodeURIComponent(id)}`;
+
+/** Every call of the window, on RAST's API client. */
+export function dbApi(api: ApiClient) {
+  return {
+    connections: () => api.get<{ items: Connection[] }>(`${API}/connections`).then((r) => r.items),
+    autoconnect: () =>
+      api.post<{ items: Connection[]; added: number; errors: unknown }>(`${API}/autoconnect`, {}),
+    discover: () =>
+      api.get<{ postgresListening: boolean; mysqlListening: boolean; sqliteFiles: string[] }>(`${API}/discover`),
+    createConnection: (input: ConnectionInput) =>
+      api.post<{ connection: Connection }>(`${API}/connections`, input).then((r) => r.connection),
+    updateConnection: (id: string, input: ConnectionInput) =>
+      api.patch<{ connection: Connection }>(c(id), input).then((r) => r.connection),
+    duplicateConnection: (id: string) =>
+      api.post<{ connection: Connection }>(`${c(id)}/duplicate`, {}).then((r) => r.connection),
+    deleteConnection: (id: string) => api.del<{ ok: boolean }>(c(id)),
+    test: (id: string) => api.post<{ version: string; elapsedMs: number }>(`${c(id)}/test`, {}),
+    testDraft: (input: ConnectionInput & { id?: string }) =>
+      api.post<{ version: string; elapsedMs: number; sshHostKey: string | null }>(`${API}/connections/test`, input),
+    databases: (id: string) => api.get<{ items: DatabaseInfo[] }>(`${c(id)}/databases`).then((r) => r.items),
+    createDatabase: (id: string, name: string) =>
+      api.post<{ items: DatabaseInfo[] }>(`${c(id)}/databases`, { name }).then((r) => r.items),
+    dropDatabase: (id: string, db: string) =>
+      api.del<{ items: DatabaseInfo[] }>(`${c(id)}/databases/${encodeURIComponent(db)}`).then((r) => r.items),
+    tables: (id: string, database: string) =>
+      api.get<{ items: TableInfo[] }>(`${c(id)}/tables`, { database }).then((r) => r.items),
+    createTable: (id: string, database: string, schema: string, table: string, columns: NewColumn[]) =>
+      api.post<{ sql: string }>(`${c(id)}/tables`, { database, schema, table, columns }),
+    dropTable: (id: string, database: string, schema: string, table: string) =>
+      api.del<{ ok: boolean }>(`${c(id)}/tables`, { database, schema, table }),
+    truncateTable: (id: string, database: string, schema: string, table: string) =>
+      api.post<{ ok: boolean }>(`${c(id)}/tables/truncate`, { database, schema, table }),
+    structure: (id: string, database: string, schema: string, table: string) =>
+      api.get<TableStructure>(`${c(id)}/structure`, { database, schema, table }),
+    rows: (
+      id: string,
+      q: { database: string; schema: string; table: string; limit: number; offset: number; orderBy?: string; orderDir?: string; search?: string },
+    ) => api.get<RowsPage>(`${c(id)}/rows`, q),
+    insertRow: (id: string, database: string, schema: string, table: string, values: Record<string, unknown>) =>
+      api.post<{ ok: boolean }>(`${c(id)}/rows`, { database, schema, table, values }),
+    updateRow: (
+      id: string,
+      database: string,
+      schema: string,
+      table: string,
+      pk: Record<string, unknown>,
+      values: Record<string, unknown>,
+    ) => api.patch<{ rowsAffected: number }>(`${c(id)}/rows`, { database, schema, table, pk, values }),
+    deleteRow: (id: string, database: string, schema: string, table: string, pk: Record<string, unknown>) =>
+      api.request<{ rowsAffected: number }>("DELETE", `${c(id)}/rows`, { database, schema, table, pk }),
+    query: (id: string, database: string, sql: string, signal?: AbortSignal) =>
+      api.post<ScriptResult>(`${c(id)}/query`, { database, sql }, { signal }),
+    explain: (id: string, database: string, sql: string) =>
+      api.post<{ plan: string }>(`${c(id)}/explain`, { database, sql }).then((r) => r.plan),
+    schemaMap: (id: string, database: string, schema = "") =>
+      api.get<SchemaMap>(`${c(id)}/schema-map`, { database, schema }),
+    importRows: (
+      id: string,
+      batch: { database: string; schema: string; table: string; columns: string[]; rows: Array<Array<string | null>> },
+    ) => api.post<{ inserted: number }>(`${c(id)}/import`, batch).then((r) => r.inserted),
+    exportUrl: (id: string, database: string, schema: string, table: string, format: string) =>
+      `${c(id)}/export?${new URLSearchParams({ database, schema, table, format }).toString()}`,
+    users: (id: string) => api.get<{ items: DbUser[] }>(`${c(id)}/users`).then((r) => r.items),
+    createUser: (id: string, input: Record<string, unknown>) => api.post<{ ok: boolean }>(`${c(id)}/users`, input),
+    updateUser: (id: string, input: Record<string, unknown>) => api.patch<{ ok: boolean }>(`${c(id)}/users`, input),
+    dropUser: (id: string, name: string, host: string) => api.del<{ ok: boolean }>(`${c(id)}/users`, { name, host }),
+    grants: (id: string, name: string, host: string) =>
+      api.get<{ lines: string[] }>(`${c(id)}/users/grants`, { name, host }).then((r) => r.lines),
+    setAccess: (id: string, name: string, host: string, database: string, access: Access) =>
+      api.post<{ ok: boolean }>(`${c(id)}/users/access`, { name, host, database, access }),
+    backups: () => api.get<{ items: Backup[] }>(`${API}/backups`).then((r) => r.items),
+    startBackup: (id: string, database: string, what: string) =>
+      api.post<{ backup: Backup }>(`${c(id)}/backups`, { database, what }).then((r) => r.backup),
+    cancelBackup: (bid: string) => api.post<{ ok: boolean }>(`${API}/backups/${encodeURIComponent(bid)}/cancel`, {}),
+    deleteBackup: (bid: string) => api.del<{ ok: boolean }>(`${API}/backups/${encodeURIComponent(bid)}`),
+    restoreBackup: (bid: string, connectionId: string, database: string, create: boolean) =>
+      api.post<{ notices: string }>(`${API}/backups/${encodeURIComponent(bid)}/restore`, { connectionId, database, create }),
+    saveBackup: (bid: string, dir: string) =>
+      api.post<{ path: string }>(`${API}/backups/${encodeURIComponent(bid)}/save`, { dir }).then((r) => r.path),
+    importBackup: (path: string, connectionId: string, database: string) =>
+      api.post<{ backup: Backup }>(`${API}/backups/import`, { path, connectionId, database }).then((r) => r.backup),
+    downloadUrl: (bid: string) => `${API}/backups/${encodeURIComponent(bid)}/download`,
+    history: () => api.get<{ items: HistoryEntry[] }>(`${API}/history`).then((r) => r.items),
+    clearHistory: () => api.del<{ items: HistoryEntry[] }>(`${API}/history`),
+  };
+}
+
+export type DbApi = ReturnType<typeof dbApi>;

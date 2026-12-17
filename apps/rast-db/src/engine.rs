@@ -9,20 +9,18 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sqlx::{
-    mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlRow, MySqlSslMode},
-    postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSslMode},
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow},
-    AssertSqlSafe, Column as _, MySqlPool, PgPool, Row as _, SqlitePool, TypeInfo as _, ValueRef as _,
+    mysql::MySqlRow, postgres::PgRow, sqlite::SqliteRow, AssertSqlSafe, Column as _, Row as _,
+    TypeInfo as _, ValueRef as _,
 };
 use tokio::net::TcpStream;
 
-use crate::model::{
-    is_protected_db, quote_mysql, quote_pg, resolve_sqlite_path, sqlite_dir, validate_db_name,
-    validate_ident, Connection, Engine,
+use crate::{
+    model::{
+        is_protected_db, quote_mysql, quote_pg, resolve_sqlite_path, sqlite_dir, validate_db_name,
+        validate_ident, Connection, Engine,
+    },
+    pool::{mysql_pool, pg_pool, sqlite_pool},
 };
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-const MAX_QUERY_ROWS: usize = 1000;
 const MAX_EXPORT_ROWS: usize = 10_000;
 
 #[derive(Debug, Serialize)]
@@ -39,6 +37,9 @@ pub struct TestResult {
     pub ok: bool,
     pub version: String,
     pub elapsed_ms: u64,
+    /// The SSH server's key when this sign-in learned it.
+    #[serde(skip)]
+    pub learned_key: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -109,17 +110,6 @@ pub struct RowsPage {
     pub elapsed_ms: u64,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QueryResult {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<Value>>,
-    pub row_count: usize,
-    pub truncated: bool,
-    pub rows_affected: Option<u64>,
-    pub elapsed_ms: u64,
-}
-
 pub async fn discover_local(data_dir: &Path) -> Discovery {
     let pg = tokio::time::timeout(
         Duration::from_millis(250),
@@ -156,133 +146,58 @@ pub async fn discover_local(data_dir: &Path) -> Discovery {
     }
 }
 
-async fn pg_pool(conn: &Connection, database: Option<&str>) -> Result<PgPool, String> {
-    let db = database
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| (!conn.database.trim().is_empty()).then_some(conn.database.as_str()))
-        .unwrap_or("postgres");
-    let host = if conn.host.trim().is_empty() {
-        "127.0.0.1"
-    } else {
-        conn.host.trim()
-    };
-    let port = if conn.port == 0 { 5432 } else { conn.port };
-    let user = if conn.username.trim().is_empty() {
-        "postgres"
-    } else {
-        conn.username.trim()
-    };
-    let mut opts = PgConnectOptions::new()
-        .host(host)
-        .port(port)
-        .username(user)
-        .database(db)
-        .ssl_mode(if conn.ssl {
-            PgSslMode::Require
-        } else {
-            PgSslMode::Prefer
-        });
-    if !conn.password.is_empty() {
-        opts = opts.password(&conn.password);
-    }
-    PgPoolOptions::new()
-        .max_connections(2)
-        .acquire_timeout(CONNECT_TIMEOUT)
-        .connect_with(opts)
-        .await
-        .map_err(|e| format!("PostgreSQL connection failed: {e}"))
-}
-
-async fn mysql_pool(conn: &Connection, database: Option<&str>) -> Result<MySqlPool, String> {
-    let host = if conn.host.trim().is_empty() {
-        "127.0.0.1"
-    } else {
-        conn.host.trim()
-    };
-    let port = if conn.port == 0 { 3306 } else { conn.port };
-    let user = if conn.username.trim().is_empty() {
-        "root"
-    } else {
-        conn.username.trim()
-    };
-    let mut opts = MySqlConnectOptions::new()
-        .host(host)
-        .port(port)
-        .username(user)
-        .ssl_mode(if conn.ssl {
-            MySqlSslMode::Required
-        } else {
-            MySqlSslMode::Preferred
-        });
-    if !conn.password.is_empty() {
-        opts = opts.password(&conn.password);
-    }
-    let db = database
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| (!conn.database.trim().is_empty()).then_some(conn.database.as_str()));
-    if let Some(db) = db {
-        opts = opts.database(db);
-    }
-    MySqlPoolOptions::new()
-        .max_connections(2)
-        .acquire_timeout(CONNECT_TIMEOUT)
-        .connect_with(opts)
-        .await
-        .map_err(|e| format!("MySQL connection failed: {e}"))
-}
-
-async fn sqlite_pool(data_dir: &Path, conn: &Connection) -> Result<SqlitePool, String> {
-    let path = resolve_sqlite_path(data_dir, &conn.file_path)?;
-    let opts = SqliteConnectOptions::new()
-        .filename(&path)
-        .create_if_missing(true);
-    SqlitePoolOptions::new()
-        .max_connections(2)
-        .acquire_timeout(CONNECT_TIMEOUT)
-        .connect_with(opts)
-        .await
-        .map_err(|e| format!("SQLite open failed: {e}"))
-}
-
-pub async fn test_connection(data_dir: &Path, conn: &Connection) -> Result<TestResult, String> {
-    let started = Instant::now();
-    let version = match conn.engine {
-        Engine::Postgres => {
-            let pool = pg_pool(conn, None).await?;
+/// The server's name and version, as a test answer shows it.
+pub async fn server_version(pool: &crate::pool::DbPool) -> Result<String, String> {
+    use crate::pool::DbPool;
+    match pool {
+        DbPool::Pg(p) => {
             let ver: String = sqlx::query_scalar("SELECT version()")
-                .fetch_one(&pool)
+                .fetch_one(p)
                 .await
                 .map_err(|e| e.to_string())?;
-            pool.close().await;
-            ver.split(',').next().unwrap_or(&ver).trim().to_string()
+            Ok(ver.split(',').next().unwrap_or(&ver).trim().to_string())
         }
-        Engine::Mysql => {
-            let pool = mysql_pool(conn, None).await?;
-            let ver: String = sqlx::query_scalar("SELECT VERSION()")
-                .fetch_one(&pool)
+        DbPool::My(p) => {
+            let ver: String = sqlx::query_scalar("SELECT CAST(VERSION() AS CHAR)")
+                .fetch_one(p)
                 .await
                 .map_err(|e| e.to_string())?;
-            pool.close().await;
-            format!("MySQL / MariaDB {ver}")
+            Ok(if ver.contains("MariaDB") {
+                format!("MariaDB {}", ver.split("-MariaDB").next().unwrap_or(&ver))
+            } else {
+                format!("MySQL {ver}")
+            })
         }
-        Engine::Sqlite => {
-            let pool = sqlite_pool(data_dir, conn).await?;
+        DbPool::Lite(p) => {
             let ver: String = sqlx::query_scalar("SELECT sqlite_version()")
-                .fetch_one(&pool)
+                .fetch_one(p)
                 .await
                 .map_err(|e| e.to_string())?;
-            pool.close().await;
-            format!("SQLite {ver}")
+            Ok(format!("SQLite {ver}"))
         }
-    };
+    }
+}
+
+/// Sign in afresh (a pool of its own, never one already open: a password
+/// changed since then shows here) and ask the server for its version.
+pub async fn test_connection(_data_dir: &Path, conn: &Connection) -> Result<TestResult, String> {
+    let started = Instant::now();
+    let (pool, tunnel, learned_key) = crate::pool::probe(conn).await?;
+    let version = server_version(&pool).await;
+    crate::pool::close_probe(pool).await;
+    drop(tunnel);
     Ok(TestResult {
         ok: true,
-        version,
+        version: version?,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        learned_key,
     })
 }
 
-pub async fn list_databases(data_dir: &Path, conn: &Connection) -> Result<Vec<DatabaseInfo>, String> {
+pub async fn list_databases(
+    data_dir: &Path,
+    conn: &Connection,
+) -> Result<Vec<DatabaseInfo>, String> {
     match conn.engine {
         Engine::Postgres => {
             let pool = pg_pool(conn, None).await?;
@@ -293,7 +208,6 @@ pub async fn list_databases(data_dir: &Path, conn: &Connection) -> Result<Vec<Da
             .fetch_all(&pool)
             .await
             .map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(rows
                 .into_iter()
                 .map(|r| {
@@ -320,7 +234,6 @@ pub async fn list_databases(data_dir: &Path, conn: &Connection) -> Result<Vec<Da
             .fetch_all(&pool)
             .await
             .map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(rows
                 .into_iter()
                 .map(|r| {
@@ -337,8 +250,7 @@ pub async fn list_databases(data_dir: &Path, conn: &Connection) -> Result<Vec<Da
         }
         Engine::Sqlite => {
             let path = resolve_sqlite_path(data_dir, &conn.file_path)?;
-            let pool = sqlite_pool(data_dir, conn).await?;
-            pool.close().await;
+            sqlite_pool(conn).await?;
             let size = std::fs::metadata(&path).ok().map(|m| m.len() as i64);
             Ok(vec![DatabaseInfo {
                 name: "main".into(),
@@ -359,7 +271,6 @@ pub async fn create_database(conn: &Connection, name: &str) -> Result<(), String
                 .execute(&pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(())
         }
         Engine::Mysql => {
@@ -372,10 +283,11 @@ pub async fn create_database(conn: &Connection, name: &str) -> Result<(), String
                 .execute(&pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(())
         }
-        Engine::Sqlite => Err("SQLite uses one database per file; add a new SQLite connection instead.".into()),
+        Engine::Sqlite => {
+            Err("SQLite uses one database per file; add a new SQLite connection instead.".into())
+        }
     }
 }
 
@@ -392,7 +304,6 @@ pub async fn drop_database(conn: &Connection, name: &str) -> Result<(), String> 
                 .execute(&pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(())
         }
         Engine::Mysql => {
@@ -402,7 +313,6 @@ pub async fn drop_database(conn: &Connection, name: &str) -> Result<(), String> 
                 .execute(&pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(())
         }
         Engine::Sqlite => Err("Cannot drop SQLite main database".into()),
@@ -410,7 +320,7 @@ pub async fn drop_database(conn: &Connection, name: &str) -> Result<(), String> 
 }
 
 pub async fn list_tables(
-    data_dir: &Path,
+    _data_dir: &Path,
     conn: &Connection,
     database: &str,
 ) -> Result<Vec<TableInfo>, String> {
@@ -431,7 +341,6 @@ pub async fn list_tables(
             .fetch_all(&pool)
             .await
             .map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(rows
                 .into_iter()
                 .map(|r| TableInfo {
@@ -459,7 +368,6 @@ pub async fn list_tables(
             .fetch_all(&pool)
             .await
             .map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(rows
                 .into_iter()
                 .map(|r| TableInfo {
@@ -472,7 +380,7 @@ pub async fn list_tables(
                 .collect())
         }
         Engine::Sqlite => {
-            let pool = sqlite_pool(data_dir, conn).await?;
+            let pool = sqlite_pool(conn).await?;
             let rows = sqlx::query(
                 "SELECT name, type FROM sqlite_master \
                  WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
@@ -486,7 +394,10 @@ pub async fn list_tables(
                 let name: String = r.try_get("name").unwrap_or_default();
                 let kind: String = r.try_get("type").unwrap_or_else(|_| "table".into());
                 let count_sql = format!("SELECT COUNT(*) FROM {}", quote_pg(&name));
-                let row_count: Option<i64> = sqlx::query_scalar(AssertSqlSafe(count_sql)).fetch_one(&pool).await.ok();
+                let row_count: Option<i64> = sqlx::query_scalar(AssertSqlSafe(count_sql))
+                    .fetch_one(&pool)
+                    .await
+                    .ok();
                 out.push(TableInfo {
                     schema: "main".into(),
                     name,
@@ -495,14 +406,13 @@ pub async fn list_tables(
                     size_bytes: None,
                 });
             }
-            pool.close().await;
             Ok(out)
         }
     }
 }
 
 pub async fn table_structure(
-    data_dir: &Path,
+    _data_dir: &Path,
     conn: &Connection,
     database: &str,
     schema: &str,
@@ -611,7 +521,6 @@ pub async fn table_structure(
                 })
                 .collect();
 
-            pool.close().await;
             Ok(TableStructure {
                 schema,
                 table,
@@ -698,7 +607,6 @@ pub async fn table_structure(
                 })
                 .collect();
 
-            pool.close().await;
             Ok(TableStructure {
                 schema: db,
                 table,
@@ -708,7 +616,7 @@ pub async fn table_structure(
             })
         }
         Engine::Sqlite => {
-            let pool = sqlite_pool(data_dir, conn).await?;
+            let pool = sqlite_pool(conn).await?;
             let pragma_cols = format!("PRAGMA table_info({})", quote_pg(&table));
             let col_rows = sqlx::query(AssertSqlSafe(pragma_cols))
                 .fetch_all(&pool)
@@ -741,7 +649,11 @@ pub async fn table_structure(
                 .into_iter()
                 .map(|r| {
                     let name: String = r.try_get("name").unwrap_or_default();
-                    let def: String = r.try_get::<Option<String>, _>("sql").ok().flatten().unwrap_or_default();
+                    let def: String = r
+                        .try_get::<Option<String>, _>("sql")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
                     let unique = def.to_ascii_uppercase().contains("UNIQUE");
                     IndexInfo {
                         name,
@@ -752,7 +664,10 @@ pub async fn table_structure(
                 .collect();
 
             let fk_sql = format!("PRAGMA foreign_key_list({})", quote_pg(&table));
-            let fk_rows = sqlx::query(AssertSqlSafe(fk_sql)).fetch_all(&pool).await.unwrap_or_default();
+            let fk_rows = sqlx::query(AssertSqlSafe(fk_sql))
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default();
             let foreign_keys = fk_rows
                 .into_iter()
                 .enumerate()
@@ -764,7 +679,6 @@ pub async fn table_structure(
                 })
                 .collect();
 
-            pool.close().await;
             Ok(TableStructure {
                 schema: "main".into(),
                 table,
@@ -817,7 +731,11 @@ pub async fn table_rows(
     match conn.engine {
         Engine::Postgres => {
             let pool = pg_pool(conn, Some(&q.database)).await?;
-            let fq = format!("{}.{}", quote_pg(&structure.schema), quote_pg(&structure.table));
+            let fq = format!(
+                "{}.{}",
+                quote_pg(&structure.schema),
+                quote_pg(&structure.table)
+            );
             // Cast every non-primitive column cleanly to text so NUMERIC/ENUM/ARRAY/INET never fail binary decode.
             let select_cols = structure
                 .columns
@@ -866,7 +784,9 @@ pub async fn table_rows(
             };
 
             let data_rows = if let Some(ref like) = like_param {
-                let sql = format!("SELECT {select_expr} FROM {fq}{where_sql}{order_sql} LIMIT $2 OFFSET $3");
+                let sql = format!(
+                    "SELECT {select_expr} FROM {fq}{where_sql}{order_sql} LIMIT $2 OFFSET $3"
+                );
                 sqlx::query(AssertSqlSafe(sql))
                     .bind(like)
                     .bind(limit)
@@ -895,7 +815,6 @@ pub async fn table_rows(
                     map
                 })
                 .collect();
-            pool.close().await;
             Ok(RowsPage {
                 columns: col_names,
                 primary_keys: pks,
@@ -908,11 +827,21 @@ pub async fn table_rows(
         }
         Engine::Mysql => {
             let pool = mysql_pool(conn, Some(&q.database)).await?;
-            let fq = format!("{}.{}", quote_mysql(&structure.schema), quote_mysql(&structure.table));
+            let fq = format!(
+                "{}.{}",
+                quote_mysql(&structure.schema),
+                quote_mysql(&structure.table)
+            );
             let select_cols = structure
                 .columns
                 .iter()
-                .map(|c| format!("CAST({} AS CHAR) AS {}", quote_mysql(&c.name), quote_mysql(&c.name)))
+                .map(|c| {
+                    format!(
+                        "CAST({} AS CHAR) AS {}",
+                        quote_mysql(&c.name),
+                        quote_mysql(&c.name)
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             let select_expr = if select_cols.is_empty() {
@@ -955,7 +884,8 @@ pub async fn table_rows(
                     .unwrap_or(0)
             };
 
-            let sql = format!("SELECT {select_expr} FROM {fq}{where_sql}{order_sql} LIMIT ? OFFSET ?");
+            let sql =
+                format!("SELECT {select_expr} FROM {fq}{where_sql}{order_sql} LIMIT ? OFFSET ?");
             let mut dq = sqlx::query(AssertSqlSafe(sql));
             if let Some(ref like) = like_param {
                 for _ in &col_names {
@@ -980,7 +910,6 @@ pub async fn table_rows(
                     map
                 })
                 .collect();
-            pool.close().await;
             Ok(RowsPage {
                 columns: col_names,
                 primary_keys: pks,
@@ -992,12 +921,18 @@ pub async fn table_rows(
             })
         }
         Engine::Sqlite => {
-            let pool = sqlite_pool(data_dir, conn).await?;
+            let pool = sqlite_pool(conn).await?;
             let fq = quote_pg(&structure.table);
             let select_cols = structure
                 .columns
                 .iter()
-                .map(|c| format!("CAST({} AS TEXT) AS {}", quote_pg(&c.name), quote_pg(&c.name)))
+                .map(|c| {
+                    format!(
+                        "CAST({} AS TEXT) AS {}",
+                        quote_pg(&c.name),
+                        quote_pg(&c.name)
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             let select_expr = if select_cols.is_empty() {
@@ -1040,7 +975,8 @@ pub async fn table_rows(
                     .unwrap_or(0)
             };
 
-            let sql = format!("SELECT {select_expr} FROM {fq}{where_sql}{order_sql} LIMIT ? OFFSET ?");
+            let sql =
+                format!("SELECT {select_expr} FROM {fq}{where_sql}{order_sql} LIMIT ? OFFSET ?");
             let mut dq = sqlx::query(AssertSqlSafe(sql));
             if let Some(ref like) = like_param {
                 for _ in &col_names {
@@ -1065,7 +1001,6 @@ pub async fn table_rows(
                     map
                 })
                 .collect();
-            pool.close().await;
             Ok(RowsPage {
                 columns: col_names,
                 primary_keys: pks,
@@ -1108,7 +1043,11 @@ pub async fn insert_row(
     match conn.engine {
         Engine::Postgres => {
             let pool = pg_pool(conn, Some(database)).await?;
-            let fq = format!("{}.{}", quote_pg(&structure.schema), quote_pg(&structure.table));
+            let fq = format!(
+                "{}.{}",
+                quote_pg(&structure.schema),
+                quote_pg(&structure.table)
+            );
             let cols = valid_cols
                 .iter()
                 .map(|(k, _)| quote_pg(k))
@@ -1125,7 +1064,22 @@ pub async fn insert_row(
                         .map(|c| c.data_type.as_str())
                         .unwrap_or("text");
                     // Cast from text into column's target type when PG needs explicit typing.
-                    if matches!(dt, "integer" | "bigint" | "smallint" | "boolean" | "numeric" | "real" | "double precision" | "json" | "jsonb" | "uuid" | "date" | "timestamp without time zone" | "timestamp with time zone") {
+                    if matches!(
+                        dt,
+                        "integer"
+                            | "bigint"
+                            | "smallint"
+                            | "boolean"
+                            | "numeric"
+                            | "real"
+                            | "double precision"
+                            | "json"
+                            | "jsonb"
+                            | "uuid"
+                            | "date"
+                            | "timestamp without time zone"
+                            | "timestamp with time zone"
+                    ) {
                         format!("(${}::text)::{}", i + 1, dt)
                     } else {
                         format!("${}", i + 1)
@@ -1139,12 +1093,15 @@ pub async fn insert_row(
                 q = q.bind(value_to_opt_string(v));
             }
             q.execute(&pool).await.map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(())
         }
         Engine::Mysql => {
             let pool = mysql_pool(conn, Some(database)).await?;
-            let fq = format!("{}.{}", quote_mysql(&structure.schema), quote_mysql(&structure.table));
+            let fq = format!(
+                "{}.{}",
+                quote_mysql(&structure.schema),
+                quote_mysql(&structure.table)
+            );
             let cols = valid_cols
                 .iter()
                 .map(|(k, _)| quote_mysql(k))
@@ -1157,11 +1114,10 @@ pub async fn insert_row(
                 q = q.bind(value_to_opt_string(v));
             }
             q.execute(&pool).await.map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(())
         }
         Engine::Sqlite => {
-            let pool = sqlite_pool(data_dir, conn).await?;
+            let pool = sqlite_pool(conn).await?;
             let fq = quote_pg(&structure.table);
             let cols = valid_cols
                 .iter()
@@ -1175,7 +1131,6 @@ pub async fn insert_row(
                 q = q.bind(value_to_opt_string(v));
             }
             q.execute(&pool).await.map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(())
         }
     }
@@ -1208,7 +1163,11 @@ pub async fn update_row(
     match conn.engine {
         Engine::Postgres => {
             let pool = pg_pool(conn, Some(database)).await?;
-            let fq = format!("{}.{}", quote_pg(&structure.schema), quote_pg(&structure.table));
+            let fq = format!(
+                "{}.{}",
+                quote_pg(&structure.schema),
+                quote_pg(&structure.table)
+            );
             let mut idx = 1usize;
             let sets = valid_vals
                 .iter()
@@ -1219,7 +1178,22 @@ pub async fn update_row(
                         .find(|c| &c.name == *k)
                         .map(|c| c.data_type.as_str())
                         .unwrap_or("text");
-                    let expr = if matches!(dt, "integer" | "bigint" | "smallint" | "boolean" | "numeric" | "real" | "double precision" | "json" | "jsonb" | "uuid" | "date" | "timestamp without time zone" | "timestamp with time zone") {
+                    let expr = if matches!(
+                        dt,
+                        "integer"
+                            | "bigint"
+                            | "smallint"
+                            | "boolean"
+                            | "numeric"
+                            | "real"
+                            | "double precision"
+                            | "json"
+                            | "jsonb"
+                            | "uuid"
+                            | "date"
+                            | "timestamp without time zone"
+                            | "timestamp with time zone"
+                    ) {
                         format!("{} = (${idx}::text)::{dt}", quote_pg(k))
                     } else {
                         format!("{} = ${idx}", quote_pg(k))
@@ -1247,12 +1221,15 @@ pub async fn update_row(
                 q = q.bind(value_to_opt_string(v));
             }
             let res = q.execute(&pool).await.map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(res.rows_affected())
         }
         Engine::Mysql => {
             let pool = mysql_pool(conn, Some(database)).await?;
-            let fq = format!("{}.{}", quote_mysql(&structure.schema), quote_mysql(&structure.table));
+            let fq = format!(
+                "{}.{}",
+                quote_mysql(&structure.schema),
+                quote_mysql(&structure.table)
+            );
             let sets = valid_vals
                 .iter()
                 .map(|(k, _)| format!("{} = ?", quote_mysql(k)))
@@ -1272,11 +1249,10 @@ pub async fn update_row(
                 q = q.bind(value_to_opt_string(v));
             }
             let res = q.execute(&pool).await.map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(res.rows_affected())
         }
         Engine::Sqlite => {
-            let pool = sqlite_pool(data_dir, conn).await?;
+            let pool = sqlite_pool(conn).await?;
             let fq = quote_pg(&structure.table);
             let sets = valid_vals
                 .iter()
@@ -1297,7 +1273,6 @@ pub async fn update_row(
                 q = q.bind(value_to_opt_string(v));
             }
             let res = q.execute(&pool).await.map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(res.rows_affected())
         }
     }
@@ -1322,7 +1297,11 @@ pub async fn delete_row(
     match conn.engine {
         Engine::Postgres => {
             let pool = pg_pool(conn, Some(database)).await?;
-            let fq = format!("{}.{}", quote_pg(&structure.schema), quote_pg(&structure.table));
+            let fq = format!(
+                "{}.{}",
+                quote_pg(&structure.schema),
+                quote_pg(&structure.table)
+            );
             let wheres = valid_pk
                 .iter()
                 .enumerate()
@@ -1335,12 +1314,15 @@ pub async fn delete_row(
                 q = q.bind(value_to_opt_string(v));
             }
             let res = q.execute(&pool).await.map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(res.rows_affected())
         }
         Engine::Mysql => {
             let pool = mysql_pool(conn, Some(database)).await?;
-            let fq = format!("{}.{}", quote_mysql(&structure.schema), quote_mysql(&structure.table));
+            let fq = format!(
+                "{}.{}",
+                quote_mysql(&structure.schema),
+                quote_mysql(&structure.table)
+            );
             let wheres = valid_pk
                 .iter()
                 .map(|(k, _)| format!("CAST({} AS CHAR) = ?", quote_mysql(k)))
@@ -1352,11 +1334,10 @@ pub async fn delete_row(
                 q = q.bind(value_to_opt_string(v));
             }
             let res = q.execute(&pool).await.map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(res.rows_affected())
         }
         Engine::Sqlite => {
-            let pool = sqlite_pool(data_dir, conn).await?;
+            let pool = sqlite_pool(conn).await?;
             let fq = quote_pg(&structure.table);
             let wheres = valid_pk
                 .iter()
@@ -1369,13 +1350,12 @@ pub async fn delete_row(
                 q = q.bind(value_to_opt_string(v));
             }
             let res = q.execute(&pool).await.map_err(|e| e.to_string())?;
-            pool.close().await;
             Ok(res.rows_affected())
         }
     }
 }
 
-fn decode_pg_cell(row: &PgRow, i: usize) -> Value {
+pub fn decode_pg_cell(row: &PgRow, i: usize) -> Value {
     let raw = match row.try_get_raw(i) {
         Ok(r) => r,
         Err(_) => return Value::Null,
@@ -1389,19 +1369,55 @@ fn decode_pg_cell(row: &PgRow, i: usize) -> Value {
     }
     let tn = row.columns()[i].type_info().name();
     match tn {
-        "BOOL" => row.try_get::<bool, _>(i).map(Value::Bool).unwrap_or(Value::Null),
-        "INT2" => row.try_get::<i16, _>(i).map(|v| json!(v)).unwrap_or(Value::Null),
-        "INT4" => row.try_get::<i32, _>(i).map(|v| json!(v)).unwrap_or(Value::Null),
-        "INT8" => row.try_get::<i64, _>(i).map(|v| json!(v)).unwrap_or(Value::Null),
-        "FLOAT4" => row.try_get::<f32, _>(i).map(|v| json!(v)).unwrap_or(Value::Null),
-        "FLOAT8" => row.try_get::<f64, _>(i).map(|v| json!(v)).unwrap_or(Value::Null),
+        "BOOL" => row
+            .try_get::<bool, _>(i)
+            .map(Value::Bool)
+            .unwrap_or(Value::Null),
+        "INT2" => row
+            .try_get::<i16, _>(i)
+            .map(|v| json!(v))
+            .unwrap_or(Value::Null),
+        "INT4" => row
+            .try_get::<i32, _>(i)
+            .map(|v| json!(v))
+            .unwrap_or(Value::Null),
+        "INT8" => row
+            .try_get::<i64, _>(i)
+            .map(|v| json!(v))
+            .unwrap_or(Value::Null),
+        "FLOAT4" => row
+            .try_get::<f32, _>(i)
+            .map(|v| json!(v))
+            .unwrap_or(Value::Null),
+        "FLOAT8" => row
+            .try_get::<f64, _>(i)
+            .map(|v| json!(v))
+            .unwrap_or(Value::Null),
         "JSON" | "JSONB" => row.try_get::<Value, _>(i).unwrap_or(Value::Null),
-        "UUID" => row.try_get::<uuid::Uuid, _>(i).map(|u| Value::String(u.to_string())).unwrap_or(Value::Null),
-        "TIMESTAMPTZ" => row.try_get::<chrono::DateTime<chrono::Utc>, _>(i).map(|t| Value::String(t.to_rfc3339())).unwrap_or(Value::Null),
-        "TIMESTAMP" => row.try_get::<chrono::NaiveDateTime, _>(i).map(|t| Value::String(t.to_string())).unwrap_or(Value::Null),
-        "DATE" => row.try_get::<chrono::NaiveDate, _>(i).map(|t| Value::String(t.to_string())).unwrap_or(Value::Null),
-        "TIME" => row.try_get::<chrono::NaiveTime, _>(i).map(|t| Value::String(t.to_string())).unwrap_or(Value::Null),
-        "BYTEA" => row.try_get::<Vec<u8>, _>(i).map(|b| Value::String(format!("\\x{}", hex_bytes(&b)))).unwrap_or(Value::Null),
+        "UUID" => row
+            .try_get::<uuid::Uuid, _>(i)
+            .map(|u| Value::String(u.to_string()))
+            .unwrap_or(Value::Null),
+        "TIMESTAMPTZ" => row
+            .try_get::<chrono::DateTime<chrono::Utc>, _>(i)
+            .map(|t| Value::String(t.to_rfc3339()))
+            .unwrap_or(Value::Null),
+        "TIMESTAMP" => row
+            .try_get::<chrono::NaiveDateTime, _>(i)
+            .map(|t| Value::String(t.to_string()))
+            .unwrap_or(Value::Null),
+        "DATE" => row
+            .try_get::<chrono::NaiveDate, _>(i)
+            .map(|t| Value::String(t.to_string()))
+            .unwrap_or(Value::Null),
+        "TIME" => row
+            .try_get::<chrono::NaiveTime, _>(i)
+            .map(|t| Value::String(t.to_string()))
+            .unwrap_or(Value::Null),
+        "BYTEA" => row
+            .try_get::<Vec<u8>, _>(i)
+            .map(|b| Value::String(format!("\\x{}", hex_bytes(&b))))
+            .unwrap_or(Value::Null),
         _ => row
             .try_get::<String, _>(i)
             .map(Value::String)
@@ -1409,7 +1425,7 @@ fn decode_pg_cell(row: &PgRow, i: usize) -> Value {
     }
 }
 
-fn decode_mysql_cell(row: &MySqlRow, i: usize) -> Value {
+pub fn decode_mysql_cell(row: &MySqlRow, i: usize) -> Value {
     let raw = match row.try_get_raw(i) {
         Ok(r) => r,
         Err(_) => return Value::Null,
@@ -1441,7 +1457,7 @@ fn decode_mysql_cell(row: &MySqlRow, i: usize) -> Value {
     Value::String(format!("<{}>", row.columns()[i].type_info().name()))
 }
 
-fn decode_sqlite_cell(row: &SqliteRow, i: usize) -> Value {
+pub fn decode_sqlite_cell(row: &SqliteRow, i: usize) -> Value {
     let raw = match row.try_get_raw(i) {
         Ok(r) => r,
         Err(_) => return Value::Null,
@@ -1470,169 +1486,9 @@ fn hex_bytes(bytes: &[u8]) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     if bytes.len() > 64 {
-        out.push_str("…");
+        out.push('…');
     }
     out
-}
-
-fn looks_like_select(sql: &str) -> bool {
-    let first = sql
-        .trim_start()
-        .trim_start_matches('(')
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    matches!(
-        first.as_str(),
-        "SELECT" | "WITH" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" | "PRAGMA" | "TABLE" | "VALUES"
-    ) || sql.to_ascii_uppercase().contains(" RETURNING ")
-}
-
-pub async fn run_query(
-    data_dir: &Path,
-    conn: &Connection,
-    database: &str,
-    sql: &str,
-) -> Result<QueryResult, String> {
-    let trimmed = sql.trim();
-    if trimmed.is_empty() {
-        return Err("Write a SQL query first".into());
-    }
-    let started = Instant::now();
-    let returns_rows = looks_like_select(trimmed);
-
-    match conn.engine {
-        Engine::Postgres => {
-            let pool = pg_pool(conn, Some(database)).await?;
-            if returns_rows {
-                let raw_rows = sqlx::raw_sql(AssertSqlSafe(trimmed.to_string()))
-                    .fetch_all(&pool)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                pool.close().await;
-                let columns: Vec<String> = raw_rows
-                    .first()
-                    .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
-                    .unwrap_or_default();
-                let truncated = raw_rows.len() > MAX_QUERY_ROWS;
-                let rows: Vec<Vec<Value>> = raw_rows
-                    .iter()
-                    .take(MAX_QUERY_ROWS)
-                    .map(|r| (0..columns.len()).map(|i| decode_pg_cell(r, i)).collect())
-                    .collect();
-                let row_count = rows.len();
-                Ok(QueryResult {
-                    columns,
-                    rows,
-                    row_count,
-                    truncated,
-                    rows_affected: None,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                })
-            } else {
-                let res = sqlx::raw_sql(AssertSqlSafe(trimmed.to_string()))
-                    .execute(&pool)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                pool.close().await;
-                Ok(QueryResult {
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                    row_count: 0,
-                    truncated: false,
-                    rows_affected: Some(res.rows_affected()),
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                })
-            }
-        }
-        Engine::Mysql => {
-            let pool = mysql_pool(conn, Some(database)).await?;
-            if returns_rows {
-                let raw_rows = sqlx::raw_sql(AssertSqlSafe(trimmed.to_string()))
-                    .fetch_all(&pool)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                pool.close().await;
-                let columns: Vec<String> = raw_rows
-                    .first()
-                    .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
-                    .unwrap_or_default();
-                let truncated = raw_rows.len() > MAX_QUERY_ROWS;
-                let rows: Vec<Vec<Value>> = raw_rows
-                    .iter()
-                    .take(MAX_QUERY_ROWS)
-                    .map(|r| (0..columns.len()).map(|i| decode_mysql_cell(r, i)).collect())
-                    .collect();
-                let row_count = rows.len();
-                Ok(QueryResult {
-                    columns,
-                    rows,
-                    row_count,
-                    truncated,
-                    rows_affected: None,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                })
-            } else {
-                let res = sqlx::raw_sql(AssertSqlSafe(trimmed.to_string()))
-                    .execute(&pool)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                pool.close().await;
-                Ok(QueryResult {
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                    row_count: 0,
-                    truncated: false,
-                    rows_affected: Some(res.rows_affected()),
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                })
-            }
-        }
-        Engine::Sqlite => {
-            let pool = sqlite_pool(data_dir, conn).await?;
-            if returns_rows {
-                let raw_rows = sqlx::raw_sql(AssertSqlSafe(trimmed.to_string()))
-                    .fetch_all(&pool)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                pool.close().await;
-                let columns: Vec<String> = raw_rows
-                    .first()
-                    .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
-                    .unwrap_or_default();
-                let truncated = raw_rows.len() > MAX_QUERY_ROWS;
-                let rows: Vec<Vec<Value>> = raw_rows
-                    .iter()
-                    .take(MAX_QUERY_ROWS)
-                    .map(|r| (0..columns.len()).map(|i| decode_sqlite_cell(r, i)).collect())
-                    .collect();
-                let row_count = rows.len();
-                Ok(QueryResult {
-                    columns,
-                    rows,
-                    row_count,
-                    truncated,
-                    rows_affected: None,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                })
-            } else {
-                let res = sqlx::raw_sql(AssertSqlSafe(trimmed.to_string()))
-                    .execute(&pool)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                pool.close().await;
-                Ok(QueryResult {
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                    row_count: 0,
-                    truncated: false,
-                    rows_affected: Some(res.rows_affected()),
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                })
-            }
-        }
-    }
 }
 
 pub async fn export_table(
@@ -1675,7 +1531,12 @@ pub async fn export_table(
             } else {
                 q(table)
             };
-            let cols = page.columns.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
+            let cols = page
+                .columns
+                .iter()
+                .map(|c| q(c))
+                .collect::<Vec<_>>()
+                .join(", ");
             for row in &page.rows {
                 let vals = page
                     .columns
@@ -1689,7 +1550,9 @@ pub async fn export_table(
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                out.push_str(&format!("INSERT INTO {table_ref} ({cols}) VALUES ({vals});\n"));
+                out.push_str(&format!(
+                    "INSERT INTO {table_ref} ({cols}) VALUES ({vals});\n"
+                ));
             }
             Ok((out, "text/sql; charset=utf-8"))
         }
@@ -1751,13 +1614,15 @@ fn validate_col_type(raw: &str) -> Result<String, String> {
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '(' | ')' | ',' | '_' | '[' | ']'));
     if !ok {
-        return Err(format!("Unsupported characters in column type \"{trimmed}\""));
+        return Err(format!(
+            "Unsupported characters in column type \"{trimmed}\""
+        ));
     }
     Ok(trimmed.to_string())
 }
 
 pub async fn create_table(
-    data_dir: &Path,
+    _data_dir: &Path,
     conn: &Connection,
     database: &str,
     schema: &str,
@@ -1793,7 +1658,10 @@ pub async fn create_table(
                     parts.push("NOT NULL".into());
                 }
                 if !col.default_value.trim().is_empty() && !col.auto_increment {
-                    parts.push(format!("DEFAULT {}", safe_default_expr(&col.default_value)));
+                    parts.push(format!(
+                        "DEFAULT {}",
+                        safe_default_expr(Engine::Postgres, &col.default_value)
+                    ));
                 }
             }
             Engine::Mysql => {
@@ -1804,7 +1672,10 @@ pub async fn create_table(
                 if col.auto_increment {
                     parts.push("AUTO_INCREMENT".into());
                 } else if !col.default_value.trim().is_empty() {
-                    parts.push(format!("DEFAULT {}", safe_default_expr(&col.default_value)));
+                    parts.push(format!(
+                        "DEFAULT {}",
+                        safe_default_expr(Engine::Mysql, &col.default_value)
+                    ));
                 }
             }
             Engine::Sqlite => {
@@ -1816,7 +1687,10 @@ pub async fn create_table(
                         parts.push("NOT NULL".into());
                     }
                     if !col.default_value.trim().is_empty() {
-                        parts.push(format!("DEFAULT {}", safe_default_expr(&col.default_value)));
+                        parts.push(format!(
+                            "DEFAULT {}",
+                            safe_default_expr(Engine::Sqlite, &col.default_value)
+                        ));
                     }
                 }
             }
@@ -1854,7 +1728,11 @@ pub async fn create_table(
             )
         }
         Engine::Sqlite => {
-            format!("CREATE TABLE {} (\n  {}\n)", quote_pg(&table), defs.join(",\n  "))
+            format!(
+                "CREATE TABLE {} (\n  {}\n)",
+                quote_pg(&table),
+                defs.join(",\n  ")
+            )
         }
     };
 
@@ -1865,7 +1743,6 @@ pub async fn create_table(
                 .execute(&pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            pool.close().await;
         }
         Engine::Mysql => {
             let pool = mysql_pool(conn, Some(database)).await?;
@@ -1873,38 +1750,48 @@ pub async fn create_table(
                 .execute(&pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            pool.close().await;
         }
         Engine::Sqlite => {
-            let pool = sqlite_pool(data_dir, conn).await?;
+            let pool = sqlite_pool(conn).await?;
             sqlx::query(AssertSqlSafe(sql.clone()))
                 .execute(&pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            pool.close().await;
         }
     }
     Ok(sql)
 }
 
-fn safe_default_expr(raw: &str) -> String {
+/// A column default: a keyword, a number, a complete string literal, or
+/// else text made into a literal (never SQL of its own).
+fn safe_default_expr(engine: Engine, raw: &str) -> String {
     let t = raw.trim();
     let up = t.to_ascii_uppercase();
-    if matches!(
+    let keyword = matches!(
         up.as_str(),
         "CURRENT_TIMESTAMP" | "NOW()" | "TRUE" | "FALSE" | "NULL"
-    ) || t.parse::<f64>().is_ok()
-    {
+    );
+    let number = t.parse::<f64>().is_ok()
+        && t.chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'));
+    // 'text' with only doubled quotes inside, and no backslash (MySQL reads
+    // those as escapes).
+    let literal = t.len() >= 2
+        && t.starts_with('\'')
+        && t.ends_with('\'')
+        && !t[1..t.len() - 1].replace("''", "").contains('\'')
+        && !t.contains('\\');
+    if keyword || number || literal {
         t.to_string()
-    } else if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
-        t.to_string()
+    } else if engine == Engine::Mysql {
+        crate::model::literal_mysql(t)
     } else {
         format!("'{}'", t.replace('\'', "''"))
     }
 }
 
 pub async fn drop_table(
-    data_dir: &Path,
+    _data_dir: &Path,
     conn: &Connection,
     database: &str,
     schema: &str,
@@ -1924,7 +1811,6 @@ pub async fn drop_table(
                 .execute(&pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            pool.close().await;
         }
         Engine::Mysql => {
             let db = validate_ident(database, "database")?;
@@ -1934,23 +1820,21 @@ pub async fn drop_table(
                 .execute(&pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            pool.close().await;
         }
         Engine::Sqlite => {
-            let pool = sqlite_pool(data_dir, conn).await?;
+            let pool = sqlite_pool(conn).await?;
             let sql = format!("DROP TABLE {}", quote_pg(&table));
             sqlx::query(AssertSqlSafe(sql))
                 .execute(&pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            pool.close().await;
         }
     }
     Ok(())
 }
 
 pub async fn truncate_table(
-    data_dir: &Path,
+    _data_dir: &Path,
     conn: &Connection,
     database: &str,
     schema: &str,
@@ -1970,26 +1854,27 @@ pub async fn truncate_table(
                 .execute(&pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            pool.close().await;
         }
         Engine::Mysql => {
             let db = validate_ident(database, "database")?;
             let pool = mysql_pool(conn, Some(&db)).await?;
-            let sql = format!("TRUNCATE TABLE {}.{}", quote_mysql(&db), quote_mysql(&table));
+            let sql = format!(
+                "TRUNCATE TABLE {}.{}",
+                quote_mysql(&db),
+                quote_mysql(&table)
+            );
             sqlx::query(AssertSqlSafe(sql))
                 .execute(&pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            pool.close().await;
         }
         Engine::Sqlite => {
-            let pool = sqlite_pool(data_dir, conn).await?;
+            let pool = sqlite_pool(conn).await?;
             let sql = format!("DELETE FROM {}", quote_pg(&table));
             sqlx::query(AssertSqlSafe(sql))
                 .execute(&pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            pool.close().await;
         }
     }
     Ok(())
@@ -2008,48 +1893,57 @@ mod tests {
     use super::*;
     use crate::model::Engine;
 
+    #[test]
+    fn column_defaults_never_carry_sql_of_their_own() {
+        assert_eq!(safe_default_expr(Engine::Postgres, "42"), "42");
+        assert_eq!(safe_default_expr(Engine::Postgres, "now()"), "now()");
+        assert_eq!(safe_default_expr(Engine::Postgres, "'it''s'"), "'it''s'");
+        assert_eq!(
+            safe_default_expr(Engine::Postgres, "'a'); DROP TABLE x; --'"),
+            "'''a''); DROP TABLE x; --'''"
+        );
+        assert_eq!(
+            safe_default_expr(Engine::Mysql, "'a\\'); DROP TABLE x; --'"),
+            "'\\'a\\\\\\'); DROP TABLE x; --\\''"
+        );
+        assert_eq!(safe_default_expr(Engine::Sqlite, "inf"), "'inf'");
+    }
+
     #[tokio::test]
     async fn sqlite_end_to_end_crud_query_and_export() {
         let dir = std::env::temp_dir().join(format!("rast-db-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let conn = Connection {
-            id: "c1".into(),
-            name: "Test SQLite".into(),
-            engine: Engine::Sqlite,
-            host: String::new(),
-            port: 0,
-            username: String::new(),
-            password: String::new(),
-            database: "main".into(),
-            file_path: "demo.db".into(),
-            ssl: false,
-            created_at: 0,
-        };
+        let mut conn = Connection::new("c1".into(), Engine::Sqlite, 0);
+        conn.name = "Test SQLite".into();
+        conn.file_path = dir.join("demo.db").display().to_string();
 
         let test_res = test_connection(&dir, &conn).await.unwrap();
         assert!(test_res.ok && test_res.version.starts_with("SQLite"));
 
-        let created = run_query(
-            &dir,
+        let created = crate::sql::run_script(
             &conn,
             "main",
             "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, role TEXT)",
         )
         .await
         .unwrap();
-        assert_eq!(created.rows_affected, Some(0));
+        assert_eq!(created.results[0].rows_affected, Some(0));
 
         let mut row = BTreeMap::new();
         row.insert("name".into(), Value::String("Enricko".into()));
         row.insert("role".into(), Value::String("admin".into()));
-        insert_row(&dir, &conn, "main", "main", "users", &row).await.unwrap();
+        insert_row(&dir, &conn, "main", "main", "users", &row)
+            .await
+            .unwrap();
 
         let tables = list_tables(&dir, &conn, "main").await.unwrap();
         assert_eq!(tables.len(), 1);
         assert_eq!(tables[0].name, "users");
         assert_eq!(tables[0].row_count, Some(1));
 
-        let st = table_structure(&dir, &conn, "main", "main", "users").await.unwrap();
+        let st = table_structure(&dir, &conn, "main", "main", "users")
+            .await
+            .unwrap();
         assert_eq!(st.columns.len(), 3);
         assert!(st.columns[0].primary_key);
 
@@ -2076,16 +1970,30 @@ mod tests {
         pk.insert("id".into(), Value::String("1".into()));
         let mut upd = BTreeMap::new();
         upd.insert("role".into(), Value::String("owner".into()));
-        assert_eq!(update_row(&dir, &conn, "main", "main", "users", &pk, &upd).await.unwrap(), 1);
+        assert_eq!(
+            update_row(&dir, &conn, "main", "main", "users", &pk, &upd)
+                .await
+                .unwrap(),
+            1
+        );
 
-        let q = run_query(&dir, &conn, "main", "SELECT name, role FROM users").await.unwrap();
-        assert_eq!(q.columns, vec!["name", "role"]);
-        assert_eq!(q.rows[0][1], Value::String("owner".into()));
+        let q = crate::sql::run_script(&conn, "main", "SELECT name, role FROM users")
+            .await
+            .unwrap();
+        assert_eq!(q.results[0].columns, vec!["name", "role"]);
+        assert_eq!(q.results[0].rows[0][1], Value::String("owner".into()));
 
-        let (csv, _) = export_table(&dir, &conn, "main", "main", "users", "csv").await.unwrap();
+        let (csv, _) = export_table(&dir, &conn, "main", "main", "users", "csv")
+            .await
+            .unwrap();
         assert!(csv.contains("id,name,role") && csv.contains("Enricko,owner"));
 
-        assert_eq!(delete_row(&dir, &conn, "main", "main", "users", &pk).await.unwrap(), 1);
+        assert_eq!(
+            delete_row(&dir, &conn, "main", "main", "users", &pk)
+                .await
+                .unwrap(),
+            1
+        );
 
         // Visual table builder: create, insert, truncate, drop.
         create_table(
@@ -2117,15 +2025,22 @@ mod tests {
         .unwrap();
         let mut note = BTreeMap::new();
         note.insert("title".into(), Value::String("Hello".into()));
-        insert_row(&dir, &conn, "main", "main", "notes", &note).await.unwrap();
-        truncate_table(&dir, &conn, "main", "main", "notes").await.unwrap();
+        insert_row(&dir, &conn, "main", "main", "notes", &note)
+            .await
+            .unwrap();
+        truncate_table(&dir, &conn, "main", "main", "notes")
+            .await
+            .unwrap();
         let after_trunc = list_tables(&dir, &conn, "main").await.unwrap();
         let notes_tbl = after_trunc.iter().find(|t| t.name == "notes").unwrap();
         assert_eq!(notes_tbl.row_count, Some(0));
-        drop_table(&dir, &conn, "main", "main", "notes").await.unwrap();
+        drop_table(&dir, &conn, "main", "main", "notes")
+            .await
+            .unwrap();
         let after_drop = list_tables(&dir, &conn, "main").await.unwrap();
         assert!(!after_drop.iter().any(|t| t.name == "notes"));
 
+        crate::pool::forget("c1").await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

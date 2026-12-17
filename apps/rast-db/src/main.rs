@@ -1,9 +1,17 @@
-//! RAST DB Studio — ultra-lightweight Rust database workbench (PostgreSQL, MySQL, SQLite).
+//! RAST DB Studio: a database workbench for PostgreSQL, MySQL / MariaDB and
+//! SQLite, run by RAST as an app server for administrators.
 
+mod admin;
 mod api;
+mod backup;
 mod engine;
 mod host;
+mod import;
+mod meta;
 mod model;
+mod pool;
+mod sql;
+mod tunnel;
 
 use std::{
     env, fs,
@@ -58,8 +66,8 @@ async fn serve() -> Result<(), String> {
         let _ = fs::remove_file(&socket);
     }
 
-    let listener =
-        UnixListener::bind(&socket).map_err(|e| format!("cannot bind {}: {e}", socket.display()))?;
+    let listener = UnixListener::bind(&socket)
+        .map_err(|e| format!("cannot bind {}: {e}", socket.display()))?;
     let _ = fs::set_permissions(&socket, fs::Permissions::from_mode(0o660));
 
     let host_socket = env::var("RAST_HOST_SOCKET")
@@ -67,7 +75,12 @@ async fn serve() -> Result<(), String> {
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
     let host_client = host::HostClient::new(host_socket, token.clone());
-    let state = api::AppState::new(data, token, host_client);
+    let state = api::AppState::new(data.clone(), token, host_client);
+    let keys = state.clone();
+    pool::init(
+        data,
+        Box::new(move |id: &str, key: &str| keys.learn_host_key(id, key)),
+    );
     let router = api::router(state);
 
     eprintln!(

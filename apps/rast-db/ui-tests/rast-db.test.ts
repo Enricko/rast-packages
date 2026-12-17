@@ -1,0 +1,186 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { cellValue, columnName, detectDelimiter, guessType, parseCsv, sqlType } from "../src/apps/rast-db/csv";
+import { columnY, layoutErd, type ForeignKey } from "../src/apps/rast-db/erd";
+import {
+  changesData,
+  completionPlace,
+  splitStatements,
+  statementAt,
+  stripComments,
+  suggest,
+  tableAliases,
+  tokenize,
+  type MapTable,
+} from "../src/apps/rast-db/sqltext";
+
+test("a script splits at semicolons outside strings, comments and dollar quotes", () => {
+  const sql = "SELECT 'a;b';\n-- c;d\nSELECT \"x;y\" FROM t; /* e; */ SELECT 1";
+  assert.deepEqual(
+    splitStatements(sql, "postgres").map((s) => s.text),
+    ["SELECT 'a;b'", "-- c;d\nSELECT \"x;y\" FROM t", "/* e; */ SELECT 1"],
+  );
+  const fn = "CREATE FUNCTION f() RETURNS int AS $body$ BEGIN; RETURN 1; END $body$ LANGUAGE plpgsql; SELECT f();";
+  assert.equal(splitStatements(fn, "postgres").length, 2);
+  // MySQL: backslash escapes, # comments and backticks.
+  const my = "SELECT 'it\\'s;'; # x;\nSELECT `a;b` FROM t";
+  assert.deepEqual(splitStatements(my, "mysql").map((s) => s.text), ["SELECT 'it\\'s;'", "# x;\nSELECT `a;b` FROM t"]);
+  // Only comments or blanks are not statements.
+  assert.equal(splitStatements("  ;  -- nothing\n; ", "postgres").length, 0);
+});
+
+test("statement offsets point into the script", () => {
+  const sql = "  SELECT 1;\n\nSELECT 2 ;";
+  for (const s of splitStatements(sql, "sqlite")) assert.equal(sql.slice(s.start, s.end), s.text);
+});
+
+test("the statement at the cursor, also just after its semicolon", () => {
+  const sql = "SELECT 1;\nSELECT 2;\n\nSELECT 3";
+  assert.equal(statementAt(sql, 3, "postgres")?.text, "SELECT 1");
+  assert.equal(statementAt(sql, sql.indexOf("2"), "postgres")?.text, "SELECT 2");
+  // On the blank line after "SELECT 2;": the statement before it.
+  assert.equal(statementAt(sql, sql.indexOf("\n\n") + 1, "postgres")?.text, "SELECT 2");
+  assert.equal(statementAt(sql, sql.length, "postgres")?.text, "SELECT 3");
+  assert.equal(statementAt("   ", 1, "postgres"), null);
+});
+
+test("tokens cover the whole text and colour what they should", () => {
+  const sql = "select id, 'x''y' -- c\nfrom \"T\" where n > 1.5e3 and p = $1";
+  const tokens = tokenize(sql, "postgres");
+  assert.equal(tokens.map((t) => t.text).join(""), sql);
+  const kinds = (k: string): string[] => tokens.filter((t) => t.kind === k).map((t) => t.text);
+  assert.deepEqual(kinds("keyword"), ["select", "from", "where", "and"]);
+  assert.deepEqual(kinds("string"), ["'x''y'"]);
+  assert.deepEqual(kinds("comment"), ["-- c\n"]);
+  assert.deepEqual(kinds("quoted"), ['"T"']);
+  assert.deepEqual(kinds("number"), ["1.5e3"]);
+  assert.deepEqual(kinds("param"), ["$1"]);
+  // An unclosed string still ends at the end of the text.
+  assert.equal(tokenize("select 'abc", "mysql").map((t) => t.text).join(""), "select 'abc");
+});
+
+test("comments go, strings stay", () => {
+  assert.equal(stripComments("a -- x\nb /* y */ c '-- z'", "postgres"), "a  b   c '-- z'");
+});
+
+const MAP: MapTable[] = [
+  { schema: "public", name: "users", kind: "table", columns: [
+    { name: "id", dataType: "bigint", nullable: false, primaryKey: true },
+    { name: "name", dataType: "text", nullable: true, primaryKey: false },
+    { name: "Email", dataType: "text", nullable: true, primaryKey: false },
+  ] },
+  { schema: "public", name: "orders", kind: "table", columns: [
+    { name: "id", dataType: "bigint", nullable: false, primaryKey: true },
+    { name: "user_id", dataType: "bigint", nullable: false, primaryKey: false },
+  ] },
+  { schema: "sales", name: "user_totals", kind: "view", columns: [] },
+];
+
+test("aliases name their tables", () => {
+  const a = tableAliases("SELECT u.id FROM public.users AS u JOIN orders o ON o.user_id = u.id WHERE 1");
+  assert.equal(a.get("u"), "users");
+  assert.equal(a.get("o"), "orders");
+  assert.equal(a.get("users"), "users");
+  assert.equal(a.has("on"), false);
+  assert.equal(tableAliases('UPDATE "orders" SET x = 1').get("orders"), "orders");
+});
+
+test("completion after a dot lists that table's columns", () => {
+  const sql = "SELECT u.na FROM users u";
+  const place = completionPlace(sql, sql.indexOf(" FROM"));
+  assert.deepEqual(place, { prefix: "na", start: 9, qualifier: "u" });
+  const out = suggest(MAP, sql, place, "postgres");
+  assert.equal(out[0]?.label, "name");
+  assert.equal(out[0]?.kind, "column");
+  // A schema before the dot: its tables.
+  const s2 = "SELECT * FROM sales.";
+  assert.deepEqual(suggest(MAP, s2, completionPlace(s2, s2.length), "postgres").map((x) => x.label), ["user_totals"]);
+});
+
+test("completion of a bare word: columns of tables in use, then tables, then keywords", () => {
+  const sql = "SELECT us FROM orders";
+  const out = suggest(MAP, sql, completionPlace(sql, 9), "postgres");
+  assert.equal(out[0]?.label, "user_id");
+  assert.ok(out.some((x) => x.label === "users" && x.kind === "table"));
+  assert.ok(out.some((x) => x.label === "USING" && x.kind === "keyword"));
+  // Names that need quotes get them.
+  const e = "SELECT Em FROM users";
+  assert.equal(suggest(MAP, e, completionPlace(e, 9), "postgres")[0]?.insert, '"Email"');
+  assert.equal(suggest(MAP, e, completionPlace(e, 9), "mysql")[0]?.insert, "Email");
+});
+
+test("which statements change data", () => {
+  assert.equal(changesData("SELECT * FROM t", "postgres"), false);
+  assert.equal(changesData("  -- hi\n explain select 1", "postgres"), false);
+  assert.equal(changesData("WITH x AS (SELECT 1) SELECT * FROM x", "postgres"), false);
+  assert.equal(changesData("WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x", "postgres"), true);
+  assert.equal(changesData("WITH x AS (SELECT 'delete') SELECT 1", "postgres"), false);
+  assert.equal(changesData("update t set a = 1", "mysql"), true);
+  assert.equal(changesData("DROP TABLE t", "sqlite"), true);
+});
+
+test("CSV: quotes, doubled quotes, line breaks in cells, CRLF and a BOM", () => {
+  const text = "﻿a,b,c\r\n1,\"x, y\",\"he said \"\"hi\"\"\"\r\n2,\"two\nlines\",\r\n";
+  assert.deepEqual(parseCsv(text), [
+    ["a", "b", "c"],
+    ["1", "x, y", 'he said "hi"'],
+    ["2", "two\nlines", ""],
+  ]);
+  assert.deepEqual(parseCsv("a;b\n1;2", ";"), [["a", "b"], ["1", "2"]]);
+  assert.deepEqual(parseCsv("x\ny", ",", 1), [["x"]]);
+  assert.deepEqual(parseCsv("last,row"), [["last", "row"]]);
+});
+
+test("CSV: the delimiter that splits rows evenly", () => {
+  assert.equal(detectDelimiter("a;b;c\n1;2;3\n4;5;6"), ";");
+  assert.equal(detectDelimiter("a\tb\n1\t2"), "\t");
+  assert.equal(detectDelimiter("name,note\nAnn,\"a; b; c\"\nBo,x"), ",");
+  assert.equal(detectDelimiter("one column\nonly"), ",");
+});
+
+test("CSV: column types from the values", () => {
+  assert.equal(guessType(["1", "-20", ""]), "integer");
+  assert.equal(guessType(["007"]), "text");
+  assert.equal(guessType(["1.5", "2", "3e4"]), "decimal");
+  assert.equal(guessType(["true", "no", "T"]), "boolean");
+  assert.equal(guessType(["2026-12-17"]), "date");
+  assert.equal(guessType(["2026-12-17 10:00:00", "2026-12-18"]), "timestamp");
+  assert.equal(guessType(["2026-12-17T10:00:00Z"]), "timestamp");
+  assert.equal(guessType(["abc", "1"]), "text");
+  assert.equal(guessType(["", " "]), "text");
+  assert.equal(sqlType("timestamp", "postgres"), "TIMESTAMPTZ");
+  assert.equal(sqlType("boolean", "mysql"), "TINYINT(1)");
+  assert.equal(columnName("  ", 2), "column_3");
+  assert.equal(columnName(" Price ", 0), "Price");
+  assert.equal(cellValue("", true, "text", "postgres"), null);
+  assert.equal(cellValue("", false, "text", "postgres"), "");
+  assert.equal(cellValue("yes", true, "boolean", "mysql"), "1");
+  assert.equal(cellValue("yes", true, "boolean", "postgres"), "yes");
+});
+
+test("ER layout puts referenced tables to the left and links the right columns", () => {
+  const keys: ForeignKey[] = [
+    { name: "orders_user", schema: "public", table: "orders", columns: ["user_id"], refSchema: "public", refTable: "users", refColumns: ["id"] },
+  ];
+  const tables = MAP.filter((t) => t.schema === "public");
+  const layout = layoutErd([...tables, { schema: "public", name: "loose", kind: "table", columns: [] }], keys);
+  const users = layout.nodes.find((n) => n.table.name === "users");
+  const orders = layout.nodes.find((n) => n.table.name === "orders");
+  const loose = layout.nodes.find((n) => n.table.name === "loose");
+  assert.ok(users && orders && loose);
+  assert.ok(users.x + users.w < orders.x, "users is left of orders");
+  assert.ok(loose.x > orders.x, "tables without keys come last");
+  assert.equal(layout.edges.length, 1);
+  assert.equal(columnY(orders, "user_id"), 30 + 20 + 10);
+  assert.match(layout.edges[0]?.path ?? "", /^M \d+(\.\d+)? \d+/);
+  assert.ok(layout.width > orders.x + orders.w);
+  // Keys to tables outside the map are left out; cycles still lay out.
+  const cyc = layoutErd(tables, [
+    ...keys,
+    { name: "back", schema: "public", table: "users", columns: ["id"], refSchema: "public", refTable: "orders", refColumns: ["id"] },
+    { name: "gone", schema: "public", table: "users", columns: ["id"], refSchema: "x", refTable: "missing", refColumns: ["id"] },
+  ]);
+  assert.equal(cyc.edges.length, 2);
+  assert.equal(cyc.nodes.length, 2);
+});
