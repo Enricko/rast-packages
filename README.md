@@ -3,8 +3,9 @@
 The **official package catalog** for the [RAST](https://github.com/Enricko/rast)
 Package Center: verified Python, PHP CLI, Go, Node.js, Rust, Eclipse Temurin
 JDK, Bun, Deno, .NET SDK (C#), Clang/LLVM (C/C++), Flutter (with Dart),
-Composer, Zig, Kotlin, CMake, Gradle and Apache Maven runtimes that RAST
-installs side by side under `/var/lib/rast/packages/runtimes/<id>/<version>/`.
+Composer, Zig, Kotlin, CMake, Gradle, Apache Maven and PostgreSQL runtimes
+that RAST installs side by side under
+`/var/lib/rast/packages/runtimes/<id>/<version>/`, and the apps built here.
 
 | Repository | Responsibility |
 |---|---|
@@ -65,6 +66,8 @@ so the Package Center can show the familiar brand mark next to it:
   a dark one the thin dolphin would not show. phpMyAdmin's is the phpMyAdmin
   project's own symbol, `brand/phpMyAdmin-Logo-Symbol.svg` in
   [phpmyadmin/data](https://github.com/phpmyadmin/data), unmodified.
+  PostgreSQL's is Devicon's elephant (`postgresql-original`), and RAST DB
+  Studio's (`rast-db.svg`) is RAST's own drawing.
   All trademarks and logos belong to their respective owners (MySQL: Oracle;
   phpMyAdmin: Software Freedom Conservancy); they are used here only to
   identify the software they represent. RAST draws them on a light
@@ -122,14 +125,35 @@ archive expands to ~11.6 GiB, so the verify job first removes preinstalled
 toolchains it never uses (Android SDK, .NET) to keep enough free space on the
 14 GB runner.
 
-### Database servers are not managed runtimes
+### PostgreSQL
 
-MySQL and PostgreSQL **servers** are not part of this catalog: they are
-stateful system daemons with their own data directories, users, upgrades and
-service management. Install them from the operating system packages
-(`mysql-server`/`mariadb-server`, `postgresql`) and manage them with systemd;
-the Package Center catalog only ships read-only, side-by-side language/tool
-runtimes. (A PostgreSQL/MySQL *client* could be added later if needed.)
+[PostgreSQL](apps/postgresql) is a runtime (App Center → Developer tools),
+built by this repository from postgresql.org's own source archive, verified
+against the SHA-256 postgresql.org publishes beside it and unchanged. Each
+major version is a channel (19, 18, 17, 16 in `catalog.config.json`), so
+versions install side by side, and `psql`, `pg_dump`, `pg_restore`,
+`initdb`, `pg_ctl`, `postgres` and the other programs reach Terminal and
+VS Code from the version chosen as the default. The contrib extensions
+(pgcrypto, uuid-ossp, pg_stat_statements, hstore, citext, pg_trgm,
+postgres_fdw and the others) come with it. It is built on Ubuntu 22.04 for
+x86_64 and aarch64, relocatable (`$ORIGIN` paths), and uses only the C
+library and the system's OpenSSL 3, readline, zlib, zstd, lz4 and libuuid.
+
+A server of your own runs from your shell (`initdb -D ~/pgdata`, then
+`pg_ctl -D ~/pgdata -l ~/pgdata/log start`); RAST installs the programs and
+leaves the server to you. Every hour
+[databases-upstream](.github/workflows/databases-upstream.yml) reads
+postgresql.org's list of versions; a newer one of a channel is built, run (on
+the build runner and in RAST's Terminal sandbox image) and released as
+`postgresql-v<version>` by [postgresql.yml](.github/workflows/postgresql.yml),
+and the catalog lists it, so App Center offers it as an update. The catalog
+keeps the newest two of each channel (`keepPatches`).
+
+A PostgreSQL installed from the operating system's packages shows in App
+Center as *System*, beside these. Each account's own MySQL server is the
+[MySQL](apps/mysql) app package; [RAST DB Studio](apps/rast-db) is the
+database client (PostgreSQL, MySQL, MariaDB and SQLite, on this server or
+another one).
 
 ### PHP extensions and host dependencies
 
@@ -194,7 +218,9 @@ and configuration, and the apps built here ([RAST AI](apps/ai-agent),
 [RAST Web](apps/rast-web),
 [RAST Browser](apps/rast-browser), [Android Emulator](apps/android-emulator),
 the windows and programs of [MySQL](apps/mysql) and
-[phpMyAdmin](apps/phpmyadmin), and the window of [VS Code](apps/code-server)).
+[phpMyAdmin](apps/phpmyadmin), the window of [VS Code](apps/code-server), and
+[RAST DB Studio](apps/rast-db), which its author licenses
+AGPL-3.0-or-later).
 
 In plain language:
 
@@ -207,7 +233,9 @@ In plain language:
 **Third-party software keeps its own license.** The runtimes this catalog
 lists (Python, PHP, Go, Node.js, Rust, Temurin, Bun, Deno, .NET, Clang/LLVM,
 Flutter, Composer, Zig, Kotlin, CMake, Gradle, Maven) are upstream builds under
-the license shown in each catalog entry; the ArtCraft apps
+the license shown in each catalog entry; [PostgreSQL](apps/postgresql) is
+built here from PostgreSQL's source and keeps the PostgreSQL License (its
+`COPYRIGHT` ships in each archive); the ArtCraft apps
 ([PdfCraft](apps/craft-web), [WordCraft](apps/craft-web) and friends) are
 Apache-2.0 upstream; code-server in [VS Code](apps/code-server) is MIT
 upstream; the [Android Emulator](apps/android-emulator) package holds

@@ -1,9 +1,11 @@
-name: MySQL and phpMyAdmin upstream releases
+name: MySQL, phpMyAdmin and PostgreSQL upstream releases
 
-# Looks for a newer MySQL 8.4 (MySQL's signed APT repository) and a newer
-# phpMyAdmin 5.2 every hour. A newer one is built, verified against its
-# publisher's signature and run as RAST runs it by the mysql and phpmyadmin
-# workflows. One that passes is set in upstream.json on main, released and
+# Looks for a newer MySQL 8.4 (MySQL's signed APT repository), a newer
+# phpMyAdmin 5.2 and a newer PostgreSQL of each line the catalog offers
+# (postgresql.org's own list of versions) every hour. A newer one is built,
+# verified against its publisher's signature or checksum and run as RAST runs
+# it by the mysql, phpmyadmin and postgresql workflows. One that passes is
+# released (MySQL and phpMyAdmin are also set in upstream.json on main) and
 # listed by the catalog workflow, so App Center offers it as an update. One
 # that fails is not released: App Center keeps the one before it, and the
 # next run tries again.
@@ -27,6 +29,7 @@ jobs:
     outputs:
       mysql: ${{ steps.newest.outputs.mysql }}
       phpmyadmin: ${{ steps.newest.outputs.phpmyadmin }}
+      postgresql: ${{ steps.postgresql.outputs.versions }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -53,6 +56,25 @@ jobs:
             echo "$app $released: ${version:+releasing }${version:-up to date}" | tee -a "$GITHUB_STEP_SUMMARY"
           done
           exit "$failed"
+      - name: Ask postgresql.org
+        id: postgresql
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The newest version of each line, unless it is released already.
+          newest=$(python3 -I apps/postgresql/package.py newest)
+          missing=()
+          for version in $(python3 -I -c 'import json, sys; print(" ".join(json.loads(sys.argv[1]).values()))' "$newest"); do
+            if gh release view "postgresql-v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "PostgreSQL $version: up to date" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "PostgreSQL $version: releasing" | tee -a "$GITHUB_STEP_SUMMARY"
+              missing+=("$version")
+            fi
+          done
+          echo "versions=$(python3 -I -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${missing[@]}")" >> "$GITHUB_OUTPUT"
 
   mysql:
     name: MySQL
@@ -78,10 +100,29 @@ jobs:
     with:
       version: ${{ needs.newest.outputs.phpmyadmin }}
 
+  postgresql:
+    name: PostgreSQL ${{ matrix.version }}
+    needs: newest
+    if: ${{ !cancelled() && needs.newest.outputs.postgresql != '' && needs.newest.outputs.postgresql != '[]' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        version: ${{ fromJSON(needs.newest.outputs.postgresql) }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/postgresql.yml
+    with:
+      version: ${{ matrix.version }}
+
   catalog:
     name: Publish the catalog
-    needs: [mysql, phpmyadmin]
-    if: ${{ !cancelled() && (needs.mysql.result == 'success' || needs.phpmyadmin.result == 'success') }}
+    needs: [mysql, phpmyadmin, postgresql]
+    # PostgreSQL's lines release apart: one that failed leaves the others
+    # released, and the catalog lists what is released.
+    if: ${{ !cancelled() && (needs.mysql.result == 'success' || needs.phpmyadmin.result == 'success' || needs.postgresql.result == 'success' || needs.postgresql.result == 'failure') }}
     runs-on: ubuntu-24.04
     permissions:
       actions: write

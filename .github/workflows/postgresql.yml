@@ -1,0 +1,195 @@
+name: PostgreSQL
+
+# PostgreSQL's App Center runtime (`postgresql`, Developer tools), from
+# apps/postgresql. On every change its files and tests are checked and the
+# newest PostgreSQL 18 is built and run. A tag `postgresql-v<version>`, a
+# manual run or databases-upstream.yml (a version postgresql.org released)
+# publishes that version: built from postgresql.org's source, verified
+# against the SHA-256 postgresql.org publishes, for linux-x86_64 and
+# linux-aarch64 on Ubuntu 22.04 (the oldest C library it supports), run on
+# that runner and in RAST's Terminal sandbox image, with SHA256SUMS and
+# build-provenance attestations. The catalog workflow finds it
+# (packages.postgresql.releaseRepos), verifies it and lists it in the channel
+# of its major version, so App Center offers it as an update.
+
+on:
+  push:
+    branches: [main]
+    tags: ["postgresql-v*"]
+    paths:
+      - "apps/postgresql/**"
+      - "icons/postgresql.svg"
+      - ".github/workflows/postgresql.yml"
+  pull_request:
+    paths:
+      - "apps/postgresql/**"
+      - "icons/postgresql.svg"
+      - ".github/workflows/postgresql.yml"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The PostgreSQL version to release, such as 18.7"
+        required: true
+        type: string
+  # databases-upstream.yml calls it with each version postgresql.org released
+  # that has no release here yet.
+  workflow_call:
+    inputs:
+      version:
+        description: "The PostgreSQL version to release"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: postgresql-${{ github.ref }}-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  what:
+    name: Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.what.outputs.version }}
+      release: ${{ steps.what.outputs.release }}
+    defaults:
+      run:
+        working-directory: apps/postgresql
+    steps:
+      - uses: actions/checkout@v5
+      - name: Package files and tests
+        run: |
+          set -euo pipefail
+          python3 -I package.py check
+          python3 -I -m unittest discover -s . -p "test_*.py" -v
+      - name: The version to build
+        id: what
+        env:
+          ASKED: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          release=false
+          if [[ -n "$ASKED" ]]; then
+            version="$ASKED"
+            release=true
+          elif [[ "$GITHUB_REF" == refs/tags/postgresql-v* ]]; then
+            version="${GITHUB_REF_NAME#postgresql-v}"
+            release=true
+          else
+            # A change: the newest PostgreSQL 18 shows the build still works.
+            version=$(python3 -I package.py newest | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["18"])')
+          fi
+          python3 -I package.py channel "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "PostgreSQL $version (release: $release)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: what
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.what.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build tools and libraries
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends build-essential bison flex patchelf \
+            pkg-config libssl-dev libreadline-dev zlib1g-dev libzstd-dev liblz4-dev uuid-dev
+      - name: Build and lay out PostgreSQL ${{ env.VERSION }}
+        run: python3 -I apps/postgresql/package.py build "$VERSION" pkg/postgresql
+      - name: Run it on Ubuntu 22.04
+        run: python3 -I apps/postgresql/package.py smoke pkg/postgresql "$VERSION"
+      - name: RAST's Terminal sandbox image
+        uses: actions/checkout@v5
+        with:
+          repository: Enricko/rast
+          path: rast-src
+          sparse-checkout: src/sandbox
+      - name: Run it in RAST's Terminal sandbox
+        run: |
+          set -euo pipefail
+          # As an account's shell runs it: the package read-only, an
+          # account's uid named in passwd (as RAST's worker names it), no
+          # network.
+          docker build -q -t rast-shell rast-src/src/sandbox
+          printf 'root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:alice:/tmp:/bin/bash\n' > passwd
+          printf 'root:x:0:\nalice:x:1000:\n' > group
+          chmod -R a+rX pkg/postgresql apps/postgresql catalog.config.json passwd group
+          docker run --rm --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+            --read-only --tmpfs /tmp:exec --network none -e HOME=/tmp \
+            -v "$PWD/passwd:/etc/passwd:ro" -v "$PWD/group:/etc/group:ro" \
+            -v "$PWD/pkg/postgresql:/opt/postgresql:ro" -v "$PWD/apps/postgresql:/src/apps/postgresql:ro" \
+            -v "$PWD/catalog.config.json:/src/catalog.config.json:ro" \
+            rast-shell python3 -I /src/apps/postgresql/package.py smoke /opt/postgresql "$VERSION"
+      - name: Pack
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          tar -C pkg --owner=0 --group=0 --numeric-owner --sort=name --mtime='2000-01-01 00:00Z' \
+            -czf "dist/postgresql-${VERSION}-linux-${{ matrix.arch }}.tar.gz" postgresql
+          ls -l dist
+      # The version is in the name: databases-upstream.yml builds several in
+      # one run, and a run's artifacts share one namespace.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: postgresql-${{ env.VERSION }}-${{ matrix.arch }}
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish the release
+    needs: [what, build]
+    if: needs.what.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.what.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ startsWith(github.ref, 'refs/tags/') && github.sha || 'main' }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: postgresql-${{ env.VERSION }}-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum postgresql-*.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          test "$(wc -l < dist/SHA256SUMS)" = 2
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/postgresql-*.tar.gz
+            dist/SHA256SUMS
+      - name: Publish (not marked latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "postgresql-v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "postgresql-v$VERSION is already released" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh release create "postgresql-v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" \
+            --target "$(git rev-parse HEAD)" --title "PostgreSQL ${VERSION}" --latest=false \
+            --notes "PostgreSQL ${VERSION} for RAST's App Center (runtime postgresql, Developer tools): built from postgresql.org's source archive, verified against the SHA-256 postgresql.org publishes, with the contrib extensions. psql, pg_dump, pg_restore, initdb, pg_ctl, postgres and the other programs, side by side with other PostgreSQL versions."
