@@ -9,8 +9,9 @@ permissions:
   contents: read
 
 env:
-  # RAST release that ships the Rust catalog commands.
-  RAST_VERSION: "0.9.20"
+  # RAST release that ships the Rust catalog commands (0.14.1: runtimes
+  # released by this repository, such as PostgreSQL).
+  RAST_VERSION: "0.14.1"
 
 jobs:
   test:
