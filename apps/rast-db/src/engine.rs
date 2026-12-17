@@ -1433,6 +1433,38 @@ pub fn decode_mysql_cell(row: &MySqlRow, i: usize) -> Value {
     if raw.is_null() {
         return Value::Null;
     }
+    // Types that read as no Rust number or text: as MySQL writes them.
+    let shown = match row.columns()[i].type_info().name() {
+        "DECIMAL" => row.try_get_unchecked::<String, _>(i).ok(),
+        "DATETIME" => row
+            .try_get::<chrono::NaiveDateTime, _>(i)
+            .ok()
+            .map(|t| t.to_string()),
+        "TIMESTAMP" => row
+            .try_get::<chrono::NaiveDateTime, _>(i)
+            .map(|t| t.to_string())
+            .or_else(|_| {
+                row.try_get::<chrono::DateTime<chrono::Utc>, _>(i)
+                    .map(|t| t.naive_utc().to_string())
+            })
+            .ok(),
+        "DATE" => row
+            .try_get::<chrono::NaiveDate, _>(i)
+            .ok()
+            .map(|t| t.to_string()),
+        "TIME" => row
+            .try_get::<chrono::NaiveTime, _>(i)
+            .ok()
+            .map(|t| t.to_string()),
+        "YEAR" => row
+            .try_get_unchecked::<u16, _>(i)
+            .ok()
+            .map(|y| y.to_string()),
+        _ => None,
+    };
+    if let Some(text) = shown {
+        return Value::String(text);
+    }
     if let Ok(v) = row.try_get::<String, _>(i) {
         return Value::String(v);
     }

@@ -1,8 +1,15 @@
 //! A small HTTP/1.1 client for RAST's host API (`host.sock`): this
 //! server's own databases (`/v1/db/local`), live events, the audit log, and
 //! the person's files (ranged reads and chunked uploads, host API 13).
+//!
+//! Run for one account (`rast-db serve`), there is no host API: live events
+//! go to the account's own windows ([`HostClient::events`]), and the
+//! person's files are read and written in their home folder.
 
-use std::path::PathBuf;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use serde_json::{json, Value};
 use tokio::{
@@ -19,6 +26,14 @@ pub const READ_CHUNK: u64 = 16 * 1024 * 1024;
 pub struct HostClient {
     socket: Option<PathBuf>,
     token: String,
+    account: Option<Arc<Account>>,
+}
+
+/// The account this program runs for, without a host API.
+pub struct Account {
+    pub home: PathBuf,
+    pub name: String,
+    events: tokio::sync::broadcast::Sender<String>,
 }
 
 pub struct Answer {
@@ -69,7 +84,30 @@ fn query_value(value: &str) -> String {
 
 impl HostClient {
     pub fn new(socket: Option<PathBuf>, token: String) -> Self {
-        Self { socket, token }
+        Self {
+            socket,
+            token,
+            account: None,
+        }
+    }
+
+    /// For one account, whose home folder is `home`.
+    pub fn for_account(home: PathBuf, name: String) -> Self {
+        let (events, _) = tokio::sync::broadcast::channel(64);
+        Self {
+            socket: None,
+            token: String::new(),
+            account: Some(Arc::new(Account { home, name, events })),
+        }
+    }
+
+    pub fn account(&self) -> Option<&Account> {
+        self.account.as_deref()
+    }
+
+    /// What changed, for the account's open windows.
+    pub fn events(&self) -> Option<tokio::sync::broadcast::Receiver<String>> {
+        self.account.as_ref().map(|a| a.events.subscribe())
     }
 
     pub async fn request(
@@ -126,8 +164,13 @@ impl HostClient {
             .ok_json()
     }
 
-    /// Tell every administrator's open window that `what` changed.
+    /// Tell every administrator's open window that `what` changed (or the
+    /// account's, when run for one).
     pub async fn changed(&self, what: &str) {
+        if let Some(account) = &self.account {
+            let _ = account.events.send(what.to_string());
+            return;
+        }
         let _ = self
             .post_json(
                 "/v1/events",
@@ -145,6 +188,10 @@ impl HostClient {
         result: &str,
         detail: &str,
     ) {
+        // An account's own databases are its own business.
+        if self.account.is_some() {
+            return;
+        }
         let _ = self
             .post_json(
                 "/v1/audit",
@@ -169,6 +216,9 @@ impl HostClient {
         offset: u64,
         length: u64,
     ) -> Result<(Vec<u8>, u64), String> {
+        if let Some(account) = &self.account {
+            return read_home(&account.home, path, offset, length).await;
+        }
         let body = serde_json::to_vec(
             &json!({"userId": user_id, "path": path, "offset": offset, "length": length}),
         )
@@ -238,6 +288,87 @@ impl HostClient {
     }
 }
 
+/// Up to `length` bytes from `offset` of a file in the home folder, and its
+/// size.
+async fn read_home(
+    home: &Path,
+    raw: &str,
+    offset: u64,
+    length: u64,
+) -> Result<(Vec<u8>, u64), String> {
+    use tokio::io::AsyncSeekExt as _;
+    let path = crate::model::home_path(home, raw)?;
+    let mut file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|e| format!("Cannot open {raw}: {e}"))?;
+    let meta = file.metadata().await.map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(format!("{raw} is not a file"));
+    }
+    let size = meta.len();
+    if offset >= size {
+        return Ok((Vec::new(), size));
+    }
+    file.seek(std::io::SeekFrom::Start(offset))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    file.take(length)
+        .read_to_end(&mut out)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((out, size))
+}
+
+/// Copy `from` into the folder `dir` of the home folder as `name`, or as
+/// `name (2)`, … when that is taken; answers the path as RAST shows it.
+pub async fn save_home(home: &Path, dir: &str, name: &str, from: &Path) -> Result<String, String> {
+    let folder = crate::model::home_path(home, if dir.trim().is_empty() { "/" } else { dir })?;
+    let meta = tokio::fs::metadata(&folder)
+        .await
+        .map_err(|_| format!("{dir} is not a folder in your home folder"))?;
+    if !meta.is_dir() {
+        return Err(format!("{dir} is not a folder"));
+    }
+    let (stem, ext) = match name.find('.') {
+        Some(at) if at > 0 => (&name[..at], &name[at..]),
+        _ => (name, ""),
+    };
+    for n in 1..1000 {
+        let candidate = match n {
+            1 => name.to_string(),
+            n => format!("{stem} ({n}){ext}"),
+        };
+        let target = folder.join(&candidate);
+        let made = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .await;
+        let mut out = match made {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Cannot write in {dir}: {e}")),
+        };
+        let copied = async {
+            let mut source = tokio::fs::File::open(from).await?;
+            tokio::io::copy(&mut source, &mut out).await?;
+            out.flush().await
+        }
+        .await;
+        if let Err(e) = copied {
+            let _ = tokio::fs::remove_file(&target).await;
+            return Err(format!("Cannot write in {dir}: {e}"));
+        }
+        let shown = target
+            .strip_prefix(home)
+            .map(|rest| format!("/{}", rest.display()))
+            .unwrap_or_else(|_| target.display().to_string());
+        return Ok(shown);
+    }
+    Err(format!("{dir} has too many files named {name}"))
+}
+
 fn decode_body(headers: &str, body: &[u8]) -> Vec<u8> {
     let chunked = headers.lines().any(|l| {
         let l = l.to_ascii_lowercase();
@@ -285,5 +416,39 @@ mod tests {
             body: Vec::new(),
         };
         assert_eq!(answer.header("x-rast-file-size").as_deref(), Some("42"));
+    }
+
+    #[tokio::test]
+    async fn an_account_reads_and_saves_in_its_home_folder() {
+        let home = std::env::temp_dir().join(format!("rast-db-home-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("Backups")).unwrap();
+        let source = home.join("dump.sql.gz");
+        std::fs::write(&source, b"0123456789").unwrap();
+
+        let (bytes, size) = read_home(&home, "/dump.sql.gz", 2, 3).await.unwrap();
+        assert_eq!((bytes.as_slice(), size), (&b"234"[..], 10));
+        let (bytes, _) = read_home(&home, "/dump.sql.gz", 20, 3).await.unwrap();
+        assert!(bytes.is_empty());
+        assert!(read_home(&home, "/../etc/passwd", 0, 3).await.is_err());
+
+        let first = save_home(&home, "/Backups", "shop.sql.gz", &source)
+            .await
+            .unwrap();
+        let second = save_home(&home, "/Backups", "shop.sql.gz", &source)
+            .await
+            .unwrap();
+        assert_eq!(first, "/Backups/shop.sql.gz");
+        assert_eq!(second, "/Backups/shop (2).sql.gz");
+        assert_eq!(
+            std::fs::read(home.join("Backups/shop (2).sql.gz")).unwrap(),
+            b"0123456789"
+        );
+        assert!(save_home(&home, "/Nowhere", "a.gz", &source).await.is_err());
+
+        let client = HostClient::for_account(home.clone(), "alice".into());
+        let mut events = client.events().unwrap();
+        client.changed("connections").await;
+        assert_eq!(events.recv().await.unwrap(), "connections");
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

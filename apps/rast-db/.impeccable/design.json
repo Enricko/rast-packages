@@ -1,0 +1,597 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-17T13:55:00Z",
+  "title": "Design System: RAST DB Studio",
+  "extensions": {
+    "colorMeta": {
+      "accent": {
+        "role": "primary",
+        "displayName": "Accent (user's choice, ocean default)",
+        "canonical": "var(--accent)",
+        "light": "#2563eb",
+        "dark": "#7cb3f4",
+        "tonalRamp": [
+          "oklch(15% 0.064 258)",
+          "oklch(25% 0.112 258)",
+          "oklch(38% 0.144 258)",
+          "oklch(50% 0.16 258)",
+          "oklch(62% 0.16 258)",
+          "oklch(74% 0.128 258)",
+          "oklch(85% 0.08 258)",
+          "oklch(95% 0.04 258)"
+        ]
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "Surface",
+        "canonical": "var(--surface)",
+        "light": "#ffffff",
+        "dark": "#20262e",
+        "tonalRamp": [
+          "oklch(15% 0.008 250)",
+          "oklch(25% 0.014 250)",
+          "oklch(38% 0.018 250)",
+          "oklch(50% 0.02 250)",
+          "oklch(62% 0.02 250)",
+          "oklch(74% 0.016 250)",
+          "oklch(85% 0.01 250)",
+          "oklch(95% 0.005 250)"
+        ]
+      },
+      "surface-2": {
+        "role": "neutral",
+        "displayName": "Surface 2 (chrome)",
+        "canonical": "var(--surface-2)",
+        "light": "#f3f5f7",
+        "dark": "#29323d",
+        "tonalRamp": [
+          "oklch(15% 0.008 250)",
+          "oklch(25% 0.014 250)",
+          "oklch(38% 0.018 250)",
+          "oklch(50% 0.02 250)",
+          "oklch(62% 0.02 250)",
+          "oklch(74% 0.016 250)",
+          "oklch(85% 0.01 250)",
+          "oklch(95% 0.005 250)"
+        ]
+      },
+      "surface-3": {
+        "role": "neutral",
+        "displayName": "Surface 3",
+        "canonical": "var(--surface-3)",
+        "light": "#e9edf1",
+        "dark": "#333c47",
+        "tonalRamp": [
+          "oklch(15% 0.008 250)",
+          "oklch(25% 0.014 250)",
+          "oklch(38% 0.018 250)",
+          "oklch(50% 0.02 250)",
+          "oklch(62% 0.02 250)",
+          "oklch(74% 0.016 250)",
+          "oklch(85% 0.01 250)",
+          "oklch(95% 0.005 250)"
+        ]
+      },
+      "surface-inset": {
+        "role": "neutral",
+        "displayName": "Surface inset",
+        "canonical": "var(--surface-inset)",
+        "light": "#f7f8fa",
+        "dark": "#1b2027",
+        "tonalRamp": [
+          "oklch(15% 0.008 250)",
+          "oklch(25% 0.014 250)",
+          "oklch(38% 0.018 250)",
+          "oklch(50% 0.02 250)",
+          "oklch(62% 0.02 250)",
+          "oklch(74% 0.016 250)",
+          "oklch(85% 0.01 250)",
+          "oklch(95% 0.005 250)"
+        ]
+      },
+      "surface-hover": {
+        "role": "neutral",
+        "displayName": "Surface hover",
+        "canonical": "var(--surface-hover)",
+        "light": "#eef1f4",
+        "dark": "#2d3641",
+        "tonalRamp": [
+          "oklch(15% 0.008 250)",
+          "oklch(25% 0.014 250)",
+          "oklch(38% 0.018 250)",
+          "oklch(50% 0.02 250)",
+          "oklch(62% 0.02 250)",
+          "oklch(74% 0.016 250)",
+          "oklch(85% 0.01 250)",
+          "oklch(95% 0.005 250)"
+        ]
+      },
+      "bg-elev": {
+        "role": "neutral",
+        "displayName": "Popover",
+        "canonical": "var(--bg-elev)",
+        "light": "#ffffff",
+        "dark": "#20262e",
+        "tonalRamp": [
+          "oklch(15% 0.008 250)",
+          "oklch(25% 0.014 250)",
+          "oklch(38% 0.018 250)",
+          "oklch(50% 0.02 250)",
+          "oklch(62% 0.02 250)",
+          "oklch(74% 0.016 250)",
+          "oklch(85% 0.01 250)",
+          "oklch(95% 0.005 250)"
+        ]
+      },
+      "text": {
+        "role": "neutral",
+        "displayName": "Text",
+        "canonical": "var(--text)",
+        "light": "#26323f",
+        "dark": "#e8edf3",
+        "tonalRamp": [
+          "oklch(15% 0.008 250)",
+          "oklch(25% 0.014 250)",
+          "oklch(38% 0.018 250)",
+          "oklch(50% 0.02 250)",
+          "oklch(62% 0.02 250)",
+          "oklch(74% 0.016 250)",
+          "oklch(85% 0.01 250)",
+          "oklch(95% 0.005 250)"
+        ]
+      },
+      "text-dim": {
+        "role": "neutral",
+        "displayName": "Text dim",
+        "canonical": "var(--text-dim)",
+        "light": "#4e5a67",
+        "dark": "#b3bdc9",
+        "tonalRamp": [
+          "oklch(15% 0.008 250)",
+          "oklch(25% 0.014 250)",
+          "oklch(38% 0.018 250)",
+          "oklch(50% 0.02 250)",
+          "oklch(62% 0.02 250)",
+          "oklch(74% 0.016 250)",
+          "oklch(85% 0.01 250)",
+          "oklch(95% 0.005 250)"
+        ]
+      },
+      "text-faint": {
+        "role": "neutral",
+        "displayName": "Text faint (NULL, placeholders)",
+        "canonical": "var(--text-faint)",
+        "light": "#5f6b78",
+        "dark": "#9aa8b6",
+        "tonalRamp": [
+          "oklch(15% 0.008 250)",
+          "oklch(25% 0.014 250)",
+          "oklch(38% 0.018 250)",
+          "oklch(50% 0.02 250)",
+          "oklch(62% 0.02 250)",
+          "oklch(74% 0.016 250)",
+          "oklch(85% 0.01 250)",
+          "oklch(95% 0.005 250)"
+        ]
+      },
+      "border": {
+        "role": "neutral",
+        "displayName": "Border",
+        "canonical": "var(--border)",
+        "light": "#dce1e7",
+        "dark": "#3b4551",
+        "tonalRamp": [
+          "oklch(15% 0.008 250)",
+          "oklch(25% 0.014 250)",
+          "oklch(38% 0.018 250)",
+          "oklch(50% 0.02 250)",
+          "oklch(62% 0.02 250)",
+          "oklch(74% 0.016 250)",
+          "oklch(85% 0.01 250)",
+          "oklch(95% 0.005 250)"
+        ]
+      },
+      "border-strong": {
+        "role": "neutral",
+        "displayName": "Border strong",
+        "canonical": "var(--border-strong)",
+        "light": "#c7cfd8",
+        "dark": "#4a5563",
+        "tonalRamp": [
+          "oklch(15% 0.008 250)",
+          "oklch(25% 0.014 250)",
+          "oklch(38% 0.018 250)",
+          "oklch(50% 0.02 250)",
+          "oklch(62% 0.02 250)",
+          "oklch(74% 0.016 250)",
+          "oklch(85% 0.01 250)",
+          "oklch(95% 0.005 250)"
+        ]
+      },
+      "border-subtle": {
+        "role": "neutral",
+        "displayName": "Border subtle",
+        "canonical": "var(--border-subtle)",
+        "light": "#e7ebef",
+        "dark": "#333c47",
+        "tonalRamp": [
+          "oklch(15% 0.008 250)",
+          "oklch(25% 0.014 250)",
+          "oklch(38% 0.018 250)",
+          "oklch(50% 0.02 250)",
+          "oklch(62% 0.02 250)",
+          "oklch(74% 0.016 250)",
+          "oklch(85% 0.01 250)",
+          "oklch(95% 0.005 250)"
+        ]
+      },
+      "ok": {
+        "role": "state",
+        "displayName": "Ok",
+        "canonical": "var(--ok)",
+        "light": "#269653",
+        "dark": "#46c07d",
+        "tonalRamp": [
+          "oklch(15% 0.06 150)",
+          "oklch(25% 0.105 150)",
+          "oklch(38% 0.135 150)",
+          "oklch(50% 0.15 150)",
+          "oklch(62% 0.15 150)",
+          "oklch(74% 0.12 150)",
+          "oklch(85% 0.075 150)",
+          "oklch(95% 0.037 150)"
+        ]
+      },
+      "warning": {
+        "role": "state",
+        "displayName": "Warning",
+        "canonical": "var(--warning)",
+        "light": "#c07d10",
+        "dark": "#e6b25c",
+        "tonalRamp": [
+          "oklch(15% 0.056 75)",
+          "oklch(25% 0.098 75)",
+          "oklch(38% 0.126 75)",
+          "oklch(50% 0.14 75)",
+          "oklch(62% 0.14 75)",
+          "oklch(74% 0.112 75)",
+          "oklch(85% 0.07 75)",
+          "oklch(95% 0.035 75)"
+        ]
+      },
+      "danger": {
+        "role": "state",
+        "displayName": "Danger",
+        "canonical": "var(--danger)",
+        "light": "#c93b3b",
+        "dark": "#ef7d7d",
+        "tonalRamp": [
+          "oklch(15% 0.068 25)",
+          "oklch(25% 0.119 25)",
+          "oklch(38% 0.153 25)",
+          "oklch(50% 0.17 25)",
+          "oklch(62% 0.17 25)",
+          "oklch(74% 0.136 25)",
+          "oklch(85% 0.085 25)",
+          "oklch(95% 0.043 25)"
+        ]
+      },
+      "sql-keyword": {
+        "role": "syntax",
+        "displayName": "SQL keyword",
+        "canonical": "var(--rdb-kw)",
+        "light": "#6d28d9",
+        "dark": "#c4b5fd",
+        "tonalRamp": [
+          "oklch(15% 0.064 295)",
+          "oklch(25% 0.112 295)",
+          "oklch(38% 0.144 295)",
+          "oklch(50% 0.16 295)",
+          "oklch(62% 0.16 295)",
+          "oklch(74% 0.128 295)",
+          "oklch(85% 0.08 295)",
+          "oklch(95% 0.04 295)"
+        ]
+      },
+      "sql-string": {
+        "role": "syntax",
+        "displayName": "SQL string",
+        "canonical": "var(--rdb-str)",
+        "light": "#15803d",
+        "dark": "#86efac",
+        "tonalRamp": [
+          "oklch(15% 0.06 150)",
+          "oklch(25% 0.105 150)",
+          "oklch(38% 0.135 150)",
+          "oklch(50% 0.15 150)",
+          "oklch(62% 0.15 150)",
+          "oklch(74% 0.12 150)",
+          "oklch(85% 0.075 150)",
+          "oklch(95% 0.037 150)"
+        ]
+      },
+      "sql-number": {
+        "role": "syntax",
+        "displayName": "SQL number",
+        "canonical": "var(--rdb-num)",
+        "light": "#a16207",
+        "dark": "#fcd34d",
+        "tonalRamp": [
+          "oklch(15% 0.06 85)",
+          "oklch(25% 0.105 85)",
+          "oklch(38% 0.135 85)",
+          "oklch(50% 0.15 85)",
+          "oklch(62% 0.15 85)",
+          "oklch(74% 0.12 85)",
+          "oklch(85% 0.075 85)",
+          "oklch(95% 0.037 85)"
+        ]
+      },
+      "sql-quoted": {
+        "role": "syntax",
+        "displayName": "SQL quoted identifier",
+        "canonical": "var(--rdb-quoted)",
+        "light": "#0e7490",
+        "dark": "#67e8f9",
+        "tonalRamp": [
+          "oklch(15% 0.048 210)",
+          "oklch(25% 0.084 210)",
+          "oklch(38% 0.108 210)",
+          "oklch(50% 0.12 210)",
+          "oklch(62% 0.12 210)",
+          "oklch(74% 0.096 210)",
+          "oklch(85% 0.06 210)",
+          "oklch(95% 0.03 210)"
+        ]
+      },
+      "sql-param": {
+        "role": "syntax",
+        "displayName": "SQL parameter",
+        "canonical": "var(--rdb-param)",
+        "light": "#be185d",
+        "dark": "#f9a8d4",
+        "tonalRamp": [
+          "oklch(15% 0.064 350)",
+          "oklch(25% 0.112 350)",
+          "oklch(38% 0.144 350)",
+          "oklch(50% 0.16 350)",
+          "oklch(62% 0.16 350)",
+          "oklch(74% 0.128 350)",
+          "oklch(85% 0.08 350)",
+          "oklch(95% 0.04 350)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "home-title": {
+        "displayName": "Home title",
+        "purpose": "The part's name on home."
+      },
+      "page-title": {
+        "displayName": "Page title",
+        "purpose": "A database or server page."
+      },
+      "view-title": {
+        "displayName": "View title",
+        "purpose": "A table's name above its rows."
+      },
+      "section-title": {
+        "displayName": "Section title",
+        "purpose": "Section headings; RAST's .syn-section-title size."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Rows, lists, the jump field."
+      },
+      "row-name": {
+        "displayName": "Row name",
+        "purpose": "Names in rows, lists and the jump list."
+      },
+      "segment": {
+        "displayName": "Segment",
+        "purpose": "Segmented tab labels."
+      },
+      "small": {
+        "displayName": "Small",
+        "purpose": "Grid cells, details, counts; tabular figures."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Jump list groups, column designer heads; sentence case."
+      },
+      "code": {
+        "displayName": "Code",
+        "purpose": "The SQL editor."
+      },
+      "cell-edit": {
+        "displayName": "Cell edit",
+        "purpose": "A cell being edited."
+      }
+    },
+    "shadows": [
+      {
+        "name": "shadow-sm",
+        "value": "var(--shadow-sm)",
+        "purpose": "Active segment, tree toggle on."
+      },
+      {
+        "name": "shadow-popover",
+        "value": "var(--shadow-popover)",
+        "purpose": "Jump list, SQL completion."
+      },
+      {
+        "name": "focus-outline",
+        "value": "outline: 2px solid var(--focus-ring); outline-offset: -2px",
+        "purpose": "Keyboard focus."
+      },
+      {
+        "name": "jump-ring",
+        "value": "0 0 0 3px var(--accent-ring)",
+        "purpose": "Jump field focus."
+      },
+      {
+        "name": "current-cell",
+        "value": "inset 0 0 0 2px var(--focus-ring)",
+        "purpose": "Current cell while the grid has focus."
+      }
+    ],
+    "motion": [
+      {
+        "name": "rdb-ease",
+        "value": "cubic-bezier(0.2, 0, 0, 1)",
+        "purpose": "Every transition and animation."
+      },
+      {
+        "name": "state-change",
+        "value": "150ms",
+        "purpose": "Colour, background, border, chevron rotation."
+      },
+      {
+        "name": "jump-drop",
+        "value": "150ms, translateY(-4px) + fade",
+        "purpose": "Jump list opening."
+      },
+      {
+        "name": "drawer-slide",
+        "value": "180ms, translateX(-10px) + fade",
+        "purpose": "Tree drawer showing."
+      },
+      {
+        "name": "loading-fade",
+        "value": "200ms opacity to 0.6",
+        "purpose": "A view reloading."
+      },
+      {
+        "name": "saved-glow",
+        "value": "900ms from --ok-soft + inset --ok-border",
+        "purpose": "A cell just saved."
+      },
+      {
+        "name": "reduced-motion",
+        "value": "animation: none; transition: none",
+        "purpose": "prefers-reduced-motion: reduce."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "narrow",
+        "value": "@container rast-stage (max-width: 760px)"
+      },
+      {
+        "name": "window-minimum",
+        "value": "640px x 420px"
+      }
+    ],
+    "themes": {
+      "default": "dark",
+      "light": ":root[data-theme=\"light\"]",
+      "accent": ":root[data-accent] (ocean default)"
+    }
+  },
+  "components": [
+    {
+      "name": "Segmented tabs",
+      "kind": "nav",
+      "refersTo": "segmented",
+      "description": "My databases / This server, Rows / Structure.",
+      "html": "<div class=\"ds-seg\"><button class=\"ds-seg-b is-on\">My databases</button><button class=\"ds-seg-b\">This server</button></div>",
+      "css": ".ds-seg{display:inline-flex;gap:2px;padding:3px;border:1px solid var(--border);border-radius:9px;background:var(--surface-2)} .ds-seg-b{padding:4px 12px;border:0;border-radius:6px;color:var(--text-dim);background:none;font-family: var(--font-sans, Inter, system-ui, sans-serif);font-size:12.8px;font-weight:560;cursor:pointer;transition:color 150ms cubic-bezier(0.2, 0, 0, 1),background-color 150ms cubic-bezier(0.2, 0, 0, 1)} .ds-seg-b:hover{color:var(--text)} .ds-seg-b:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px} .ds-seg-b:active{background:var(--surface-hover)} .ds-seg-b.is-on{color:var(--text);background:var(--surface);box-shadow:var(--shadow-sm)}"
+    },
+    {
+      "name": "Jump field",
+      "kind": "input",
+      "refersTo": "jump-field",
+      "description": "Go to a table, centred in the bar.",
+      "html": "<label class=\"ds-jump\"><svg class=\"ds-jump-i\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"m20 20-3.5-3.5\"/></svg><input class=\"ds-jump-in\" type=\"search\" placeholder=\"Go to a table\"><kbd class=\"ds-kbd\">Ctrl K</kbd></label>",
+      "css": ".ds-jump{position:relative;display:flex;align-items:center;width:420px} .ds-jump-i{position:absolute;left:10px;color:var(--text-dim)} .ds-jump-in{width:100%;height:30px;padding:0 64px 0 32px;border:1px solid var(--border);border-radius:var(--radius);color:var(--text);background:var(--surface);font-family: var(--font-sans, Inter, system-ui, sans-serif);font-size:13px;outline:none;transition:border-color 150ms cubic-bezier(0.2, 0, 0, 1),box-shadow 150ms cubic-bezier(0.2, 0, 0, 1)} .ds-jump-in::placeholder{color:var(--text-faint)} .ds-jump-in:hover{border-color:var(--border-strong)} .ds-jump-in:focus,.ds-jump-in:focus-visible{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-ring)} .ds-kbd{position:absolute;right:8px;padding:0 5px;border:1px solid var(--border);border-bottom-width:2px;border-radius:4px;color:var(--text-dim);background:var(--surface-2);font:500 11px/16px var(--font-sans,Inter,sans-serif)}"
+    },
+    {
+      "name": "Jump list item",
+      "kind": "custom",
+      "refersTo": "jump-item",
+      "description": "One match: icon, name with matched letters, path, row count.",
+      "html": "<div class=\"ds-jl\"><div class=\"ds-jl-g\">My databases</div><div class=\"ds-jl-i is-on\" tabindex=\"0\"><span class=\"ds-jl-l\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><rect x=\"4\" y=\"4\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"14\" y=\"4\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"4\" y=\"14\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"14\" y=\"14\" width=\"6\" height=\"6\" rx=\"1\"/></svg></span><span class=\"ds-jl-n\"><mark>cust</mark>omers</span><span class=\"ds-jl-p\">shop · My MySQL</span><span class=\"ds-jl-e\">3 rows</span></div><div class=\"ds-jl-i\" tabindex=\"0\"><span class=\"ds-jl-l\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><rect x=\"4\" y=\"4\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"14\" y=\"4\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"4\" y=\"14\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"14\" y=\"14\" width=\"6\" height=\"6\" rx=\"1\"/></svg></span><span class=\"ds-jl-n\">orders</span><span class=\"ds-jl-p\">shop · My MySQL</span><span class=\"ds-jl-e\">1,204 rows</span></div></div>",
+      "css": ".ds-jl{width:420px;padding:4px;border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--bg-elev);box-shadow:var(--shadow-popover);font-family: var(--font-sans, Inter, system-ui, sans-serif);font-size:13px;color:var(--text)} .ds-jl-g{padding:8px 10px 4px;color:var(--text-dim);font-size:11px;font-weight:600} .ds-jl-i{display:grid;grid-template-columns:22px auto minmax(0,1fr) auto;align-items:center;gap:10px;min-height:34px;padding:0 10px;border-radius:var(--radius);cursor:pointer} .ds-jl-i:hover,.ds-jl-i.is-on{background:var(--selection)} .ds-jl-i:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px} .ds-jl-i:active{background:var(--selection-strong)} .ds-jl-l{color:var(--text-dim);text-align:center} .ds-jl-n{font-weight:560} .ds-jl-n mark{color:var(--accent-text);background:none;font-weight:700} .ds-jl-p{overflow:hidden;color:var(--text-dim);font-size:12px;text-overflow:ellipsis;white-space:nowrap} .ds-jl-e{color:var(--text-dim);font-size:12px;font-variant-numeric:tabular-nums}"
+    },
+    {
+      "name": "Table tab",
+      "kind": "nav",
+      "refersTo": "tab",
+      "description": "An open table; accent underline when active.",
+      "html": "<div class=\"ds-tabs\"><button class=\"ds-tab is-on\">customers</button><button class=\"ds-tab\">orders</button></div>",
+      "css": ".ds-tabs{display:flex;border-bottom:1px solid var(--border-subtle);background:var(--surface-inset)} .ds-tab{position:relative;height:34px;padding:0 12px;border:0;color:var(--text-dim);background:none;font-family: var(--font-sans, Inter, system-ui, sans-serif);font-size:13px;transition:color 150ms cubic-bezier(0.2, 0, 0, 1),background-color 150ms cubic-bezier(0.2, 0, 0, 1)} .ds-tab::after{content:'';position:absolute;left:8px;right:8px;bottom:0;height:2px;border-radius:2px 2px 0 0;background:transparent} .ds-tab:hover{color:var(--text);background:var(--surface-hover)} .ds-tab:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px} .ds-tab:active{background:var(--surface-2)} .ds-tab.is-on{color:var(--text);background:var(--surface)} .ds-tab.is-on::after{background:var(--accent)}"
+    },
+    {
+      "name": "Section of rows",
+      "kind": "custom",
+      "refersTo": "section-rows",
+      "description": "A section title over a solid box of rows.",
+      "html": "<section class=\"ds-sec\"><h3 class=\"ds-sec-t\">Recent tables</h3><div class=\"ds-rows\"><button class=\"ds-row\"><span class=\"ds-row-l\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><rect x=\"4\" y=\"4\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"14\" y=\"4\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"4\" y=\"14\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"14\" y=\"14\" width=\"6\" height=\"6\" rx=\"1\"/></svg></span><span class=\"ds-row-m\"><span class=\"ds-row-n\">customers</span><span class=\"ds-row-d\">shop · My MySQL</span></span><span class=\"ds-row-e\">3 rows</span></button><button class=\"ds-row\"><span class=\"ds-row-l\"><span class=\"ds-eng\">MySQL</span></span><span class=\"ds-row-m\"><span class=\"ds-row-n\">My MySQL</span><span class=\"ds-row-d\">root on this computer</span></span><span class=\"ds-row-e\">1 database</span></button></div></section>",
+      "css": ".ds-sec{display:flex;flex-direction:column;gap:8px;width:560px;font-family: var(--font-sans, Inter, system-ui, sans-serif);color:var(--text)} .ds-sec-t{margin:0;font-size:13.5px;font-weight:650} .ds-rows{overflow:hidden;border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--surface)} .ds-row{display:grid;grid-template-columns:46px minmax(0,1fr) auto;align-items:center;gap:8px;width:100%;min-height:48px;padding:7px 14px 7px 12px;border:0;border-top:1px solid var(--border-subtle);color:var(--text);background:none;font:inherit;font-size:13px;text-align:left;cursor:pointer;transition:background-color 150ms cubic-bezier(0.2, 0, 0, 1)} .ds-row:first-child{border-top:0} .ds-row:hover{background:var(--surface-hover)} .ds-row:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px} .ds-row:active{background:var(--selection)} .ds-row-l{display:inline-flex;justify-content:center;color:var(--text-dim)} .ds-row-m{display:flex;flex-direction:column;gap:1px} .ds-row-n{font-weight:560} .ds-row-d,.ds-row-e{color:var(--text-dim);font-size:12px} .ds-row-e{font-variant-numeric:tabular-nums} .ds-eng{display:inline-flex;align-items:center;height:16px;padding:0 4px;border:1px solid var(--border);border-radius:4px;color:var(--text-dim);background:var(--surface);font-size:10px;font-weight:650;letter-spacing:.02em}"
+    },
+    {
+      "name": "Grid",
+      "kind": "custom",
+      "refersTo": "grid-cell",
+      "description": "Rows grid: sticky header, row numbers, figures, NULL, current and editing cells.",
+      "html": "<div class=\"ds-gw\" tabindex=\"0\"><table class=\"ds-g\"><thead><tr><th class=\"ds-rn\"></th><th>id</th><th>name</th><th>email</th><th class=\"ds-fill\"></th></tr></thead><tbody><tr><td class=\"ds-rn\">1</td><td class=\"ds-num\">1</td><td>Ana</td><td class=\"ds-null\">NULL</td><td class=\"ds-fill\"></td></tr><tr class=\"is-cur\"><td class=\"ds-rn\">2</td><td class=\"ds-num\">2</td><td class=\"is-cell\">Budi</td><td>budi@example.com</td><td class=\"ds-fill\"></td></tr><tr><td class=\"ds-rn\">3</td><td class=\"ds-num\">3</td><td class=\"ds-edit\"><input value=\"Citra\"></td><td>citra@example.com</td><td class=\"ds-fill\"></td></tr></tbody></table></div>",
+      "css": ".ds-gw{width:560px;overflow:auto;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);font-family: var(--font-sans, Inter, system-ui, sans-serif);color:var(--text)} .ds-gw:focus-visible{outline:none} .ds-g{width:100%;border-collapse:separate;border-spacing:0;font-size:12px} .ds-g th,.ds-g td{height:29px;padding:0 10px;border-right:1px solid var(--border-subtle);border-bottom:1px solid var(--border-subtle);text-align:left;white-space:nowrap} .ds-g th{position:sticky;top:0;height:31px;border-bottom-color:var(--border);color:var(--text-dim);background:var(--surface-2);font-weight:600} .ds-g tbody tr:hover td{background:var(--surface-hover)} .ds-g .ds-rn{width:1%;min-width:40px;color:var(--text-faint);background:var(--surface-2);text-align:right;font-variant-numeric:tabular-nums} .ds-g .ds-fill{width:100%;padding:0;border-right:0} .ds-num{text-align:right!important;font-variant-numeric:tabular-nums} .ds-null{color:var(--text-faint);font-style:italic} .ds-gw:focus-within tr.is-cur td{background:color-mix(in srgb,var(--accent) 6%,var(--surface))} .ds-gw:focus-within tr.is-cur td.ds-rn{color:var(--text);background:var(--surface-3)} .ds-gw:focus-within td.is-cell{background:var(--selection);box-shadow:inset 0 0 0 2px var(--focus-ring)} .ds-g td.ds-edit{padding:0} .ds-edit input{width:100%;min-width:160px;height:29px;padding:0 8px;border:2px solid var(--accent);border-radius:0;outline:none;color:var(--text);background:var(--bg-elev);font:12px var(--font-mono,monospace)} .ds-g td:active{background:var(--selection)}"
+    },
+    {
+      "name": "Primary button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "RAST's .btn-primary: one per empty state or page head.",
+      "html": "<button class=\"ds-btn-p\">+ New connection</button>",
+      "css": ".ds-btn-p{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border:1px solid var(--accent);border-radius:var(--radius-sm);color:var(--accent-fg);background:var(--accent);font-family: var(--font-sans, Inter, system-ui, sans-serif);font-size:12.5px;font-weight:550;cursor:pointer;transition:background-color 150ms cubic-bezier(0.2, 0, 0, 1)} .ds-btn-p:hover{background:var(--accent-hover)} .ds-btn-p:active{background:var(--accent-active)} .ds-btn-p:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}"
+    },
+    {
+      "name": "Empty state",
+      "kind": "custom",
+      "refersTo": "section-rows",
+      "description": "Solid box, one sentence, one primary action.",
+      "html": "<div class=\"ds-first\"><p>Open a SQLite file from your home folder, or make a new one.</p><button class=\"ds-btn-p\">+ New connection</button></div>",
+      "css": ".ds-first{display:flex;flex-direction:column;align-items:flex-start;gap:12px;width:520px;padding:18px 16px;border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--surface);font-family: var(--font-sans, Inter, system-ui, sans-serif);font-size:13px} .ds-first p{margin:0;color:var(--text-dim)} .ds-btn-p{height:32px;padding:0 12px;border:1px solid var(--accent);border-radius:var(--radius-sm);color:var(--accent-fg);background:var(--accent);font:inherit;font-weight:550;cursor:pointer} .ds-btn-p:hover{background:var(--accent-hover)} .ds-btn-p:active{background:var(--accent-active)} .ds-btn-p:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Jump Field",
+    "overview": "One field, centred in the bar, reaches any table in My databases or This server; Enter opens it and its rows fill the window. Everything else stays out of the way: the tree is a drawer (Ctrl+B), not a permanent third of the screen; home is plain sections of rows; SQL is the button beside the field. The window is a citizen of RAST: every colour, radius, shadow and control comes from RAST's tokens and controls, so it follows the user's theme (dark by default, light) and accent without a line of its own.\n\nThe grid is the product. Sticky headers on the raised surface, row numbers pinned on the left, a filler column so the lines run to the edge, figures right-aligned in tabular numerals, NULL in faint italics. The current cell is boxed only while the grid has focus; editing turns a cell into a mono input with a 2px accent border; a saved cell glows green once and settles.\n\nRejected: the permanent connection tree, cards and tiles, dashed placeholder boxes, eyebrow labels above titles, hex colours outside SQL highlighting.",
+    "keyCharacteristics": [
+      "One centred \"Go to a table\" field (Ctrl+K) with a grouped, keyboard-driven list.",
+      "Sections of rows in solid bordered boxes, as in RAST's Control Panel.",
+      "Accent only for focus, the active tab's underline, selection, sort marks and the primary action.",
+      "Green, amber and red only for state.",
+      "Dense, low-text, sentence case, positive wording."
+    ],
+    "rules": [
+      {
+        "name": "The Borrowed Palette Rule",
+        "body": "A colour that is not a RAST token does not exist in this window, except the five SQL highlighting variables.",
+        "section": "colors"
+      },
+      {
+        "name": "The Accent Means Here Rule",
+        "body": "Accent marks where the user is or what they will do next (focus, active tab, selection, primary action); it never decorates.",
+        "section": "colors"
+      }
+    ],
+    "dos": [
+      "**Do** take every colour from RAST's tokens; use hex only for the five `--rdb-*` SQL highlighting variables.",
+      "**Do** lay pages out as sections of rows in solid 1px `--border` boxes with 10px radius.",
+      "**Do** give each empty state one sentence and one primary action.",
+      "**Do** keep the current-cell box tied to `:focus-within` on the grid.",
+      "**Do** set every figure in `tabular-nums` with its unit (\"12 rows\").",
+      "**Do** keep motion to 150-250ms state changes and switch it off under reduced motion.",
+      "**Do** reuse RAST's `.btn`, `.input` and the Control Panel's segmented-tab and section shapes."
+    ],
+    "donts": [
+      "**Don't** use cards, tiles or dashed placeholder boxes.",
+      "**Don't** make the tree permanent; it stays a drawer behind Ctrl+B.",
+      "**Don't** use hex colours outside SQL highlighting, or colour engines differently.",
+      "**Don't** put eyebrow labels or uppercase tracked kickers above titles.",
+      "**Don't** use the accent for decoration, or state colours for anything but state.",
+      "**Don't** write negative copy (\"No tables\", \"Can't connect\"); say what is there or offered."
+    ]
+  }
+}

@@ -236,6 +236,9 @@ async fn open_with(
 ) -> Result<Ready, String> {
     if conn.engine == Engine::Sqlite {
         let path = resolve_sqlite_path(&data_dir(), &conn.file_path)?;
+        if !conn.read_only {
+            crate::model::ready_home_folder(&path)?;
+        }
         let mut opts = SqliteConnectOptions::new()
             .filename(&path)
             .foreign_keys(true)
@@ -260,7 +263,12 @@ async fn open_with(
     } else {
         None
     };
-    let host = conn.host_or_default();
+    // A socket's path is no name for TLS to check: the server is this computer.
+    let host = if conn.socket().is_some() {
+        "localhost"
+    } else {
+        conn.host_or_default()
+    };
     let port = conn.port_or_default();
     let user = Some(conn.username.trim())
         .filter(|u| !u.is_empty())
@@ -298,6 +306,9 @@ async fn open_with(
             }
             if let Some(tunnel) = &tunnel {
                 opts = opts.socket(tunnel.dir());
+            } else if let Some(dir) = conn.socket() {
+                // A socket on this computer: nothing to encrypt.
+                opts = opts.socket(dir).ssl_mode(PgSslMode::Disable);
             }
             let pool = PgPoolOptions::new()
                 .max_connections(MAX_PER_POOL)
@@ -337,6 +348,15 @@ async fn open_with(
             }
             if let Some(tunnel) = &tunnel {
                 opts = opts.socket(tunnel.socket());
+            } else if let Some(path) = conn.socket() {
+                // A socket on this computer, encrypted when the server offers
+                // it: MySQL's caching_sha2_password sends the password once
+                // in full, which this driver does over TLS only (or with RSA,
+                // which RAST DB Studio leaves out).
+                opts = opts.socket(path);
+                if mode == SslMode::Disable {
+                    opts = opts.ssl_mode(MySqlSslMode::Preferred);
+                }
             }
             let read_only = conn.read_only;
             let pool = MySqlPoolOptions::new()

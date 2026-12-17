@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { cellValue, columnName, detectDelimiter, guessType, parseCsv, sqlType } from "../src/apps/rast-db/csv";
 import { columnY, layoutErd, type ForeignKey } from "../src/apps/rast-db/erd";
+import { jumpMatches, jumpScore, type JumpEntry } from "../src/apps/rast-db/jump";
 import {
   changesData,
   completionPlace,
@@ -183,4 +184,40 @@ test("ER layout puts referenced tables to the left and links the right columns",
   ]);
   assert.equal(cyc.edges.length, 2);
   assert.equal(cyc.nodes.length, 2);
+});
+
+const entry = (name: string, database: string, kind: JumpEntry["kind"] = "table", place: JumpEntry["place"] = "mine"): JumpEntry => ({
+  place,
+  kind,
+  name,
+  path: `${database} · My MySQL`,
+  connId: "my-mysql",
+  database,
+  schema: database,
+  tableKind: "table",
+  rows: null,
+  engine: "mysql",
+});
+
+test("Go to a table: the name as typed first, then its start, a word, anywhere, the letters in order", () => {
+  assert.equal(jumpScore("customers", "customers"), 100);
+  assert.ok(jumpScore("customers", "cust") > jumpScore("old_customers", "cust"));
+  assert.ok(jumpScore("old_customers", "cust") > jumpScore("bigcustomers", "cust"));
+  assert.ok(jumpScore("bigcustomers", "cust") > jumpScore("cxustomers", "cst"));
+  assert.ok(jumpScore("customers", "cst") > 0);
+  assert.equal(jumpScore("orders", "cust"), 0);
+  assert.equal(jumpScore("Customers", "CUST"), jumpScore("customers", "cust"));
+});
+
+test("Go to a table: tables before databases, and db.table narrows to one database", () => {
+  const all = [entry("shop", "shop", "database"), entry("shop_items", "shop"), entry("customers", "shop"), entry("customers", "crm"), entry("orders", "shop")];
+  const shop = jumpMatches(all, "shop", 10);
+  assert.equal(shop[0]?.name, "shop");
+  assert.equal(shop[1]?.name, "shop_items");
+  const crm = jumpMatches(all, "crm.cust", 10);
+  assert.equal(crm[0]?.database, "crm");
+  assert.equal(crm[0]?.name, "customers");
+  assert.equal(jumpMatches(all, "crm cust", 10)[0]?.database, "crm");
+  assert.deepEqual(jumpMatches(all, "zzz", 10), []);
+  assert.equal(jumpMatches(all, "o", 2).length, 2);
 });

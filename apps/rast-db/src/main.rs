@@ -1,5 +1,13 @@
 //! RAST DB Studio: a database workbench for PostgreSQL, MySQL / MariaDB and
-//! SQLite, run by RAST as an app server for administrators.
+//! SQLite. RAST runs it two ways:
+//!
+//! * as the package's app server (no arguments; `RAST_APP_SOCKET`,
+//!   `RAST_APP_DATA`, its token and the host API from RAST), for
+//!   administrators: this server's databases and others they connect to;
+//! * `rast-db serve <socket>`, for one account, in a container of the
+//!   account's (RAST 0.14.2 and later): its own databases. It runs as the
+//!   account, keeps its connections in `~/.local/share/rast-db` and answers
+//!   on `<socket>`, which RAST alone reaches.
 
 mod admin;
 mod api;
@@ -15,7 +23,7 @@ mod tunnel;
 
 use std::{
     env, fs,
-    os::unix::fs::PermissionsExt as _,
+    os::unix::fs::{DirBuilderExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -39,7 +47,15 @@ fn main() -> ExitCode {
         }
     };
 
-    match rt.block_on(serve()) {
+    let mut args = env::args().skip(1);
+    let run = match args.next().as_deref() {
+        Some("serve") => match args.next() {
+            Some(socket) => rt.block_on(serve_account(PathBuf::from(socket))),
+            None => Err("usage: rast-db serve <socket>".into()),
+        },
+        _ => rt.block_on(serve()),
+    };
+    match run {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("rast-db: {msg}");
@@ -94,6 +110,53 @@ async fn serve() -> Result<(), String> {
         .await
         .map_err(|e| format!("server error: {e}"))?;
 
+    let _ = fs::remove_file(&socket);
+    Ok(())
+}
+
+/// For one account: RAST starts it in the account's container, with `HOME`
+/// and `USER` set.
+async fn serve_account(socket: PathBuf) -> Result<(), String> {
+    let home = PathBuf::from(env::var("HOME").map_err(|_| "HOME is not set")?);
+    let name = env::var("RAST_USER")
+        .or_else(|_| env::var("USER"))
+        .unwrap_or_default();
+    let data = home.join(".local/share/rast-db");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&data)
+        .map_err(|e| format!("cannot make {}: {e}", data.display()))?;
+    let _ = fs::set_permissions(&data, fs::Permissions::from_mode(0o700));
+    model::set_home(home.clone());
+
+    if socket.exists() {
+        let _ = fs::remove_file(&socket);
+    }
+    // Only RAST reaches it: the socket is the account's, 0600, in a folder
+    // RAST made for this container.
+    let listener = UnixListener::bind(&socket)
+        .map_err(|e| format!("cannot bind {}: {e}", socket.display()))?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("cannot protect {}: {e}", socket.display()))?;
+
+    let host_client = host::HostClient::for_account(home, name);
+    let state = api::AppState::new(data.clone(), String::new(), host_client);
+    let keys = state.clone();
+    pool::init(
+        data,
+        Box::new(move |id: &str, key: &str| keys.learn_host_key(id, key)),
+    );
+    let router = api::router(state);
+    eprintln!(
+        "rast-db {} for one account, listening on {}",
+        env!("CARGO_PKG_VERSION"),
+        socket.display()
+    );
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .map_err(|e| format!("server error: {e}"))?;
     let _ = fs::remove_file(&socket);
     Ok(())
 }

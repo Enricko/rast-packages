@@ -12,7 +12,10 @@ use std::{
     io::Write as _,
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -24,6 +27,70 @@ pub const MAX_HISTORY: usize = 200;
 pub const MAX_PEM: usize = 64 * 1024;
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// The account's home folder, when this program runs for one account
+/// (`rast-db serve`): paths of RAST's files (`/Projects/app.db`) are below it.
+static HOME: OnceLock<PathBuf> = OnceLock::new();
+
+/// Run for one account, whose home folder is `home`.
+pub fn set_home(home: PathBuf) {
+    let _ = HOME.set(home);
+}
+
+/// The account's home folder, when this program runs for one account.
+pub fn home() -> Option<&'static Path> {
+    HOME.get().map(PathBuf::as_path)
+}
+
+/// A host that is a Unix socket: for one account only (the server for
+/// administrators keeps to host names), and only in its home folder, where
+/// its MySQL keeps one.
+fn socket_in<'a>(home: Option<&Path>, engine: Engine, host: &'a str) -> Option<&'a str> {
+    let home = home?;
+    (engine != Engine::Sqlite
+        && host.starts_with('/')
+        && !host.split('/').any(|p| p == "..")
+        && Path::new(host).starts_with(home))
+    .then_some(host)
+}
+
+/// A new SQLite file in the account's home folder gets its folder made, as
+/// File Station would.
+pub fn ready_home_folder(path: &Path) -> Result<(), String> {
+    let (Some(home), Some(parent)) = (home(), path.parent()) else {
+        return Ok(());
+    };
+    if parent.starts_with(home) && !parent.exists() {
+        fs::create_dir_all(parent).map_err(|e| format!("Cannot make {}: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
+/// One of the account's files: `raw` is a path as RAST's File Station shows
+/// it (`/Projects/app.db`), or a full path in the home folder as Terminal
+/// and VS Code show it (`/home/alice/Projects/app.db`).
+pub fn home_path(home: &Path, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Choose a file in your home folder".into());
+    }
+    let path = Path::new(trimmed);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Use a path without ..".into());
+    }
+    if path.starts_with(home) {
+        return Ok(path.to_path_buf());
+    }
+    if trimmed == "/shared" || trimmed.starts_with("/shared/") {
+        return Err(
+            "Shared folders open in File Station; copy the file to your home folder".into(),
+        );
+    }
+    Ok(home.join(trimmed.trim_start_matches('/')))
+}
 
 pub fn make_id(prefix: &str, now: i64) -> String {
     let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -186,6 +253,12 @@ impl Connection {
             (None, true) => SslMode::Require,
             (None, false) => SslMode::Prefer,
         }
+    }
+
+    /// A server reached through a Unix socket: the host is the socket's path
+    /// (MySQL) or its folder (PostgreSQL), as their own programs take it.
+    pub fn socket(&self) -> Option<&str> {
+        socket_in(home(), self.engine, self.host.trim())
     }
 
     pub fn host_or_default(&self) -> &str {
@@ -632,7 +705,8 @@ pub fn is_protected_db(engine: Engine, name: &str) -> bool {
 }
 
 /// A SQLite path: a plain name lives in `<data>/sqlite/`; an absolute path
-/// is used as it is (the app's sandbox decides what it may open).
+/// is used as it is (the app's sandbox decides what it may open), or for one
+/// account is a path in its home folder ([`home_path`]).
 pub fn resolve_sqlite_path(data_dir: &Path, raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -643,7 +717,10 @@ pub fn resolve_sqlite_path(data_dir: &Path, raw: &str) -> Result<PathBuf, String
     }
     let path = Path::new(trimmed);
     if path.is_absolute() {
-        Ok(path.to_path_buf())
+        match home() {
+            Some(home) => home_path(home, trimmed),
+            None => Ok(path.to_path_buf()),
+        }
     } else {
         if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
             return Err("Use a plain file name (app.db) or a full path".into());
@@ -669,6 +746,41 @@ mod tests {
         assert_eq!(literal_pg("it's"), "'it''s'");
         assert_eq!(literal_pg("a\\b'"), "E'a\\\\b'''");
         assert_eq!(literal_mysql("a'b\\c\n"), "'a\\'b\\\\c\\n'");
+    }
+
+    #[test]
+    fn a_socket_is_an_account_s_own() {
+        let home = Path::new("/home/ana");
+        let sock = "/home/ana/.local/share/rast-mysql/mysqld.sock";
+        assert_eq!(socket_in(Some(home), Engine::Mysql, sock), Some(sock));
+        assert_eq!(socket_in(None, Engine::Mysql, sock), None);
+        assert_eq!(
+            socket_in(Some(home), Engine::Mysql, "/run/mysqld/mysqld.sock"),
+            None
+        );
+        assert_eq!(
+            socket_in(Some(home), Engine::Mysql, "/home/ana/../bo/m.sock"),
+            None
+        );
+        assert_eq!(
+            socket_in(Some(home), Engine::Postgres, "db.example.com"),
+            None
+        );
+    }
+
+    #[test]
+    fn an_account_s_files_are_in_its_home_folder() {
+        let home = Path::new("/home/alice");
+        let at = |raw: &str| home_path(home, raw);
+        assert_eq!(
+            at("/Projects/app.db").unwrap(),
+            home.join("Projects/app.db")
+        );
+        assert_eq!(at("/home/alice/app.db").unwrap(), home.join("app.db"));
+        assert_eq!(at("notes.db").unwrap(), home.join("notes.db"));
+        assert!(at("/Projects/../../bob/app.db").is_err());
+        assert!(at("/shared/team/app.db").is_err());
+        assert!(at("  ").is_err());
     }
 
     #[test]

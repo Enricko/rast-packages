@@ -3,9 +3,21 @@
 A database studio for RAST's App Center (package `rast-db`, app `db`):
 PostgreSQL, MySQL, MariaDB and SQLite, and the servers that speak their
 protocols (CockroachDB, TimescaleDB, Supabase, Neon, TiDB, PlanetScale,
-Aurora). Administrators only.
+Aurora).
 
-- **Connections**: host and port, or a SQLite file; through an SSH server
+The window has two parts:
+
+- **My databases**, for every account given the app: RAST runs `bin/rast-db
+  serve <socket>` for the account alone, in its own container with its home
+  folder (RAST 0.14.2 and later, `/api/dbstudio/mine`). Its connections are
+  kept in `~/.local/share/rast-db`; its MySQL from App Center is connected by
+  itself; SQLite files and saved backups live in its home folder.
+- **This server**, for administrators: the package's app server
+  (`/api/db`), with the server's own MySQL and PostgreSQL.
+
+Go to a table (Ctrl+K) searches the tables of both parts.
+
+- **Connections**: host and port, a socket, or a SQLite file; through an SSH server
   (password or private key, trust on first use of the server's key); TLS
   from `disable` to `verify-full` with CA and client certificates; a type
   (production asks before changes), read-only, folders. The server's own
@@ -25,7 +37,7 @@ Aurora). Administrators only.
 | --- | --- |
 | `src/` | The server (`bin/rast-db`): axum on RAST's app socket, sqlx pools, russh tunnels |
 | `ui/` | The window (TypeScript on RAST's window SDK v1) |
-| `ui-tests/` | Tests of the window's pure modules (SQL text, CSV, ER layout) |
+| `ui-tests/` | Tests of the window's pure modules (SQL text, CSV, ER layout, Go to a table) |
 | `scripts/build-ui.sh` | Type-checks, tests and bundles the window with a RAST checkout |
 | `scripts/package.sh` | Builds the package archive by hand, as the workflow does |
 | `scripts/third-party.py` | Writes `THIRD-PARTY-NOTICES.md` from `Cargo.lock` |

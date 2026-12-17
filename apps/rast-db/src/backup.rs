@@ -207,15 +207,31 @@ fn version_of(path: &Path) -> Option<(u32, String)> {
     Some((major, text))
 }
 
+/// App Center's runtimes: next to the folder of its commands, which RAST
+/// names to the programs it starts for one account, else where RAST keeps
+/// them.
+fn runtimes_dir() -> PathBuf {
+    std::env::var_os("RAST_PACKAGES_BIN")
+        .map(PathBuf::from)
+        .and_then(|bin| bin.parent().map(|parent| parent.join("runtimes")))
+        .unwrap_or_else(|| PathBuf::from("/var/lib/rast/packages/runtimes"))
+}
+
 /// Folders where PostgreSQL's client programs live, newest first: App
 /// Center's official PostgreSQL (when RAST shows it to this app), Debian and
 /// Ubuntu's, RHEL's, then the plain paths.
 fn pg_tool_candidates(name: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    for pattern_dir in [
+    let mut dirs = vec![runtimes_dir().join("postgresql")];
+    for dir in [
         "/var/lib/rast/packages/runtimes/postgresql",
         "/usr/lib/postgresql",
     ] {
+        if !dirs.iter().any(|known| known == Path::new(dir)) {
+            dirs.push(PathBuf::from(dir));
+        }
+    }
+    for pattern_dir in dirs {
         if let Ok(entries) = fs::read_dir(pattern_dir) {
             for entry in entries.flatten() {
                 let path = entry.path().join("bin").join(name);
@@ -266,11 +282,12 @@ pub fn pg_tool(name: &str, server_major: u32) -> Result<Tool, String> {
         .map(|t| t.major.to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    // RAST runs this program in a sandbox that shows /usr, so the tools come
-    // from the system's packages.
+    // App Center's PostgreSQL brings them; the system's packages too, for
+    // the app server.
     let install = format!(
-        "install the PostgreSQL {server_major} client tools from the system's packages \
-         (Ubuntu and Debian: apt install postgresql-client-{server_major})"
+        "install PostgreSQL {server_major} from App Center → Developer tools, or the \
+         client tools from the system's packages (Ubuntu and Debian: apt install \
+         postgresql-client-{server_major})"
     );
     Err(if have.is_empty() {
         format!(
@@ -287,8 +304,21 @@ pub fn pg_tool(name: &str, server_major: u32) -> Result<Tool, String> {
 /// MySQL's or MariaDB's `names[0]` (or its MariaDB name).
 pub fn mysql_tool(names: &[&str]) -> Result<Tool, String> {
     for name in names {
-        for base in ["/usr/bin", "/usr/local/bin", "/usr/local/mysql/bin"] {
-            let path = Path::new(base).join(name);
+        // The system's, then App Center's MySQL (its client programs come
+        // with it).
+        let app_center = runtimes_dir()
+            .join("mysql")
+            .join("current")
+            .join("mysql")
+            .join("bin");
+        let bases = [
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/local/mysql/bin"),
+            app_center,
+        ];
+        for base in &bases {
+            let path = base.join(name);
             if path.is_file() {
                 if let Some((major, label)) = version_of(&path) {
                     return Ok(Tool { path, major, label });
@@ -417,6 +447,10 @@ async fn mysql_defaults(
         put("protocol", "SOCKET");
         put("host", "localhost");
         scratch.tunnel = Some(tunnel);
+    } else if let Some(socket) = conn.socket() {
+        put("socket", socket);
+        put("protocol", "SOCKET");
+        put("host", "localhost");
     } else {
         put("host", conn.host_or_default());
         put("port", &conn.port_or_default().to_string());

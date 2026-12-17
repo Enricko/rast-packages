@@ -4,7 +4,48 @@
 import type { AppContext } from "../../core/app";
 import { apiErrorMessage } from "../../core/api";
 import { h } from "../../core/dom";
+import { iconEl } from "../../core/icons";
 import type { Connection, Engine } from "./api";
+
+/** One of RAST's icons, hidden from screen readers (its button names it). */
+export function icon(name: string, size = 14): HTMLElement {
+  const el = iconEl(name, size);
+  el.classList.add("rdb-icon");
+  el.setAttribute("aria-hidden", "true");
+  return el;
+}
+
+/** A chevron pointing right (turned by CSS for down, left and sort order). */
+export function chevron(size = 12): HTMLElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", "M6 3.5 10.5 8 6 12.5");
+  svg.append(path);
+  const span = h("span", { class: "rdb-icon rdb-chevron", ariaHidden: true });
+  span.append(svg);
+  return span;
+}
+
+/** A value shown right-aligned, as figures are. */
+export function isFigure(value: unknown): boolean {
+  return typeof value === "number" || typeof value === "bigint" || (typeof value === "string" && /^-?\d+(\.\d+)?$/.test(value) && value.length < 24);
+}
+
+/** A cell of a grid: NULL marked, long text cut (the whole of it on hover). */
+export function cellContent(value: unknown): Node | string {
+  if (value === null || value === undefined) return h("span", { class: "rdb-null" }, "NULL");
+  const text = cellText(value);
+  return text.length > 300 ? `${text.slice(0, 300)}…` : text;
+}
 
 export const ENGINES: Record<Engine, { label: string; short: string; port: number; user: string; database: string; types: string[] }> = {
   postgres: {
@@ -80,16 +121,17 @@ export function engineBadge(engine: Engine): HTMLElement {
 
 /** A read-only grid of a result; long results show their first rows. */
 export function resultGrid(columns: string[], rows: unknown[][], options: { onCell?: (row: number, col: number, cell: HTMLElement) => void } = {}): HTMLElement {
-  const head = h("tr", {}, h("th", { class: "rdb-rownum" }, "#"), ...columns.map((c) => h("th", { title: c }, c)));
+  const head = h("tr", {}, h("th", { class: "rdb-rownum" }, ""), ...columns.map((c) => h("th", { title: c }, c)), h("th", { class: "rdb-fill", ariaHidden: true }));
   const body = h("tbody");
   rows.forEach((row, r) => {
     const tr = h("tr", {}, h("td", { class: "rdb-rownum" }, String(r + 1)));
     row.forEach((value, col) => {
       const text = cellText(value);
-      const td = h("td", { title: text.length > 60 ? text.slice(0, 2000) : "" }, value === null || value === undefined ? h("span", { class: "rdb-null" }, "NULL") : text.length > 300 ? `${text.slice(0, 300)}…` : text);
+      const td = h("td", { class: isFigure(value) ? "num" : "", title: text.length > 60 ? text.slice(0, 2000) : "" }, cellContent(value));
       options.onCell?.(r, col, td);
       tr.append(td);
     });
+    tr.append(h("td", { class: "rdb-fill", ariaHidden: true }));
     body.append(tr);
   });
   return h("div", { class: "rdb-grid-wrap" }, h("table", { class: "rdb-grid" }, h("thead", {}, head), body));

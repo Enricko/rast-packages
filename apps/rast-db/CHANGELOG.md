@@ -1,5 +1,33 @@
 # RAST DB Studio changelog
 
+## 0.4.0
+
+- My databases: every account given the app has databases of its own. RAST
+  runs RAST DB Studio for the account alone, in its own container (RAST
+  0.14.2 and later), with its connections kept in its home folder
+  (`~/.local/share/rast-db`, private to it). The account's MySQL from App
+  Center is connected by itself, SQLite files open from the home folder,
+  backups are saved there, and servers on the network are reached by
+  administrators' accounts. This server's databases stay with
+  administrators, in their own part of the window.
+- A new window: a bar with Go to a table (Ctrl+K: every table of every
+  connection, by name; `db.table` narrows to one database), My databases /
+  This server, a SQL editor and More. Open tables sit in tabs and fill the
+  window; with none open, the part's home lists recent tables, its databases
+  and its connections. The tree slides in from the left (Ctrl+B), with a
+  server's system databases folded into one row.
+- Rows: a current cell moved with the arrow keys, Enter or F2 to change it
+  in place (Enter keeps it, Tab keeps it and moves on, Escape leaves it),
+  Ctrl+C to copy it; row numbers, sticky headers, figures aligned right.
+- MySQL over a socket on the same computer signs in with
+  caching_sha2_password (TLS on the socket).
+- MySQL's DECIMAL, DATETIME, TIMESTAMP, DATE, TIME and YEAR values show as
+  their values in rows and results (they showed as `<DECIMAL>` and the like).
+- A SQL run that changes a database refreshes the open tables of that
+  database in every window.
+- The window follows RAST's theme, light and dark, and keeps its tabs,
+  recent tables and part with the window.
+
 ## 0.3.0
 
 - Connections reach a database on another server through an SSH tunnel (a

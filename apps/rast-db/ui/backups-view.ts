@@ -31,7 +31,7 @@ export function backupsView(o: BackupsViewOptions): { el: HTMLElement; refresh: 
     body,
   );
   const el = h("div", { class: "rdb-pane" },
-    h("div", { class: "rdb-toolbar" }, backUpButton, addButton, h("span", { class: "rdb-grow" }), h("span", { class: "rdb-muted" }, "Kept with RAST DB Studio's data on the server.")),
+    h("div", { class: "rdb-toolbar" }, backUpButton, addButton, h("span", { class: "rdb-grow" }), h("span", { class: "rdb-muted" }, "Kept with RAST DB Studio's own data; Save to Files copies one to a folder.")),
     h("div", { class: "rdb-grid-wrap rdb-grid-auto" }, table),
     empty,
   );

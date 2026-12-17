@@ -1,11 +1,15 @@
-// RAST DB Studio's server (`/api/db`, RAST's proxy to bin/rast-db): the
-// shapes it answers and one function per route.
+// RAST DB Studio's servers: the shapes they answer and one function per
+// route. The same routes are served twice: for administrators by the
+// package's app server (`/api/db`, this server's databases), and for each
+// account by its own (`/api/dbstudio/mine`, RAST 0.14.2 and later).
 
 import type { ApiClient } from "../../core/api";
 import type { ForeignKey } from "./erd";
 import type { Dialect, MapTable } from "./sqltext";
 
 export const API = "/api/db";
+/** The account's own databases, served by RAST from the account's container. */
+export const MINE = "/api/dbstudio/mine";
 
 export type Engine = Dialect;
 export type SslMode = "disable" | "prefer" | "require" | "verify-ca" | "verify-full";
@@ -186,18 +190,17 @@ export interface NewColumn {
   defaultValue: string;
 }
 
-const c = (id: string): string => `${API}/connections/${encodeURIComponent(id)}`;
-
-/** Every call of the window, on RAST's API client. */
-export function dbApi(api: ApiClient) {
+/** Every call of the window, on RAST's API client, below `base`. */
+export function dbApi(api: ApiClient, base: string = API) {
+  const c = (id: string): string => `${base}/connections/${encodeURIComponent(id)}`;
   return {
-    connections: () => api.get<{ items: Connection[] }>(`${API}/connections`).then((r) => r.items),
+    connections: () => api.get<{ items: Connection[] }>(`${base}/connections`).then((r) => r.items),
     autoconnect: () =>
-      api.post<{ items: Connection[]; added: number; errors: unknown }>(`${API}/autoconnect`, {}),
+      api.post<{ items: Connection[]; added: number; errors: unknown }>(`${base}/autoconnect`, {}),
     discover: () =>
-      api.get<{ postgresListening: boolean; mysqlListening: boolean; sqliteFiles: string[] }>(`${API}/discover`),
+      api.get<{ postgresListening: boolean; mysqlListening: boolean; sqliteFiles: string[] }>(`${base}/discover`),
     createConnection: (input: ConnectionInput) =>
-      api.post<{ connection: Connection }>(`${API}/connections`, input).then((r) => r.connection),
+      api.post<{ connection: Connection }>(`${base}/connections`, input).then((r) => r.connection),
     updateConnection: (id: string, input: ConnectionInput) =>
       api.patch<{ connection: Connection }>(c(id), input).then((r) => r.connection),
     duplicateConnection: (id: string) =>
@@ -205,7 +208,7 @@ export function dbApi(api: ApiClient) {
     deleteConnection: (id: string) => api.del<{ ok: boolean }>(c(id)),
     test: (id: string) => api.post<{ version: string; elapsedMs: number }>(`${c(id)}/test`, {}),
     testDraft: (input: ConnectionInput & { id?: string }) =>
-      api.post<{ version: string; elapsedMs: number; sshHostKey: string | null }>(`${API}/connections/test`, input),
+      api.post<{ version: string; elapsedMs: number; sshHostKey: string | null }>(`${base}/connections/test`, input),
     databases: (id: string) => api.get<{ items: DatabaseInfo[] }>(`${c(id)}/databases`).then((r) => r.items),
     createDatabase: (id: string, name: string) =>
       api.post<{ items: DatabaseInfo[] }>(`${c(id)}/databases`, { name }).then((r) => r.items),
@@ -257,20 +260,20 @@ export function dbApi(api: ApiClient) {
       api.get<{ lines: string[] }>(`${c(id)}/users/grants`, { name, host }).then((r) => r.lines),
     setAccess: (id: string, name: string, host: string, database: string, access: Access) =>
       api.post<{ ok: boolean }>(`${c(id)}/users/access`, { name, host, database, access }),
-    backups: () => api.get<{ items: Backup[] }>(`${API}/backups`).then((r) => r.items),
+    backups: () => api.get<{ items: Backup[] }>(`${base}/backups`).then((r) => r.items),
     startBackup: (id: string, database: string, what: string) =>
       api.post<{ backup: Backup }>(`${c(id)}/backups`, { database, what }).then((r) => r.backup),
-    cancelBackup: (bid: string) => api.post<{ ok: boolean }>(`${API}/backups/${encodeURIComponent(bid)}/cancel`, {}),
-    deleteBackup: (bid: string) => api.del<{ ok: boolean }>(`${API}/backups/${encodeURIComponent(bid)}`),
+    cancelBackup: (bid: string) => api.post<{ ok: boolean }>(`${base}/backups/${encodeURIComponent(bid)}/cancel`, {}),
+    deleteBackup: (bid: string) => api.del<{ ok: boolean }>(`${base}/backups/${encodeURIComponent(bid)}`),
     restoreBackup: (bid: string, connectionId: string, database: string, create: boolean) =>
-      api.post<{ notices: string }>(`${API}/backups/${encodeURIComponent(bid)}/restore`, { connectionId, database, create }),
+      api.post<{ notices: string }>(`${base}/backups/${encodeURIComponent(bid)}/restore`, { connectionId, database, create }),
     saveBackup: (bid: string, dir: string) =>
-      api.post<{ path: string }>(`${API}/backups/${encodeURIComponent(bid)}/save`, { dir }).then((r) => r.path),
+      api.post<{ path: string }>(`${base}/backups/${encodeURIComponent(bid)}/save`, { dir }).then((r) => r.path),
     importBackup: (path: string, connectionId: string, database: string) =>
-      api.post<{ backup: Backup }>(`${API}/backups/import`, { path, connectionId, database }).then((r) => r.backup),
-    downloadUrl: (bid: string) => `${API}/backups/${encodeURIComponent(bid)}/download`,
-    history: () => api.get<{ items: HistoryEntry[] }>(`${API}/history`).then((r) => r.items),
-    clearHistory: () => api.del<{ items: HistoryEntry[] }>(`${API}/history`),
+      api.post<{ backup: Backup }>(`${base}/backups/import`, { path, connectionId, database }).then((r) => r.backup),
+    downloadUrl: (bid: string) => `${base}/backups/${encodeURIComponent(bid)}/download`,
+    history: () => api.get<{ items: HistoryEntry[] }>(`${base}/history`).then((r) => r.items),
+    clearHistory: () => api.del<{ items: HistoryEntry[] }>(`${base}/history`),
   };
 }
 

@@ -27,7 +27,7 @@ export function connectionDialog(
 
   // --- Main
   const engineButtons = (["postgres", "mysql", "sqlite"] as Engine[]).map((e) =>
-    h("button", { class: "rdb-seg", type: "button", onClick: () => setEngine(e) }, ENGINES[e].label),
+    h("button", { class: "rdb-strip-tab", type: "button", onClick: () => setEngine(e) }, ENGINES[e].label),
   );
   const name = input({ value: existing?.name ?? "", placeholder: "Production database" });
   const host = input({ value: existing?.host ?? "", placeholder: "127.0.0.1" });
@@ -50,7 +50,7 @@ export function connectionDialog(
   );
   const sqliteRow = field("File", file, "A name (kept with RAST DB Studio's data) or a full path on the server");
   const main = h("div", { class: "rdb-form" },
-    existing ? h("div", { class: "rdb-form-engine" }, ENGINES[engine].label) : h("div", { class: "rdb-segs" }, ...engineButtons),
+    existing ? h("div", { class: "rdb-form-engine" }, ENGINES[engine].label) : h("div", { class: "rdb-strip" }, ...engineButtons),
     field("Name", name),
     network,
     sqliteRow,

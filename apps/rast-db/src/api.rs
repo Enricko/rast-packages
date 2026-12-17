@@ -1,4 +1,7 @@
-//! HTTP routes for RAST DB Studio below `/api/db`, for administrators only.
+//! HTTP routes for RAST DB Studio: below `/api/db` as RAST's app server, for
+//! administrators only (this server's databases and others they connect
+//! to), or for one account at the root of its own socket (its own
+//! databases, see `main`).
 
 use std::{
     collections::BTreeMap,
@@ -99,16 +102,34 @@ pub fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// The routes, below `/api/db` for RAST's app server (administrators only),
+/// or at the root for one account (RAST removes its prefix,
+/// `/api/dbstudio/mine`), with its own live events at `/events`.
 pub fn router(state: AppState) -> Router {
-    let c = "/api/db/connections/{id}";
+    let routes = routes();
+    if state.host.account().is_some() {
+        return routes
+            .route("/events", get(events))
+            .layer(DefaultBodyLimit::max(MAX_BODY))
+            .with_state(state);
+    }
     Router::new()
-        .route("/api/db/discover", get(discover))
-        .route("/api/db/autoconnect", post(autoconnect))
+        .nest("/api/db", routes)
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(middleware::from_fn_with_state(state.clone(), admins_only))
+        .with_state(state)
+}
+
+fn routes() -> Router<AppState> {
+    let c = "/connections/{id}";
+    Router::new()
+        .route("/discover", get(discover))
+        .route("/autoconnect", post(autoconnect))
         .route(
-            "/api/db/connections",
+            "/connections",
             get(list_connections).post(create_connection),
         )
-        .route("/api/db/connections/test", post(test_draft))
+        .route("/connections/test", post(test_draft))
         .route(c, patch(update_connection).delete(delete_connection))
         .route(&format!("{c}/test"), post(test_connection))
         .route(&format!("{c}/duplicate"), post(duplicate_connection))
@@ -145,17 +166,14 @@ pub fn router(state: AppState) -> Router {
         .route(&format!("{c}/users/grants"), get(user_grants))
         .route(&format!("{c}/users/access"), post(set_access))
         .route(&format!("{c}/backups"), post(start_backup))
-        .route("/api/db/backups", get(list_backups))
-        .route("/api/db/backups/import", post(import_backup))
-        .route("/api/db/backups/{bid}", delete(delete_backup))
-        .route("/api/db/backups/{bid}/cancel", post(cancel_backup))
-        .route("/api/db/backups/{bid}/restore", post(restore_backup))
-        .route("/api/db/backups/{bid}/save", post(save_backup))
-        .route("/api/db/backups/{bid}/download", get(download_backup))
-        .route("/api/db/history", get(list_history).delete(clear_history))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
-        .layer(middleware::from_fn_with_state(state.clone(), admins_only))
-        .with_state(state)
+        .route("/backups", get(list_backups))
+        .route("/backups/import", post(import_backup))
+        .route("/backups/{bid}", delete(delete_backup))
+        .route("/backups/{bid}/cancel", post(cancel_backup))
+        .route("/backups/{bid}/restore", post(restore_backup))
+        .route("/backups/{bid}/save", post(save_backup))
+        .route("/backups/{bid}/download", get(download_backup))
+        .route("/history", get(list_history).delete(clear_history))
 }
 
 fn refuse(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
@@ -221,6 +239,122 @@ fn user_name(headers: &HeaderMap) -> String {
     admin_user(headers).map(|(_, n)| n).unwrap_or_default()
 }
 
+impl AppState {
+    /// Who asks: the administrator RAST names, or the account this program
+    /// runs for.
+    fn who(&self, headers: &HeaderMap) -> String {
+        match self.host.account() {
+            Some(account) => account.name.clone(),
+            None => user_name(headers),
+        }
+    }
+}
+
+/// The account's live events: one `data:` line per change (`{"what"}`, the
+/// same as `db.changed` from RAST), for its windows to reload what they show.
+async fn events(State(state): State<AppState>) -> Response {
+    use futures_util::StreamExt as _;
+    use tokio::sync::broadcast::error::RecvError;
+    let Some(changes) = state.host.events() else {
+        return not_found("Events come from RAST".into());
+    };
+    let open =
+        futures_util::stream::once(async { Ok::<_, std::io::Error>(": open\n\n".to_string()) });
+    let changes = futures_util::stream::unfold(changes, |mut changes| async move {
+        let line =
+            match tokio::time::timeout(std::time::Duration::from_secs(25), changes.recv()).await {
+                Ok(Ok(what)) => format!("data: {}\n\n", json!({ "what": what })),
+                // Missed some: everything is new.
+                Ok(Err(RecvError::Lagged(_))) => format!("data: {}\n\n", json!({ "what": "*" })),
+                Ok(Err(RecvError::Closed)) => return None,
+                Err(_) => ": still here\n\n".to_string(),
+            };
+        Some((Ok::<_, std::io::Error>(line), changes))
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Body::from_stream(open.chain(changes)),
+    )
+        .into_response()
+}
+
+/// The account's own MySQL server (RAST's MySQL app), from its client file:
+/// its socket, user and password.
+fn my_mysql(home: &std::path::Path) -> Option<(String, String, String)> {
+    let text = std::fs::read_to_string(home.join(".local/share/rast-mysql/client.cnf")).ok()?;
+    let mut section = "";
+    let (mut socket, mut user, mut password) = (None, None, String::new());
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line;
+        } else if section == "[client]" {
+            if let Some((name, value)) = line.split_once('=') {
+                let value = value.trim().to_string();
+                match name.trim() {
+                    "socket" => socket = Some(value),
+                    "user" => user = Some(value),
+                    "password" => password = value,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Some((socket?, user.unwrap_or_else(|| "root".into()), password))
+}
+
+/// The connection RAST DB Studio keeps for the account's own MySQL server.
+pub const MY_MYSQL: &str = "my-mysql";
+
+/// For one account: its own MySQL server, once it has one.
+async fn autoconnect_account(state: &AppState, home: &std::path::Path) -> Answer {
+    let mut added = 0usize;
+    let mut changed = false;
+    if let Some((socket, user, password)) = my_mysql(home) {
+        let now = unix_now();
+        state
+            .mutate(|store| {
+                if let Some(existing) = store.connections.iter_mut().find(|c| c.id == MY_MYSQL) {
+                    changed = existing.password != password
+                        || existing.host != socket
+                        || existing.username != user;
+                    existing.password = password;
+                    existing.host = socket;
+                    existing.username = user;
+                    existing.local = true;
+                } else {
+                    let mut conn = Connection::new(MY_MYSQL.to_string(), Engine::Mysql, now);
+                    conn.name = "My MySQL".into();
+                    conn.host = socket;
+                    conn.port = Engine::Mysql.default_port();
+                    conn.username = user;
+                    conn.password = password;
+                    conn.local = true;
+                    conn.kind = "development".into();
+                    store.connections.insert(0, conn);
+                    added += 1;
+                }
+                Ok(())
+            })
+            .map_err(|e| bad("save_failed", e))?;
+    }
+    if changed {
+        pool::forget(MY_MYSQL).await;
+    }
+    if added > 0 || changed {
+        state.host.changed("connections").await;
+    }
+    let items: Vec<Value> = state
+        .snapshot()
+        .connections
+        .iter()
+        .map(Connection::public_view)
+        .collect();
+    Ok(Json(json!({ "items": items, "added": added, "errors": {} })).into_response())
+}
+
 type Answer = Result<Response, Response>;
 
 fn db_or_default(conn: &Connection, database: String) -> String {
@@ -258,6 +392,10 @@ async fn discover(State(state): State<AppState>) -> Answer {
 }
 
 async fn autoconnect(State(state): State<AppState>, headers: HeaderMap) -> Answer {
+    if let Some(account) = state.host.account() {
+        let home = account.home.clone();
+        return autoconnect_account(&state, &home).await;
+    }
     let ans = state
         .host
         .post_json("/v1/db/local", &json!({ "userId": user_id(&headers) }))
@@ -875,7 +1013,7 @@ async fn run_query(
                 ok: res.is_ok(),
                 elapsed_ms: elapsed,
                 ran_at: now,
-                user: user_name(&headers),
+                user: state.who(&headers),
             },
         );
         if s.history.len() > MAX_HISTORY {
@@ -884,8 +1022,23 @@ async fn run_query(
         Ok(())
     });
     state.host.changed("history").await;
+    if res.is_ok() && may_write(&input.sql) {
+        // Its tables or rows may differ now: open windows read them again.
+        state.host.changed(&format!("tables:{id}:{db}")).await;
+    }
     let out = res.map_err(|e| bad("query_failed", e))?;
     Ok(Json(out).into_response())
+}
+
+/// Whether a script may have changed a database: a word that writes, in
+/// any case. A column named like one only costs a window a second read.
+fn may_write(sql: &str) -> bool {
+    const WORDS: [&str; 19] = [
+        "insert", "update", "delete", "replace", "merge", "create", "alter", "drop", "truncate",
+        "rename", "grant", "revoke", "copy", "load", "call", "do", "import", "vacuum", "comment",
+    ];
+    sql.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|word| WORDS.iter().any(|w| word.eq_ignore_ascii_case(w)))
 }
 
 async fn explain(
@@ -1138,7 +1291,7 @@ async fn start_backup(
     if conn.engine != Engine::Sqlite && db.trim().is_empty() {
         return Err(bad("bad_database", "Choose a database to back up"));
     }
-    let made = backup::new_backup(&conn, &db, &input.what, &user_name(&headers), unix_now());
+    let made = backup::new_backup(&conn, &db, &input.what, &state.who(&headers), unix_now());
     backup::save_meta(&state.data_dir, &made).map_err(|e| bad("backup_failed", e))?;
     let job = made.clone();
     let task_state = state.clone();
@@ -1252,6 +1405,13 @@ async fn save_backup(
         return Err(bad("not_ready", "This backup did not finish"));
     }
     let path = backup::file_path(&state.data_dir, &found);
+    if let Some(account) = state.host.account() {
+        let saved =
+            crate::host::save_home(&account.home, &input.dir, &found.download_name(), &path)
+                .await
+                .map_err(|e| bad("save_failed", e))?;
+        return Ok(Json(json!({ "path": saved })).into_response());
+    }
     let size = tokio::fs::metadata(&path)
         .await
         .map_err(|e| bad("save_failed", e.to_string()))?
@@ -1365,7 +1525,7 @@ async fn import_backup(
     let conn = state.find_conn(&input.connection_id)?;
     let uid = user_id(&headers);
     let db = db_or_default(&conn, input.database);
-    let mut made = backup::new_backup(&conn, &db, "all", &user_name(&headers), unix_now());
+    let mut made = backup::new_backup(&conn, &db, "all", &state.who(&headers), unix_now());
     made.imported = true;
     made.tool = input.path.rsplit('/').next().unwrap_or("").to_string();
     let out = backup::file_path(&state.data_dir, &made);
@@ -1436,5 +1596,20 @@ async fn import_backup(
             let _ = std::fs::remove_file(&out);
             Err(bad("import_failed", e))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_script_that_writes_is_told_apart() {
+        assert!(super::may_write("insert into t values (1)"));
+        assert!(super::may_write("SELECT 1; DROP TABLE t"));
+        assert!(super::may_write("create table x(a int)"));
+        assert!(!super::may_write(
+            "select * from customers where city = 'x'"
+        ));
+        assert!(!super::may_write("SHOW TABLES"));
+        assert!(!super::may_write("select updated_at from t"));
     }
 }
