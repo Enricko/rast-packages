@@ -418,6 +418,152 @@
         }
       ]
     },
+    "postgresql": {
+      "name": "PostgreSQL",
+      "description": "PostgreSQL, the open source relational database: psql, pg_dump and pg_restore for any PostgreSQL server, and initdb, pg_ctl and postgres to run one of your own. Built by this repository from postgresql.org's source (apps/postgresql), with pgcrypto, uuid-ossp and the other contrib extensions. A new official release arrives as an update.",
+      "homepage": "https://www.postgresql.org",
+      "license": "PostgreSQL",
+      "icon": "icons/postgresql.svg",
+      "keepPatches": 2,
+      "githubAttestations": true,
+      "releaseRepos": [
+        "Enricko/rast-packages"
+      ],
+      "minRastVersion": "0.14.1",
+      "runtime": {
+        "executables": [
+          {
+            "name": "psql",
+            "path": "bin/psql"
+          },
+          {
+            "name": "pg_dump",
+            "path": "bin/pg_dump"
+          },
+          {
+            "name": "pg_dumpall",
+            "path": "bin/pg_dumpall"
+          },
+          {
+            "name": "pg_restore",
+            "path": "bin/pg_restore"
+          },
+          {
+            "name": "pg_isready",
+            "path": "bin/pg_isready"
+          },
+          {
+            "name": "createdb",
+            "path": "bin/createdb"
+          },
+          {
+            "name": "dropdb",
+            "path": "bin/dropdb"
+          },
+          {
+            "name": "createuser",
+            "path": "bin/createuser"
+          },
+          {
+            "name": "dropuser",
+            "path": "bin/dropuser"
+          },
+          {
+            "name": "initdb",
+            "path": "bin/initdb"
+          },
+          {
+            "name": "pg_ctl",
+            "path": "bin/pg_ctl"
+          },
+          {
+            "name": "postgres",
+            "path": "bin/postgres"
+          },
+          {
+            "name": "pg_basebackup",
+            "path": "bin/pg_basebackup"
+          },
+          {
+            "name": "pg_upgrade",
+            "path": "bin/pg_upgrade"
+          },
+          {
+            "name": "pgbench",
+            "path": "bin/pgbench"
+          },
+          {
+            "name": "vacuumdb",
+            "path": "bin/vacuumdb"
+          },
+          {
+            "name": "reindexdb",
+            "path": "bin/reindexdb"
+          },
+          {
+            "name": "clusterdb",
+            "path": "bin/clusterdb"
+          },
+          {
+            "name": "pg_config",
+            "path": "bin/pg_config"
+          }
+        ],
+        "checks": [
+          {
+            "executable": "psql",
+            "args": [
+              "--version"
+            ],
+            "expect": "psql (PostgreSQL) {version}"
+          },
+          {
+            "executable": "postgres",
+            "args": [
+              "--version"
+            ],
+            "expect": "postgres (PostgreSQL) {version}"
+          },
+          {
+            "executable": "pg_dump",
+            "args": [
+              "--version"
+            ],
+            "expect": "pg_dump (PostgreSQL) {version}",
+            "label": "pg_dump"
+          }
+        ],
+        "pathDirs": [
+          "bin"
+        ]
+      },
+      "requires": {
+        "glibc": "2.35",
+        "notes": "Official PostgreSQL built from postgresql.org's source; uses the system's OpenSSL 3, readline, zlib, zstd, lz4 and libuuid. Local connections use a socket in /tmp: for a distribution's PostgreSQL use psql -h /var/run/postgresql."
+      },
+      "channels": [
+        {
+          "id": "19",
+          "label": "PostgreSQL 19",
+          "status": "latest"
+        },
+        {
+          "id": "18",
+          "label": "PostgreSQL 18",
+          "status": "supported"
+        },
+        {
+          "id": "17",
+          "label": "PostgreSQL 17",
+          "status": "supported"
+        },
+        {
+          "id": "16",
+          "label": "PostgreSQL 16",
+          "status": "supported"
+        }
+      ]
+    },
     "ai-agent": {
       "name": "RAST AI",
       "description": "RAST AI: chat with AI on the models an administrator connects, with tools, files, a web browser and artifacts. Built and attested by this repository's ai-agent workflow (apps/ai-agent); updates here without a RAST update.",
@@ -757,6 +903,52 @@
         {
           "id": "stable",
           "label": "phpMyAdmin 5.2",
+          "status": "stable"
+        }
+      ]
+    },
+    "rast-db": {
+      "name": "RAST DB Studio",
+      "description": "A database studio for PostgreSQL, MySQL, MariaDB and SQLite, on this server or another one through an SSH tunnel or TLS: a connection tree, SQL editors with completion and query plans, table data to edit, ER diagrams, users and their rights, backups and restores, and CSV import. Built by this repository's rast-db workflow (apps/rast-db).",
+      "homepage": "https://github.com/Enricko/rast-packages/tree/main/apps/rast-db",
+      "license": "AGPL-3.0-or-later",
+      "icon": "icons/rast-db.svg",
+      "keepPatches": 2,
+      "githubAttestations": true,
+      "releaseRepos": [
+        "Enricko/rast-packages"
+      ],
+      "minRastVersion": "0.14.0",
+      "app": {
+        "id": "db",
+        "window": {
+          "entry": "ui/app.js",
+          "styles": [
+            "ui/app.css"
+          ],
+          "sdk": 1,
+          "singleton": true,
+          "adminOnly": true,
+          "defaultSize": {
+            "w": 1160,
+            "h": 740
+          },
+          "minSize": {
+            "w": 640,
+            "h": 420
+          }
+        },
+        "server": {
+          "executable": "bin/rast-db",
+          "hostApi": 1,
+          "apiPrefix": "/api/db",
+          "eventPrefix": "db."
+        }
+      },
+      "channels": [
+        {
+          "id": "stable",
+          "label": "RAST DB Studio",
           "status": "stable"
         }
       ]
