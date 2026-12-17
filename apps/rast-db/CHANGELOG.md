@@ -27,6 +27,15 @@
   database in every window.
 - The window follows RAST's theme, light and dark, and keeps its tabs,
   recent tables and part with the window.
+- Tabularis / DBeaver-style workbench tools: left Activity Rail, expandable
+  tree columns and indexes (`>` expands, single-click opens detail), Saved
+  Queries bookmarks, live auto-refresh, structured column filters, in-grid
+  Find (`Ctrl+F`), column visibility picker, transposed wide-table view,
+  column statistics, docked resizable Row & Cell Inspector with JSON tree,
+  inline foreign-key quick-jump (`↗`), staged batch-edit mode with SQL
+  preview, live DDL and schema CRUD (add/edit/rename/drop columns, create/drop
+  indexes, drop foreign keys, rename/duplicate/truncate tables), SQL formatter
+  (`Ctrl+Shift+F`), and Bar/Line SVG charts on SQL results.
 
 ## 0.3.0
 

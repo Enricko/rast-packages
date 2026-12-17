@@ -690,6 +690,15 @@ pub async fn table_structure(
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnFilter {
+    pub column: String,
+    pub op: String,
+    #[serde(default)]
+    pub value: String,
+}
+
 pub struct RowsQuery {
     pub database: String,
     pub schema: String,
@@ -699,6 +708,225 @@ pub struct RowsQuery {
     pub order_by: Option<String>,
     pub order_dir: String,
     pub search: Option<String>,
+    pub filters: Vec<ColumnFilter>,
+}
+
+fn pg_cast_placeholder(dt: &str, idx: usize) -> String {
+    if matches!(
+        dt,
+        "integer"
+            | "bigint"
+            | "smallint"
+            | "boolean"
+            | "numeric"
+            | "real"
+            | "double precision"
+            | "json"
+            | "jsonb"
+            | "uuid"
+            | "date"
+            | "timestamp without time zone"
+            | "timestamp with time zone"
+    ) {
+        format!("(${idx}::text)::{dt}")
+    } else {
+        format!("${idx}")
+    }
+}
+
+fn is_numeric_type(dt: &str) -> bool {
+    let up = dt.to_ascii_uppercase();
+    up.contains("INT")
+        || up.contains("REAL")
+        || up.contains("NUM")
+        || up.contains("DEC")
+        || up.contains("FLOAT")
+        || up.contains("DOUBLE")
+}
+
+fn build_where(
+    engine: Engine,
+    columns: &[ColumnInfo],
+    filters: &[ColumnFilter],
+    search: Option<&str>,
+) -> Result<(String, Vec<String>), String> {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut params: Vec<String> = Vec::new();
+
+    for f in filters.iter().take(20) {
+        let Some(col) = columns.iter().find(|c| c.name == f.column) else {
+            return Err(format!("Unknown column \"{}\" in filter", f.column));
+        };
+        let op = f.op.as_str();
+        match engine {
+            Engine::Postgres => {
+                let qcol = quote_pg(&col.name);
+                match op {
+                    "is_null" => clauses.push(format!("{qcol} IS NULL")),
+                    "not_null" => clauses.push(format!("{qcol} IS NOT NULL")),
+                    "eq" => {
+                        params.push(f.value.clone());
+                        let i = params.len();
+                        clauses.push(format!("{qcol}::text = ${i}"));
+                    }
+                    "neq" => {
+                        params.push(f.value.clone());
+                        let i = params.len();
+                        clauses.push(format!("{qcol}::text IS DISTINCT FROM ${i}"));
+                    }
+                    "like" => {
+                        params.push(format!("%{}%", f.value));
+                        let i = params.len();
+                        clauses.push(format!("COALESCE({qcol}::text, '') ILIKE ${i}"));
+                    }
+                    "not_like" => {
+                        params.push(format!("%{}%", f.value));
+                        let i = params.len();
+                        clauses.push(format!("COALESCE({qcol}::text, '') NOT ILIKE ${i}"));
+                    }
+                    "gt" | "gte" | "lt" | "lte" => {
+                        let sym = match op {
+                            "gt" => ">",
+                            "gte" => ">=",
+                            "lt" => "<",
+                            _ => "<=",
+                        };
+                        params.push(f.value.clone());
+                        let i = params.len();
+                        let rhs = pg_cast_placeholder(&col.data_type, i);
+                        if rhs.contains("::") {
+                            clauses.push(format!("{qcol} {sym} {rhs}"));
+                        } else {
+                            clauses.push(format!("{qcol}::text {sym} ${i}"));
+                        }
+                    }
+                    other => return Err(format!("Unsupported filter operator \"{other}\"")),
+                }
+            }
+            Engine::Mysql => {
+                let qcol = quote_mysql(&col.name);
+                match op {
+                    "is_null" => clauses.push(format!("{qcol} IS NULL")),
+                    "not_null" => clauses.push(format!("{qcol} IS NOT NULL")),
+                    "eq" => {
+                        params.push(f.value.clone());
+                        clauses.push(format!("CAST({qcol} AS CHAR) = ?"));
+                    }
+                    "neq" => {
+                        params.push(f.value.clone());
+                        clauses.push(format!("NOT (CAST({qcol} AS CHAR) <=> ?)"));
+                    }
+                    "like" => {
+                        params.push(format!("%{}%", f.value));
+                        clauses.push(format!("COALESCE(CAST({qcol} AS CHAR), '') LIKE ?"));
+                    }
+                    "not_like" => {
+                        params.push(format!("%{}%", f.value));
+                        clauses.push(format!("COALESCE(CAST({qcol} AS CHAR), '') NOT LIKE ?"));
+                    }
+                    "gt" | "gte" | "lt" | "lte" => {
+                        let sym = match op {
+                            "gt" => ">",
+                            "gte" => ">=",
+                            "lt" => "<",
+                            _ => "<=",
+                        };
+                        params.push(f.value.clone());
+                        clauses.push(format!("{qcol} {sym} ?"));
+                    }
+                    other => return Err(format!("Unsupported filter operator \"{other}\"")),
+                }
+            }
+            Engine::Sqlite => {
+                let qcol = quote_pg(&col.name);
+                match op {
+                    "is_null" => clauses.push(format!("{qcol} IS NULL")),
+                    "not_null" => clauses.push(format!("{qcol} IS NOT NULL")),
+                    "eq" => {
+                        params.push(f.value.clone());
+                        clauses.push(format!("CAST({qcol} AS TEXT) = ?"));
+                    }
+                    "neq" => {
+                        params.push(f.value.clone());
+                        clauses.push(format!("CAST({qcol} AS TEXT) IS NOT ?"));
+                    }
+                    "like" => {
+                        params.push(format!("%{}%", f.value));
+                        clauses.push(format!("COALESCE(CAST({qcol} AS TEXT), '') LIKE ?"));
+                    }
+                    "not_like" => {
+                        params.push(format!("%{}%", f.value));
+                        clauses.push(format!("COALESCE(CAST({qcol} AS TEXT), '') NOT LIKE ?"));
+                    }
+                    "gt" | "gte" | "lt" | "lte" => {
+                        let sym = match op {
+                            "gt" => ">",
+                            "gte" => ">=",
+                            "lt" => "<",
+                            _ => "<=",
+                        };
+                        params.push(f.value.clone());
+                        if is_numeric_type(&col.data_type) && f.value.trim().parse::<f64>().is_ok()
+                        {
+                            clauses.push(format!("CAST({qcol} AS REAL) {sym} CAST(? AS REAL)"));
+                        } else {
+                            clauses.push(format!("CAST({qcol} AS TEXT) {sym} ?"));
+                        }
+                    }
+                    other => return Err(format!("Unsupported filter operator \"{other}\"")),
+                }
+            }
+        }
+    }
+
+    if let Some(term) = search {
+        if !columns.is_empty() {
+            let like = format!("%{term}%");
+            match engine {
+                Engine::Postgres => {
+                    params.push(like);
+                    let i = params.len();
+                    let parts = columns
+                        .iter()
+                        .map(|c| format!("COALESCE({}::text, '') ILIKE ${i}", quote_pg(&c.name)))
+                        .collect::<Vec<_>>()
+                        .join(" OR ");
+                    clauses.push(format!("({parts})"));
+                }
+                Engine::Mysql => {
+                    let parts = columns
+                        .iter()
+                        .map(|c| {
+                            params.push(like.clone());
+                            format!(
+                                "COALESCE(CAST({} AS CHAR), '') LIKE ?",
+                                quote_mysql(&c.name)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" OR ");
+                    clauses.push(format!("({parts})"));
+                }
+                Engine::Sqlite => {
+                    let parts = columns
+                        .iter()
+                        .map(|c| {
+                            params.push(like.clone());
+                            format!("COALESCE(CAST({} AS TEXT), '') LIKE ?", quote_pg(&c.name))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" OR ");
+                    clauses.push(format!("({parts})"));
+                }
+            }
+        }
+    }
+
+    if clauses.is_empty() {
+        Ok((String::new(), params))
+    } else {
+        Ok((format!(" WHERE {}", clauses.join(" AND ")), params))
+    }
 }
 
 pub async fn table_rows(
@@ -727,6 +955,7 @@ pub async fn table_rows(
         .as_deref()
         .filter(|c| col_names.iter().any(|known| known == c));
     let search = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (where_sql, params) = build_where(conn.engine, &structure.columns, &q.filters, search)?;
 
     match conn.engine {
         Engine::Postgres => {
@@ -749,60 +978,32 @@ pub async fn table_rows(
                 select_cols
             };
 
-            let (where_sql, like_param) = if let Some(term) = search {
-                if col_names.is_empty() {
-                    (String::new(), None)
-                } else {
-                    let clauses = col_names
-                        .iter()
-                        .map(|c| format!("COALESCE({}::text, '') ILIKE $1", quote_pg(c)))
-                        .collect::<Vec<_>>()
-                        .join(" OR ");
-                    (format!(" WHERE ({clauses})"), Some(format!("%{term}%")))
-                }
-            } else {
-                (String::new(), None)
-            };
-
             let order_sql = order_col
                 .map(|c| format!(" ORDER BY {} {dir}", quote_pg(c)))
                 .unwrap_or_default();
 
-            let total: i64 = if let Some(ref like) = like_param {
-                let count_sql = format!("SELECT COUNT(*)::bigint FROM {fq}{where_sql}");
-                sqlx::query_scalar(AssertSqlSafe(count_sql))
-                    .bind(like)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap_or(0)
-            } else {
-                let count_sql = format!("SELECT COUNT(*)::bigint FROM {fq}");
-                sqlx::query_scalar(AssertSqlSafe(count_sql))
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap_or(0)
-            };
+            let count_sql = format!("SELECT COUNT(*)::bigint FROM {fq}{where_sql}");
+            let mut cq = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql));
+            for p in &params {
+                cq = cq.bind(p);
+            }
+            let total: i64 = cq.fetch_one(&pool).await.unwrap_or(0);
 
-            let data_rows = if let Some(ref like) = like_param {
-                let sql = format!(
-                    "SELECT {select_expr} FROM {fq}{where_sql}{order_sql} LIMIT $2 OFFSET $3"
-                );
-                sqlx::query(AssertSqlSafe(sql))
-                    .bind(like)
-                    .bind(limit)
-                    .bind(offset)
-                    .fetch_all(&pool)
-                    .await
-                    .map_err(|e| e.to_string())?
-            } else {
-                let sql = format!("SELECT {select_expr} FROM {fq}{order_sql} LIMIT $1 OFFSET $2");
-                sqlx::query(AssertSqlSafe(sql))
-                    .bind(limit)
-                    .bind(offset)
-                    .fetch_all(&pool)
-                    .await
-                    .map_err(|e| e.to_string())?
-            };
+            let lim_i = params.len() + 1;
+            let off_i = params.len() + 2;
+            let sql = format!(
+                "SELECT {select_expr} FROM {fq}{where_sql}{order_sql} LIMIT ${lim_i} OFFSET ${off_i}"
+            );
+            let mut dq = sqlx::query(AssertSqlSafe(sql));
+            for p in &params {
+                dq = dq.bind(p);
+            }
+            let data_rows = dq
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
 
             let rows = data_rows
                 .iter()
@@ -850,47 +1051,22 @@ pub async fn table_rows(
                 select_cols
             };
 
-            let (where_sql, like_param) = if let Some(term) = search {
-                if col_names.is_empty() {
-                    (String::new(), None)
-                } else {
-                    let clauses = col_names
-                        .iter()
-                        .map(|c| format!("COALESCE(CAST({} AS CHAR), '') LIKE ?", quote_mysql(c)))
-                        .collect::<Vec<_>>()
-                        .join(" OR ");
-                    (format!(" WHERE ({clauses})"), Some(format!("%{term}%")))
-                }
-            } else {
-                (String::new(), None)
-            };
-
             let order_sql = order_col
                 .map(|c| format!(" ORDER BY {} {dir}", quote_mysql(c)))
                 .unwrap_or_default();
 
-            let total: i64 = if let Some(ref like) = like_param {
-                let count_sql = format!("SELECT COUNT(*) FROM {fq}{where_sql}");
-                let mut cq = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql));
-                for _ in &col_names {
-                    cq = cq.bind(like);
-                }
-                cq.fetch_one(&pool).await.unwrap_or(0)
-            } else {
-                let count_sql = format!("SELECT COUNT(*) FROM {fq}");
-                sqlx::query_scalar(AssertSqlSafe(count_sql))
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap_or(0)
-            };
+            let count_sql = format!("SELECT COUNT(*) FROM {fq}{where_sql}");
+            let mut cq = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql));
+            for p in &params {
+                cq = cq.bind(p);
+            }
+            let total: i64 = cq.fetch_one(&pool).await.unwrap_or(0);
 
             let sql =
                 format!("SELECT {select_expr} FROM {fq}{where_sql}{order_sql} LIMIT ? OFFSET ?");
             let mut dq = sqlx::query(AssertSqlSafe(sql));
-            if let Some(ref like) = like_param {
-                for _ in &col_names {
-                    dq = dq.bind(like);
-                }
+            for p in &params {
+                dq = dq.bind(p);
             }
             let data_rows = dq
                 .bind(limit)
@@ -941,47 +1117,22 @@ pub async fn table_rows(
                 select_cols
             };
 
-            let (where_sql, like_param) = if let Some(term) = search {
-                if col_names.is_empty() {
-                    (String::new(), None)
-                } else {
-                    let clauses = col_names
-                        .iter()
-                        .map(|c| format!("COALESCE(CAST({} AS TEXT), '') LIKE ?", quote_pg(c)))
-                        .collect::<Vec<_>>()
-                        .join(" OR ");
-                    (format!(" WHERE ({clauses})"), Some(format!("%{term}%")))
-                }
-            } else {
-                (String::new(), None)
-            };
-
             let order_sql = order_col
                 .map(|c| format!(" ORDER BY {} {dir}", quote_pg(c)))
                 .unwrap_or_default();
 
-            let total: i64 = if let Some(ref like) = like_param {
-                let count_sql = format!("SELECT COUNT(*) FROM {fq}{where_sql}");
-                let mut cq = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql));
-                for _ in &col_names {
-                    cq = cq.bind(like);
-                }
-                cq.fetch_one(&pool).await.unwrap_or(0)
-            } else {
-                let count_sql = format!("SELECT COUNT(*) FROM {fq}");
-                sqlx::query_scalar(AssertSqlSafe(count_sql))
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap_or(0)
-            };
+            let count_sql = format!("SELECT COUNT(*) FROM {fq}{where_sql}");
+            let mut cq = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql));
+            for p in &params {
+                cq = cq.bind(p);
+            }
+            let total: i64 = cq.fetch_one(&pool).await.unwrap_or(0);
 
             let sql =
                 format!("SELECT {select_expr} FROM {fq}{where_sql}{order_sql} LIMIT ? OFFSET ?");
             let mut dq = sqlx::query(AssertSqlSafe(sql));
-            if let Some(ref like) = like_param {
-                for _ in &col_names {
-                    dq = dq.bind(like);
-                }
+            for p in &params {
+                dq = dq.bind(p);
             }
             let data_rows = dq
                 .bind(limit)
@@ -1543,6 +1694,7 @@ pub async fn export_table(
             order_by: None,
             order_dir: "asc".into(),
             search: None,
+            filters: Vec::new(),
         },
     )
     .await?;
@@ -1912,6 +2064,741 @@ pub async fn truncate_table(
     Ok(())
 }
 
+pub async fn delete_rows_batch(
+    data_dir: &Path,
+    conn: &Connection,
+    database: &str,
+    schema: &str,
+    table: &str,
+    pks: &[BTreeMap<String, Value>],
+) -> Result<u64, String> {
+    if pks.is_empty() {
+        return Err("Choose at least one row to delete".into());
+    }
+    if pks.len() > 500 {
+        return Err("At most 500 rows can be deleted in one batch".into());
+    }
+    let mut total = 0u64;
+    for pk in pks {
+        total += delete_row(data_dir, conn, database, schema, table, pk).await?;
+    }
+    Ok(total)
+}
+
+pub async fn table_ddl(
+    data_dir: &Path,
+    conn: &Connection,
+    database: &str,
+    schema: &str,
+    table: &str,
+) -> Result<String, String> {
+    let table_name = validate_ident(table, "table")?;
+    match conn.engine {
+        Engine::Mysql => {
+            let db = validate_ident(database, "database")?;
+            let pool = mysql_pool(conn, Some(&db)).await?;
+            let sql = format!(
+                "SHOW CREATE TABLE {}.{}",
+                quote_mysql(&db),
+                quote_mysql(&table_name)
+            );
+            let row = sqlx::query(AssertSqlSafe(sql))
+                .fetch_one(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            let ddl: String = row.try_get(1).map_err(|e| e.to_string())?;
+            Ok(format!("{ddl};"))
+        }
+        Engine::Sqlite => {
+            let pool = sqlite_pool(conn).await?;
+            let rows = sqlx::query(
+                "SELECT sql FROM sqlite_master WHERE tbl_name = ? AND sql IS NOT NULL ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 0 ELSE 1 END, name",
+            )
+            .bind(&table_name)
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            let parts: Vec<String> = rows
+                .into_iter()
+                .filter_map(|r| r.try_get::<Option<String>, _>("sql").ok().flatten())
+                .map(|s| {
+                    let t = s.trim_end().trim_end_matches(';');
+                    format!("{t};")
+                })
+                .collect();
+            if parts.is_empty() {
+                return Err(format!("Table \"{table_name}\" not found"));
+            }
+            Ok(parts.join("\n\n"))
+        }
+        Engine::Postgres => {
+            let st = table_structure(data_dir, conn, database, schema, &table_name).await?;
+            let fq = format!("{}.{}", quote_pg(&st.schema), quote_pg(&st.table));
+            let mut lines: Vec<String> = Vec::new();
+            let mut pks: Vec<String> = Vec::new();
+            for col in &st.columns {
+                let mut parts = vec![quote_pg(&col.name), col.data_type.clone()];
+                if !col.nullable {
+                    parts.push("NOT NULL".into());
+                }
+                if let Some(ref def) = col.default_value {
+                    if !def.is_empty() {
+                        parts.push(format!("DEFAULT {def}"));
+                    }
+                }
+                if col.primary_key {
+                    pks.push(quote_pg(&col.name));
+                }
+                lines.push(format!("  {}", parts.join(" ")));
+            }
+            if !pks.is_empty() {
+                lines.push(format!("  PRIMARY KEY ({})", pks.join(", ")));
+            }
+            for fk in &st.foreign_keys {
+                lines.push(format!(
+                    "  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+                    quote_pg(&fk.name),
+                    quote_pg(&fk.column),
+                    quote_pg(&fk.ref_table),
+                    quote_pg(&fk.ref_column)
+                ));
+            }
+            let mut out = format!("CREATE TABLE {fq} (\n{}\n);", lines.join(",\n"));
+            for idx in &st.indexes {
+                let def = idx.definition.trim();
+                if !def.is_empty() && !def.to_ascii_uppercase().contains("_PKEY") {
+                    out.push_str("\n\n");
+                    out.push_str(def.trim_end_matches(';'));
+                    out.push(';');
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+pub async fn rename_table(
+    _data_dir: &Path,
+    conn: &Connection,
+    database: &str,
+    schema: &str,
+    table: &str,
+    new_name: &str,
+) -> Result<(), String> {
+    let table = validate_ident(table, "table")?;
+    let new_name = validate_ident(new_name, "new table name")?;
+    if table == new_name {
+        return Ok(());
+    }
+    match conn.engine {
+        Engine::Postgres => {
+            let sch = if schema.trim().is_empty() {
+                "public".to_string()
+            } else {
+                validate_ident(schema, "schema")?
+            };
+            let pool = pg_pool(conn, Some(database)).await?;
+            let sql = format!(
+                "ALTER TABLE {}.{} RENAME TO {}",
+                quote_pg(&sch),
+                quote_pg(&table),
+                quote_pg(&new_name)
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Engine::Mysql => {
+            let db = validate_ident(database, "database")?;
+            let pool = mysql_pool(conn, Some(&db)).await?;
+            let sql = format!(
+                "RENAME TABLE {}.{} TO {}.{}",
+                quote_mysql(&db),
+                quote_mysql(&table),
+                quote_mysql(&db),
+                quote_mysql(&new_name)
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Engine::Sqlite => {
+            let pool = sqlite_pool(conn).await?;
+            let sql = format!(
+                "ALTER TABLE {} RENAME TO {}",
+                quote_pg(&table),
+                quote_pg(&new_name)
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn duplicate_table(
+    data_dir: &Path,
+    conn: &Connection,
+    database: &str,
+    schema: &str,
+    table: &str,
+    new_name: &str,
+    copy_data: bool,
+) -> Result<(), String> {
+    let table = validate_ident(table, "table")?;
+    let new_name = validate_ident(new_name, "new table name")?;
+    if table == new_name {
+        return Err("Choose a different name for the copy".into());
+    }
+    match conn.engine {
+        Engine::Postgres => {
+            let sch = if schema.trim().is_empty() {
+                "public".to_string()
+            } else {
+                validate_ident(schema, "schema")?
+            };
+            let pool = pg_pool(conn, Some(database)).await?;
+            let src = format!("{}.{}", quote_pg(&sch), quote_pg(&table));
+            let dst = format!("{}.{}", quote_pg(&sch), quote_pg(&new_name));
+            let create_sql = format!("CREATE TABLE {dst} (LIKE {src} INCLUDING ALL)");
+            sqlx::query(AssertSqlSafe(create_sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            if copy_data {
+                let copy_sql = format!("INSERT INTO {dst} SELECT * FROM {src}");
+                sqlx::query(AssertSqlSafe(copy_sql))
+                    .execute(&pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Engine::Mysql => {
+            let db = validate_ident(database, "database")?;
+            let pool = mysql_pool(conn, Some(&db)).await?;
+            let src = format!("{}.{}", quote_mysql(&db), quote_mysql(&table));
+            let dst = format!("{}.{}", quote_mysql(&db), quote_mysql(&new_name));
+            let create_sql = format!("CREATE TABLE {dst} LIKE {src}");
+            sqlx::query(AssertSqlSafe(create_sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            if copy_data {
+                let copy_sql = format!("INSERT INTO {dst} SELECT * FROM {src}");
+                sqlx::query(AssertSqlSafe(copy_sql))
+                    .execute(&pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Engine::Sqlite => {
+            let st = table_structure(data_dir, conn, database, schema, &table).await?;
+            if st.columns.is_empty() {
+                return Err(format!("Table \"{table}\" has no columns"));
+            }
+            let defs: Vec<NewColumnDef> = st
+                .columns
+                .iter()
+                .map(|c| NewColumnDef {
+                    name: c.name.clone(),
+                    data_type: if c.data_type.trim().is_empty() {
+                        "TEXT".into()
+                    } else {
+                        c.data_type.clone()
+                    },
+                    primary_key: c.primary_key,
+                    nullable: c.nullable,
+                    auto_increment: false,
+                    default_value: c.default_value.clone().unwrap_or_default(),
+                })
+                .collect();
+            create_table(data_dir, conn, database, schema, &new_name, &defs).await?;
+            if copy_data {
+                let pool = sqlite_pool(conn).await?;
+                let copy_sql = format!(
+                    "INSERT INTO {} SELECT * FROM {}",
+                    quote_pg(&new_name),
+                    quote_pg(&table)
+                );
+                sqlx::query(AssertSqlSafe(copy_sql))
+                    .execute(&pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn add_column(
+    _data_dir: &Path,
+    conn: &Connection,
+    database: &str,
+    schema: &str,
+    table: &str,
+    col: &NewColumnDef,
+) -> Result<(), String> {
+    let table = validate_ident(table, "table")?;
+    let name = validate_ident(&col.name, "column")?;
+    let raw_type = validate_col_type(&col.data_type)?;
+    let qcol = match conn.engine {
+        Engine::Mysql => quote_mysql(&name),
+        _ => quote_pg(&name),
+    };
+    let mut parts = vec![qcol, raw_type];
+    if !col.nullable {
+        parts.push("NOT NULL".into());
+    }
+    if !col.default_value.trim().is_empty() {
+        parts.push(format!(
+            "DEFAULT {}",
+            safe_default_expr(conn.engine, &col.default_value)
+        ));
+    }
+    let def = parts.join(" ");
+    match conn.engine {
+        Engine::Postgres => {
+            let sch = if schema.trim().is_empty() {
+                "public".to_string()
+            } else {
+                validate_ident(schema, "schema")?
+            };
+            let pool = pg_pool(conn, Some(database)).await?;
+            let sql = format!(
+                "ALTER TABLE {}.{} ADD COLUMN {def}",
+                quote_pg(&sch),
+                quote_pg(&table)
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Engine::Mysql => {
+            let db = validate_ident(database, "database")?;
+            let pool = mysql_pool(conn, Some(&db)).await?;
+            let sql = format!(
+                "ALTER TABLE {}.{} ADD COLUMN {def}",
+                quote_mysql(&db),
+                quote_mysql(&table)
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Engine::Sqlite => {
+            let pool = sqlite_pool(conn).await?;
+            let sql = format!("ALTER TABLE {} ADD COLUMN {def}", quote_pg(&table));
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlterColumnInput {
+    pub old_name: String,
+    pub name: String,
+    pub data_type: String,
+    #[serde(default = "default_true_bool")]
+    pub nullable: bool,
+    #[serde(default)]
+    pub default_value: String,
+}
+
+pub async fn alter_column(
+    data_dir: &Path,
+    conn: &Connection,
+    database: &str,
+    schema: &str,
+    table: &str,
+    input: &AlterColumnInput,
+) -> Result<(), String> {
+    let table = validate_ident(table, "table")?;
+    let old_name = validate_ident(&input.old_name, "column")?;
+    let new_name = validate_ident(&input.name, "column")?;
+    let raw_type = validate_col_type(&input.data_type)?;
+    let st = table_structure(data_dir, conn, database, schema, &table).await?;
+    let existing = st
+        .columns
+        .iter()
+        .find(|c| c.name == old_name)
+        .ok_or_else(|| format!("Column \"{old_name}\" not found"))?;
+    let old_def = existing.default_value.as_deref().unwrap_or("").trim();
+    let new_def = input.default_value.trim();
+
+    match conn.engine {
+        Engine::Postgres => {
+            let sch = if schema.trim().is_empty() {
+                "public".to_string()
+            } else {
+                validate_ident(schema, "schema")?
+            };
+            let pool = pg_pool(conn, Some(database)).await?;
+            let fq = format!("{}.{}", quote_pg(&sch), quote_pg(&table));
+            let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+            if new_name != old_name {
+                let sql = format!(
+                    "ALTER TABLE {fq} RENAME COLUMN {} TO {}",
+                    quote_pg(&old_name),
+                    quote_pg(&new_name)
+                );
+                sqlx::query(AssertSqlSafe(sql))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            let qcol = quote_pg(&new_name);
+            if !existing.data_type.eq_ignore_ascii_case(&raw_type) {
+                let sql = format!(
+                    "ALTER TABLE {fq} ALTER COLUMN {qcol} TYPE {raw_type} USING {qcol}::{raw_type}"
+                );
+                sqlx::query(AssertSqlSafe(sql))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            if existing.nullable != input.nullable {
+                let op = if input.nullable {
+                    "DROP NOT NULL"
+                } else {
+                    "SET NOT NULL"
+                };
+                let sql = format!("ALTER TABLE {fq} ALTER COLUMN {qcol} {op}");
+                sqlx::query(AssertSqlSafe(sql))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            if old_def != new_def {
+                let sql = if new_def.is_empty() {
+                    format!("ALTER TABLE {fq} ALTER COLUMN {qcol} DROP DEFAULT")
+                } else {
+                    format!(
+                        "ALTER TABLE {fq} ALTER COLUMN {qcol} SET DEFAULT {}",
+                        safe_default_expr(Engine::Postgres, new_def)
+                    )
+                };
+                sqlx::query(AssertSqlSafe(sql))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            tx.commit().await.map_err(|e| e.to_string())?;
+        }
+        Engine::Mysql => {
+            let db = validate_ident(database, "database")?;
+            let pool = mysql_pool(conn, Some(&db)).await?;
+            let fq = format!("{}.{}", quote_mysql(&db), quote_mysql(&table));
+            let mut parts = vec![
+                raw_type,
+                if input.nullable {
+                    "NULL".into()
+                } else {
+                    "NOT NULL".into()
+                },
+            ];
+            if existing
+                .extra
+                .to_ascii_lowercase()
+                .contains("auto_increment")
+            {
+                parts.push("AUTO_INCREMENT".into());
+            } else if !new_def.is_empty() {
+                parts.push(format!(
+                    "DEFAULT {}",
+                    safe_default_expr(Engine::Mysql, new_def)
+                ));
+            }
+            let sql = format!(
+                "ALTER TABLE {fq} CHANGE COLUMN {} {} {}",
+                quote_mysql(&old_name),
+                quote_mysql(&new_name),
+                parts.join(" ")
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Engine::Sqlite => {
+            let type_changed = !existing.data_type.eq_ignore_ascii_case(&raw_type);
+            let null_changed = existing.nullable != input.nullable;
+            let def_changed = old_def != new_def;
+            if type_changed || null_changed || def_changed {
+                return Err(
+                    "SQLite supports renaming columns in place; type, nullability or default changes need a SQL script".into(),
+                );
+            }
+            if new_name != old_name {
+                let pool = sqlite_pool(conn).await?;
+                let sql = format!(
+                    "ALTER TABLE {} RENAME COLUMN {} TO {}",
+                    quote_pg(&table),
+                    quote_pg(&old_name),
+                    quote_pg(&new_name)
+                );
+                sqlx::query(AssertSqlSafe(sql))
+                    .execute(&pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn drop_column(
+    _data_dir: &Path,
+    conn: &Connection,
+    database: &str,
+    schema: &str,
+    table: &str,
+    column: &str,
+) -> Result<(), String> {
+    let table = validate_ident(table, "table")?;
+    let column = validate_ident(column, "column")?;
+    match conn.engine {
+        Engine::Postgres => {
+            let sch = if schema.trim().is_empty() {
+                "public".to_string()
+            } else {
+                validate_ident(schema, "schema")?
+            };
+            let pool = pg_pool(conn, Some(database)).await?;
+            let sql = format!(
+                "ALTER TABLE {}.{} DROP COLUMN {}",
+                quote_pg(&sch),
+                quote_pg(&table),
+                quote_pg(&column)
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Engine::Mysql => {
+            let db = validate_ident(database, "database")?;
+            let pool = mysql_pool(conn, Some(&db)).await?;
+            let sql = format!(
+                "ALTER TABLE {}.{} DROP COLUMN {}",
+                quote_mysql(&db),
+                quote_mysql(&table),
+                quote_mysql(&column)
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Engine::Sqlite => {
+            let pool = sqlite_pool(conn).await?;
+            let sql = format!(
+                "ALTER TABLE {} DROP COLUMN {}",
+                quote_pg(&table),
+                quote_pg(&column)
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn create_index(
+    conn: &Connection,
+    database: &str,
+    schema: &str,
+    table: &str,
+    name: &str,
+    columns: &[String],
+    unique: bool,
+) -> Result<(), String> {
+    let table = validate_ident(table, "table")?;
+    let name = validate_ident(name, "index")?;
+    if columns.is_empty() {
+        return Err("Choose at least one column for the index".into());
+    }
+    let mut valid_cols = Vec::with_capacity(columns.len());
+    for c in columns {
+        valid_cols.push(validate_ident(c, "column")?);
+    }
+    let uniq = if unique { "UNIQUE " } else { "" };
+    match conn.engine {
+        Engine::Postgres => {
+            let sch = if schema.trim().is_empty() {
+                "public".to_string()
+            } else {
+                validate_ident(schema, "schema")?
+            };
+            let pool = pg_pool(conn, Some(database)).await?;
+            let cols = valid_cols
+                .iter()
+                .map(|c| quote_pg(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "CREATE {uniq}INDEX {} ON {}.{} ({cols})",
+                quote_pg(&name),
+                quote_pg(&sch),
+                quote_pg(&table)
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Engine::Mysql => {
+            let db = validate_ident(database, "database")?;
+            let pool = mysql_pool(conn, Some(&db)).await?;
+            let cols = valid_cols
+                .iter()
+                .map(|c| quote_mysql(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "CREATE {uniq}INDEX {} ON {}.{} ({cols})",
+                quote_mysql(&name),
+                quote_mysql(&db),
+                quote_mysql(&table)
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Engine::Sqlite => {
+            let pool = sqlite_pool(conn).await?;
+            let cols = valid_cols
+                .iter()
+                .map(|c| quote_pg(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "CREATE {uniq}INDEX {} ON {} ({cols})",
+                quote_pg(&name),
+                quote_pg(&table)
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn drop_index(
+    _data_dir: &Path,
+    conn: &Connection,
+    database: &str,
+    schema: &str,
+    table: &str,
+    name: &str,
+) -> Result<(), String> {
+    let name = validate_ident(name, "index")?;
+    match conn.engine {
+        Engine::Postgres => {
+            let sch = if schema.trim().is_empty() {
+                "public".to_string()
+            } else {
+                validate_ident(schema, "schema")?
+            };
+            let pool = pg_pool(conn, Some(database)).await?;
+            let sql = format!("DROP INDEX {}.{}", quote_pg(&sch), quote_pg(&name));
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Engine::Mysql => {
+            let db = validate_ident(database, "database")?;
+            let table = validate_ident(table, "table")?;
+            let pool = mysql_pool(conn, Some(&db)).await?;
+            let sql = format!(
+                "DROP INDEX {} ON {}.{}",
+                quote_mysql(&name),
+                quote_mysql(&db),
+                quote_mysql(&table)
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Engine::Sqlite => {
+            let pool = sqlite_pool(conn).await?;
+            let sql = format!("DROP INDEX {}", quote_pg(&name));
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn drop_foreign_key(
+    _data_dir: &Path,
+    conn: &Connection,
+    database: &str,
+    schema: &str,
+    table: &str,
+    name: &str,
+) -> Result<(), String> {
+    let table = validate_ident(table, "table")?;
+    let name = validate_ident(name, "foreign key")?;
+    match conn.engine {
+        Engine::Postgres => {
+            let sch = if schema.trim().is_empty() {
+                "public".to_string()
+            } else {
+                validate_ident(schema, "schema")?
+            };
+            let pool = pg_pool(conn, Some(database)).await?;
+            let sql = format!(
+                "ALTER TABLE {}.{} DROP CONSTRAINT {}",
+                quote_pg(&sch),
+                quote_pg(&table),
+                quote_pg(&name)
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Engine::Mysql => {
+            let db = validate_ident(database, "database")?;
+            let pool = mysql_pool(conn, Some(&db)).await?;
+            let sql = format!(
+                "ALTER TABLE {}.{} DROP FOREIGN KEY {}",
+                quote_mysql(&db),
+                quote_mysql(&table),
+                quote_mysql(&name)
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Engine::Sqlite => {
+            return Err("SQLite foreign keys are part of the table definition; use a SQL script to change them".into());
+        }
+    }
+    Ok(())
+}
+
 fn csv_escape(s: &str) -> String {
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
@@ -1991,6 +2878,7 @@ mod tests {
                 order_by: Some("id".into()),
                 order_dir: "asc".into(),
                 search: Some("Enri".into()),
+                filters: Vec::new(),
             },
         )
         .await
@@ -2073,6 +2961,232 @@ mod tests {
         assert!(!after_drop.iter().any(|t| t.name == "notes"));
 
         crate::pool::forget("c1").await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sqlite_filters_ddl_schema_edits_and_batch_delete() {
+        let dir = std::env::temp_dir().join(format!("rast-db-ddl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut conn = Connection::new("c2".into(), Engine::Sqlite, 0);
+        conn.name = "DDL SQLite".into();
+        conn.file_path = dir.join("ddl.db").display().to_string();
+
+        create_table(
+            &dir,
+            &conn,
+            "main",
+            "main",
+            "products",
+            &[
+                NewColumnDef {
+                    name: "id".into(),
+                    data_type: "INTEGER".into(),
+                    nullable: false,
+                    primary_key: true,
+                    auto_increment: true,
+                    default_value: String::new(),
+                },
+                NewColumnDef {
+                    name: "name".into(),
+                    data_type: "TEXT".into(),
+                    nullable: false,
+                    primary_key: false,
+                    auto_increment: false,
+                    default_value: String::new(),
+                },
+                NewColumnDef {
+                    name: "price".into(),
+                    data_type: "REAL".into(),
+                    nullable: true,
+                    primary_key: false,
+                    auto_increment: false,
+                    default_value: String::new(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        // Add column, rename column, create index, inspect DDL.
+        add_column(
+            &dir,
+            &conn,
+            "main",
+            "main",
+            "products",
+            &NewColumnDef {
+                name: "sku".into(),
+                data_type: "TEXT".into(),
+                nullable: true,
+                primary_key: false,
+                auto_increment: false,
+                default_value: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        alter_column(
+            &dir,
+            &conn,
+            "main",
+            "main",
+            "products",
+            &AlterColumnInput {
+                old_name: "sku".into(),
+                name: "code".into(),
+                data_type: "TEXT".into(),
+                nullable: true,
+                default_value: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        create_index(
+            &conn,
+            "main",
+            "main",
+            "products",
+            "idx_products_code",
+            &["code".into()],
+            true,
+        )
+        .await
+        .unwrap();
+
+        let ddl = table_ddl(&dir, &conn, "main", "main", "products")
+            .await
+            .unwrap();
+        assert!(ddl.contains("CREATE TABLE") && ddl.contains("idx_products_code"));
+
+        // Insert rows and test structured filters.
+        for (name, price, code) in [
+            ("Apple", Some("1.5"), Some("A1")),
+            ("Banana", Some("12.0"), None),
+            ("Cherry", None, Some("C3")),
+        ] {
+            let mut row = BTreeMap::new();
+            row.insert("name".into(), Value::String(name.into()));
+            row.insert(
+                "price".into(),
+                price
+                    .map(|s| Value::String(s.into()))
+                    .unwrap_or(Value::Null),
+            );
+            row.insert(
+                "code".into(),
+                code.map(|s| Value::String(s.into())).unwrap_or(Value::Null),
+            );
+            insert_row(&dir, &conn, "main", "main", "products", &row)
+                .await
+                .unwrap();
+        }
+
+        let gt = table_rows(
+            &dir,
+            &conn,
+            RowsQuery {
+                database: "main".into(),
+                schema: "main".into(),
+                table: "products".into(),
+                limit: 50,
+                offset: 0,
+                order_by: Some("id".into()),
+                order_dir: "asc".into(),
+                search: None,
+                filters: vec![ColumnFilter {
+                    column: "price".into(),
+                    op: "gt".into(),
+                    value: "5".into(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(gt.total, 1);
+        assert_eq!(gt.rows[0]["name"], Value::String("Banana".into()));
+
+        let nulls = table_rows(
+            &dir,
+            &conn,
+            RowsQuery {
+                database: "main".into(),
+                schema: "main".into(),
+                table: "products".into(),
+                limit: 50,
+                offset: 0,
+                order_by: None,
+                order_dir: "asc".into(),
+                search: None,
+                filters: vec![ColumnFilter {
+                    column: "code".into(),
+                    op: "is_null".into(),
+                    value: String::new(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(nulls.total, 1);
+
+        // Duplicate table with data and rename it.
+        duplicate_table(
+            &dir,
+            &conn,
+            "main",
+            "main",
+            "products",
+            "products_copy",
+            true,
+        )
+        .await
+        .unwrap();
+        rename_table(&dir, &conn, "main", "main", "products_copy", "items")
+            .await
+            .unwrap();
+        let items = table_rows(
+            &dir,
+            &conn,
+            RowsQuery {
+                database: "main".into(),
+                schema: "main".into(),
+                table: "items".into(),
+                limit: 50,
+                offset: 0,
+                order_by: None,
+                order_dir: "asc".into(),
+                search: None,
+                filters: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(items.total, 3);
+
+        // Batch delete two rows.
+        let mut pk1 = BTreeMap::new();
+        pk1.insert("id".into(), Value::String("1".into()));
+        let mut pk2 = BTreeMap::new();
+        pk2.insert("id".into(), Value::String("2".into()));
+        let deleted = delete_rows_batch(&dir, &conn, "main", "main", "items", &[pk1, pk2])
+            .await
+            .unwrap();
+        assert_eq!(deleted, 2);
+
+        // Drop index and column.
+        drop_index(&dir, &conn, "main", "main", "products", "idx_products_code")
+            .await
+            .unwrap();
+        drop_column(&dir, &conn, "main", "main", "products", "code")
+            .await
+            .unwrap();
+        let st = table_structure(&dir, &conn, "main", "main", "products")
+            .await
+            .unwrap();
+        assert!(!st.columns.iter().any(|c| c.name == "code"));
+        assert!(st.indexes.is_empty());
+
+        crate::pool::forget("c2").await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -18,16 +18,18 @@ import type { AppContext, AppInstance } from "../../core/app";
 import { h } from "../../core/dom";
 import { formatBytes, formatCount, formatDateTime } from "../../core/format";
 import { confirmDialog, contextMenu, modal, promptDialog, type ContextMenuItem } from "../../core/ui";
-import { API, dbApi, MINE, type Connection, type DatabaseInfo, type DbApi, type HistoryEntry, type NewColumn, type TableInfo } from "./api";
+import { API, dbApi, MINE, type ColumnFilter, type Connection, type DatabaseInfo, type DbApi, type HistoryEntry, type NewColumn, type TableInfo, type TableStructure } from "./api";
 import { backupsView } from "./backups-view";
-import { chevron, ENGINES, engineBadge, errorText, field, icon as iconEl, input, kindDot } from "./common";
+import { chevron, downloadUrl, ENGINES, engineBadge, errorText, field, icon as iconEl, input, kindDot } from "./common";
 import { connectionDialog } from "./connection-form";
 import { erdView } from "./erd-view";
 import { importCsv } from "./import-dialog";
 import { jumpMatches, type JumpEntry } from "./jump";
 import { forgetMaps, sqlEditor, type SqlEditor } from "./sql-editor";
-import { tableView } from "./table-view";
+import { generateDeleteSql, generateInsertSql, generateSelectSql, generateUpdateSql, tableRef } from "./table-sql";
+import { tableView, type TableSubTab, type TableView } from "./table-view";
 import { usersView } from "./users-view";
+import { loadSavedQueries, persistSavedQueries, type SavedQuery } from "./workbench-utils";
 
 type PlaceId = "mine" | "server";
 type TabKind = "sql" | "table" | "erd" | "server" | "database" | "users" | "backups" | "history";
@@ -51,7 +53,9 @@ interface Tab extends TabSpec {
   el: HTMLElement | null;
   refresh: (() => Promise<void>) | null;
   editor: SqlEditor | null;
+  tableView: TableView | null;
   backUp: (() => void) | null;
+  destroy: (() => void) | null;
 }
 
 /** A table opened lately, for the home page and "Go to a table". */
@@ -87,6 +91,7 @@ interface Place {
   connections: Connection[];
   dbs: Map<string, DatabaseInfo[] | string>;
   tables: Map<string, TableInfo[] | string>;
+  structures: Map<string, TableStructure | string>;
   /** `starting` until its server answers; `failed` with `message`. */
   status: "starting" | "ready" | "failed";
   message: string;
@@ -107,6 +112,7 @@ export function mountDb(ctx: AppContext): AppInstance {
     connections: [],
     dbs: new Map(),
     tables: new Map(),
+    structures: new Map(),
     status: "starting",
     message: "",
   });
@@ -121,13 +127,14 @@ export function mountDb(ctx: AppContext): AppInstance {
   let filter = "";
   let tabSeq = 0;
   let loaded = false;
-  let treeShown = false;
+  let treeShown = true;
+  let savedQueries: SavedQuery[] = loadSavedQueries();
+  let savedOpen = true;
 
   ctx.root.classList.add("rdb");
   ctx.root.tabIndex = -1;
 
   // --- Layout
-  const treeButton = h("button", { class: "btn btn-sm btn-ghost rdb-bar-icon", type: "button", title: "Tree (Ctrl+B)", ariaLabel: "Show the tree", onClick: () => showTree(!treeShown) }, iconEl("layers", 16));
   const placeSwitch = h("div", { class: "rdb-places", role: "tablist", ariaLabel: "Databases" });
   const jumpBox = h("input", { class: "rdb-jump-input", type: "search", placeholder: "Go to a table", ariaLabel: "Go to a table", autocomplete: "off", spellcheck: false });
   jumpBox.setAttribute("role", "combobox");
@@ -135,20 +142,152 @@ export function mountDb(ctx: AppContext): AppInstance {
   jumpBox.setAttribute("aria-controls", "rdb-jump-list");
   const jumpList = h("div", { class: "rdb-jump-list", id: "rdb-jump-list", role: "listbox", hidden: true });
   const jump = h("div", { class: "rdb-jump" }, h("span", { class: "rdb-jump-icon", ariaHidden: true }, iconEl("search", 15)), jumpBox, h("kbd", { class: "rdb-jump-key" }, "Ctrl K"), jumpList);
-  const sqlButton = h("button", { class: "btn btn-sm", type: "button", title: "New SQL editor (Ctrl+])", onClick: () => newEditor() }, iconEl("terminal"), "SQL");
+  const sqlButton = h("button", { class: "btn btn-sm btn-primary", type: "button", title: "New SQL editor (Ctrl+])", onClick: () => newEditor() }, iconEl("terminal", 13), "New SQL");
   const moreButton = h("button", { class: "btn btn-sm btn-ghost rdb-bar-icon", type: "button", title: "More", ariaLabel: "More", onClick: () => moreMenu() }, iconEl("more", 16));
-  const bar = h("header", { class: "rdb-bar" }, h("div", { class: "rdb-bar-start" }, treeButton, placeSwitch), jump, h("div", { class: "rdb-bar-end" }, sqlButton, moreButton));
+  const bar = h("header", { class: "rdb-bar" }, h("div", { class: "rdb-bar-start" }, placeSwitch), jump, h("div", { class: "rdb-bar-end" }, sqlButton, moreButton));
 
-  const filterBox = h("input", { class: "input rdb-filter", type: "search", placeholder: "Filter", ariaLabel: "Filter connections and tables" });
+  const filterBox = h("input", { class: "input rdb-filter", type: "search", placeholder: "Filter tables & connections…", ariaLabel: "Filter connections and tables" });
+  const filterWrap = h("label", { class: "rdb-side-search" }, iconEl("search", 13), filterBox);
+  const sideHeader = h(
+    "div",
+    { class: "rdb-side-head" },
+    h("span", { class: "rdb-side-title" }, "Explorer"),
+    h("span", { class: "rdb-grow" }),
+    h("button", { class: "btn btn-sm btn-ghost rdb-icon-button", type: "button", title: "New connection", ariaLabel: "New connection", onClick: () => newConnection(current) }, iconEl("plus", 14)),
+    h("button", { class: "btn btn-sm btn-ghost rdb-icon-button", type: "button", title: "Refresh connections", ariaLabel: "Refresh connections", onClick: () => void resync(current) }, iconEl("refresh", 13)),
+    h(
+      "button",
+      {
+        class: "btn btn-sm btn-ghost rdb-icon-button",
+        type: "button",
+        title: "Collapse all",
+        ariaLabel: "Collapse all",
+        onClick: () => {
+          open.clear();
+          renderTree();
+          saveSoon();
+        },
+      },
+      iconEl("minimize", 13),
+    ),
+  );
   const tree = h("div", { class: "rdb-tree", role: "tree" });
-  const side = h("aside", { class: "rdb-side", ariaLabel: "Connections" }, filterBox, tree);
+  const savedQueriesEl = h("div", { class: "rdb-saved-queries" });
+  const side = h("aside", { class: "rdb-side", ariaLabel: "Connections" }, sideHeader, filterWrap, tree, savedQueriesEl);
   const splitter = h("div", { class: "rdb-splitter", role: "separator", ariaLabel: "Resize the tree" });
   const tabBar = h("div", { class: "rdb-tabs", role: "tablist" });
-  const tabRow = h("div", { class: "rdb-tab-row" }, tabBar);
+  const addTabBtn = h("button", { class: "rdb-tab-add", type: "button", title: "New SQL editor (Ctrl+])", ariaLabel: "New SQL editor", onClick: () => newEditor() }, iconEl("plus", 14));
+  const tabRow = h("div", { class: "rdb-tab-row" }, tabBar, addTabBtn);
   const body = h("div", { class: "rdb-body" });
   const main = h("section", { class: "rdb-main" }, tabRow, body);
-  const frame = h("div", { class: "rdb-frame" }, side, splitter, main);
+  const railExplorer = h("button", { class: "rdb-rail-btn is-on", type: "button", title: "Explorer (Ctrl+B)", ariaLabel: "Toggle Explorer", onClick: () => showTree(!treeShown) }, iconEl("layers", 17));
+  const railSql = h("button", { class: "rdb-rail-btn", type: "button", title: "New SQL editor (Ctrl+])", ariaLabel: "New SQL editor", onClick: () => newEditor() }, iconEl("terminal", 17));
+  const railSearch = h(
+    "button",
+    {
+      class: "rdb-rail-btn",
+      type: "button",
+      title: "Go to a table (Ctrl+K)",
+      ariaLabel: "Go to a table",
+      onClick: () => {
+        jumpBox.focus();
+        jumpBox.select();
+        openJump();
+      },
+    },
+    iconEl("search", 17),
+  );
+  const railHistory = h("button", { class: "rdb-rail-btn", type: "button", title: "SQL history", ariaLabel: "SQL history", onClick: () => openTab({ place: current, kind: "history" }) }, iconEl("clock", 17));
+  const railBackups = h("button", { class: "rdb-rail-btn", type: "button", title: "Backups", ariaLabel: "Backups", onClick: () => openTab({ place: current, kind: "backups" }) }, iconEl("backup", 17));
+  const railAddConn = h("button", { class: "rdb-rail-btn", type: "button", title: "New connection", ariaLabel: "New connection", onClick: () => newConnection(current) }, iconEl("plus", 17));
+  const rail = h("nav", { class: "rdb-rail", ariaLabel: "Workbench navigation" }, railExplorer, railSql, railSearch, railHistory, railBackups, h("span", { class: "rdb-grow" }), railAddConn);
+  const frame = h("div", { class: "rdb-frame tree-shown" }, rail, side, splitter, main);
+  railExplorer.setAttribute("aria-pressed", "true");
   ctx.root.append(bar, frame);
+
+  function addSavedQuery(name: string, sql: string, connId: string, database: string): void {
+    const item: SavedQuery = {
+      id: `sq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      sql,
+      connId,
+      database,
+      updatedAt: Date.now(),
+    };
+    savedQueries = [item, ...savedQueries.filter((q) => q.name !== name)].slice(0, 100);
+    persistSavedQueries(savedQueries);
+    renderSavedQueries();
+  }
+
+  function renderSavedQueries(): void {
+    const twisty = h("span", { class: `rdb-twisty${savedOpen ? " open" : ""}` }, chevron(11));
+    const head = h(
+      "div",
+      {
+        class: "rdb-saved-head",
+        onClick: () => {
+          savedOpen = !savedOpen;
+          renderSavedQueries();
+        },
+      },
+      twisty,
+      h("span", { class: "rdb-side-title" }, "Saved queries"),
+      h("span", { class: "rdb-tag" }, formatCount(savedQueries.length)),
+    );
+    if (!savedOpen) {
+      savedQueriesEl.replaceChildren(head);
+      return;
+    }
+    const items = savedQueries.length
+      ? savedQueries.map((q) => {
+          const row = h(
+            "div",
+            {
+              class: "rdb-node rdb-saved-item",
+              title: q.sql.slice(0, 200),
+              onClick: () => {
+                const targetConn = conn(current, q.connId) ? q.connId : undefined;
+                newEditor(current, targetConn, targetConn ? q.database : undefined, q.sql);
+              },
+            },
+            iconEl("terminal", 12),
+            h("span", { class: "rdb-node-label" }, q.name),
+          );
+          row.addEventListener("contextmenu", (ev) => {
+            ev.preventDefault();
+            contextMenu(ev.clientX, ev.clientY, [
+              { label: "Open in SQL editor", icon: "terminal", onClick: () => newEditor(current, conn(current, q.connId) ? q.connId : undefined, q.database, q.sql) },
+              { label: "Copy SQL", icon: "copy", onClick: () => void navigator.clipboard?.writeText(q.sql).then(() => ctx.toast.success("Copied")) },
+              "separator",
+              {
+                label: "Rename…",
+                icon: "rename",
+                onClick: async () => {
+                  const nextName = await promptDialog({ title: "Rename saved query", label: "Name", value: q.name, confirmLabel: "Rename", within: ctx.root });
+                  if (!nextName?.trim()) return;
+                  savedQueries = savedQueries.map((x) => (x.id === q.id ? { ...x, name: nextName.trim() } : x));
+                  persistSavedQueries(savedQueries);
+                  renderSavedQueries();
+                },
+              },
+              {
+                label: "Delete",
+                icon: "trash",
+                danger: true,
+                onClick: () => {
+                  savedQueries = savedQueries.filter((x) => x.id !== q.id);
+                  persistSavedQueries(savedQueries);
+                  renderSavedQueries();
+                },
+              },
+            ]);
+          });
+          return row;
+        })
+      : [h("div", { class: "rdb-saved-empty" }, "Click Save in a SQL editor to bookmark queries here.")];
+    savedQueriesEl.replaceChildren(head, h("div", { class: "rdb-saved-list" }, ...items));
+  }
+  renderSavedQueries();
 
   // The tree's width follows the splitter.
   splitter.addEventListener("pointerdown", (event) => {
@@ -196,6 +335,7 @@ export function mountDb(ctx: AppContext): AppInstance {
   const here = (): Place => at(current);
   const conn = (p: PlaceId, id: string): Connection | undefined => at(p).connections.find((c) => c.id === id);
   const tkey = (id: string, db: string): string => `${id}\u0000${db}`;
+  const skeyOf = (id: string, db: string, schema: string, table: string): string => `${id}\u0000${db}\u0000${schema}\u0000${table}`;
   const okey = (p: PlaceId, rest: string): string => `${p}|${rest}`;
   const sleep = (ms: number): Promise<void> => new Promise((r) => window.setTimeout(r, ms));
   const databaseNames = async (p: PlaceId, c: Connection): Promise<string[]> => {
@@ -283,6 +423,19 @@ export function mountDb(ctx: AppContext): AppInstance {
       place.tables.set(tkey(id, db), await place.api.tables(id, db));
     } catch (error) {
       place.tables.set(tkey(id, db), errorText(error));
+    }
+  }
+
+  async function loadTableStructure(p: PlaceId, id: string, db: string, schema: string, table: string): Promise<TableStructure | null> {
+    const place = at(p);
+    const key = skeyOf(id, db, schema, table);
+    try {
+      const st = await place.api.structure(id, db, schema, table);
+      place.structures.set(key, st);
+      return st;
+    } catch (error) {
+      place.structures.set(key, errorText(error));
+      return null;
     }
   }
 
@@ -416,6 +569,8 @@ export function mountDb(ctx: AppContext): AppInstance {
           for (const t of tabs.filter((x) => mine(x) && x.kind === "server" && x.connId === id)) void t.refresh?.();
         } else if (kind === "tables") {
           forgetMaps(`${id}:${db}`);
+          const prefix = `${id}\u0000${db}\u0000`;
+          for (const k of [...place.structures.keys()]) if (k.startsWith(prefix)) place.structures.delete(k);
           if (place.tables.has(tkey(id, db))) await loadTables(p, id, db);
           // Tables, or the rows in them, changed (a SQL run that writes says so too).
           for (const t of tabs.filter((x) => mine(x) && (x.kind === "erd" || x.kind === "database" || x.kind === "table") && x.connId === id && x.database === db)) void t.refresh?.();
@@ -450,22 +605,34 @@ export function mountDb(ctx: AppContext): AppInstance {
     title?: string;
     onClick?: () => void;
     onDblClick?: () => void;
+    onToggle?: (isNowOpen: boolean) => void;
     menu?: () => Array<ContextMenuItem | "separator">;
     active?: boolean;
   }): HTMLElement {
     const expandable = options.key !== undefined;
     const isOpen = expandable && open.has(options.key as string);
-    const twisty = h("span", { class: `rdb-twisty${expandable ? "" : " leaf"}${isOpen ? " open" : ""}`, ariaHidden: true }, expandable ? chevron(12) : "");
+    const twisty = h(
+      "span",
+      {
+        class: `rdb-twisty${expandable ? "" : " leaf"}${isOpen ? " open" : ""}`,
+        ariaHidden: true,
+        title: expandable ? (isOpen ? "Collapse" : "Expand") : "",
+      },
+      expandable ? chevron(12) : "",
+    );
     const row = h("div", {
       class: `rdb-node${options.active ? " active" : ""}`,
       role: "treeitem",
       tabIndex: 0,
       title: options.title ?? "",
-      style: `padding-left:${8 + depth * 14}px`,
+      style: `padding-left:${6 + depth * 14}px`,
     }, twisty, ...(options.icon ? [iconEl(options.icon)] : []), h("span", { class: "rdb-node-label" }, label), options.extra ?? "");
     if (expandable) row.setAttribute("aria-expanded", String(isOpen));
     const toggle = (): void => {
-      if (expandable) toggleOpen(options.key as string);
+      if (!expandable) return;
+      const key = options.key as string;
+      toggleOpen(key);
+      options.onToggle?.(open.has(key));
     };
     row.addEventListener("click", () => {
       if (options.onClick) options.onClick();
@@ -477,7 +644,7 @@ export function mountDb(ctx: AppContext): AppInstance {
     });
     if (options.onDblClick) row.addEventListener("dblclick", options.onDblClick);
     row.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") (options.onDblClick ?? options.onClick ?? toggle)();
+      if (event.key === "Enter") (options.onClick ?? options.onDblClick ?? toggle)();
       else if (event.key === "ArrowRight" && expandable && !isOpen) toggle();
       else if (event.key === "ArrowLeft" && expandable && isOpen) toggle();
       else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -507,8 +674,8 @@ export function mountDb(ctx: AppContext): AppInstance {
   function showTree(on: boolean): void {
     treeShown = on;
     frame.classList.toggle("tree-shown", on);
-    treeButton.classList.toggle("is-on", on);
-    treeButton.setAttribute("aria-pressed", String(on));
+    railExplorer.classList.toggle("is-on", on);
+    railExplorer.setAttribute("aria-pressed", String(on));
     if (on) renderTree();
     saveSoon();
   }
@@ -554,14 +721,20 @@ export function mountDb(ctx: AppContext): AppInstance {
     const childMatch = filter && Array.isArray(list) && list.some((d) => matches(d.name) || (tablesOf(p, c.id, d.name) ?? []).some((t) => matches(t.name)));
     if (!matches(c.name) && !childMatch) return;
     const label = h("span", { class: "rdb-conn-label" }, engineBadge(c.engine), h("span", { class: "rdb-ellipsis" }, c.name), kindDot(c), c.readOnly ? h("span", { class: "rdb-tag" }, "read-only") : "");
+    const connActive = tabs.some((x) =>
+      x.key === active &&
+      x.place === p &&
+      x.connId === c.id &&
+      (c.engine === "sqlite" ? x.kind === "database" && x.database === "main" : x.kind === "server"),
+    );
     rows.push(node(depth, label, {
       key: ckey,
       title: describe(c),
-      onClick: () => {
-        toggleOpen(ckey);
-        if (open.has(ckey) && !place.dbs.has(c.id)) void loadDatabases(p, c.id).then(renderTree);
+      active: connActive,
+      onClick: () => openTab(c.engine === "sqlite" ? { place: p, kind: "database", connId: c.id, database: "main" } : { place: p, kind: "server", connId: c.id }),
+      onToggle: (isNowOpen) => {
+        if (isNowOpen && !place.dbs.has(c.id)) void loadDatabases(p, c.id).then(renderTree);
       },
-      onDblClick: () => openTab({ place: p, kind: "server", connId: c.id }),
       menu: () => connectionMenu(p, c),
     }));
     if (!open.has(ckey) && !filter) return;
@@ -588,15 +761,16 @@ export function mountDb(ctx: AppContext): AppInstance {
       const ts = tablesOf(p, c.id, d.name);
       const inner = filter && (ts ?? []).some((t) => matches(t.name));
       if (filter && !matches(d.name) && !inner && !matches(c.name)) return;
+      const dbActive = tabs.some((x) => x.key === active && x.place === p && x.kind === "database" && x.connId === c.id && x.database === d.name);
       rows.push(node(depthHere, d.name, {
         key: dkey,
         icon: "database",
+        active: dbActive,
         title: d.sizeBytes ? formatBytes(d.sizeBytes) : "",
-        onClick: () => {
-          toggleOpen(dkey);
-          if (open.has(dkey) && !place.tables.has(tkey(c.id, d.name))) void loadTables(p, c.id, d.name).then(renderTree);
+        onClick: () => openTab({ place: p, kind: "database", connId: c.id, database: d.name }),
+        onToggle: (isNowOpen) => {
+          if (isNowOpen && !place.tables.has(tkey(c.id, d.name))) void loadTables(p, c.id, d.name).then(renderTree);
         },
-        onDblClick: () => openTab({ place: p, kind: "database", connId: c.id, database: d.name }),
         menu: () => databaseMenu(p, c, d.name, d.protected),
       }));
       if (open.has(dkey) || inner) tableRows(p, c, d.name, depthHere + 1, rows);
@@ -643,16 +817,133 @@ export function mountDb(ctx: AppContext): AppInstance {
       const items = grouped ? shown.filter((t) => t.schema === s) : shown;
       for (const t of items.slice(0, MAX_TREE_TABLES)) {
         const isActive = tabs.some((x) => x.key === active && x.place === p && x.kind === "table" && x.connId === c.id && x.database === db && x.table === t.name && x.schema === t.schema);
+        const tbKey = okey(p, `t:${c.id}:${db}:${t.schema}:${t.name}`);
         rows.push(node(d, t.name, {
+          key: tbKey,
           icon: t.kind === "view" ? "eye" : "grid",
           active: isActive,
+          extra: t.rowCount !== null ? h("span", { class: "rdb-tree-count" }, formatCount(t.rowCount)) : null,
           title: [t.kind, t.rowCount !== null ? `${formatCount(t.rowCount)} rows` : "", t.sizeBytes ? formatBytes(t.sizeBytes) : ""].filter(Boolean).join(" · "),
           onClick: () => openTable(p, c.id, db, t),
           menu: () => tableMenu(p, c, db, t),
         }));
+        if (open.has(tbKey)) {
+          tableChildrenRows(p, c, db, t, d + 1, rows);
+        }
       }
       if (items.length > MAX_TREE_TABLES) {
         rows.push(h("div", { class: "rdb-node rdb-muted", style: `padding-left:${24 + d * 14}px` }, `${formatCount(items.length - MAX_TREE_TABLES)} more: type in Filter`));
+      }
+    }
+  }
+
+  function tableChildrenRows(p: PlaceId, c: Connection, db: string, t: TableInfo, depth: number, rows: HTMLElement[]): void {
+    const place = at(p);
+    const key = skeyOf(c.id, db, t.schema, t.name);
+    const st = place.structures.get(key);
+    if (st === undefined) {
+      rows.push(h("div", { class: "rdb-node rdb-muted", style: `padding-left:${24 + depth * 14}px` }, "Loading columns…"));
+      void loadTableStructure(p, c.id, db, t.schema, t.name).then(renderTree);
+      return;
+    }
+    if (typeof st === "string") {
+      rows.push(h("div", { class: "rdb-node rdb-node-error", style: `padding-left:${24 + depth * 14}px`, title: st }, st.length > 90 ? `${st.slice(0, 90)}…` : st));
+      return;
+    }
+    const isView = t.kind !== "table" && t.kind !== "BASE TABLE";
+    for (const col of st.columns) {
+      const fk = st.foreignKeys.find((k) => k.column === col.name);
+      const label = h(
+        "span",
+        { class: `rdb-tree-col${col.primaryKey ? " rdb-pk" : ""}` },
+        h("span", { class: "rdb-ellipsis" }, col.name),
+        h("span", { class: "rdb-tree-type" }, col.dataType),
+      );
+      rows.push(node(depth, label, {
+        icon: col.primaryKey ? "key" : fk ? "link" : "list",
+        title: `${col.name} · ${col.dataType}${col.nullable ? " · NULL" : " · NOT NULL"}${fk ? ` · → ${fk.refTable}.${fk.refColumn}` : ""}`,
+        onClick: () => openTable(p, c.id, db, t, { tab: "structure" }),
+        menu: () => [
+          {
+            label: `Filter rows by ${col.name} = …`,
+            icon: "filter",
+            onClick: async () => {
+              const val = await promptDialog({ title: `Filter ${t.name}.${col.name}`, label: "Value", confirmLabel: "Filter", within: ctx.root });
+              if (val === null) return;
+              openTable(p, c.id, db, t, { tab: "data", filters: [{ column: col.name, op: "eq", value: val }] });
+            },
+          },
+          { label: `${col.name} IS NULL`, onClick: () => openTable(p, c.id, db, t, { tab: "data", filters: [{ column: col.name, op: "is_null", value: "" }] }) },
+          "separator",
+          ...(isView
+            ? []
+            : [
+                { label: "Edit in Structure", icon: "edit", disabled: c.readOnly, onClick: () => openTable(p, c.id, db, t, { tab: "structure" }) },
+                { label: `Create index on ${col.name}…`, icon: "key", disabled: c.readOnly, onClick: () => openTable(p, c.id, db, t)?.tableView?.openCreateIndex(col.name) },
+              ]),
+          { label: "Copy column name", icon: "copy", onClick: () => void navigator.clipboard?.writeText(col.name).then(() => ctx.toast.success("Copied")) },
+          ...(!isView
+            ? [
+                "separator" as const,
+                {
+                  label: `Drop column ${col.name}…`,
+                  icon: "trash",
+                  danger: true,
+                  disabled: c.readOnly,
+                  onClick: async () => {
+                    const ok = await confirmDialog({ title: `Drop column ${col.name}?`, message: `Removed from ${t.name}.`, confirmLabel: "Drop column", danger: true, requireTyped: col.name, within: ctx.root });
+                    if (!ok) return;
+                    try {
+                      await at(p).api.dropColumn(c.id, db, t.schema, t.name, col.name);
+                      ctx.toast.success(`Dropped column ${col.name}`);
+                      void refreshTables(p, c.id, db);
+                    } catch (err) {
+                      ctx.toast.error(errorText(err));
+                    }
+                  },
+                },
+              ]
+            : []),
+        ],
+      }));
+    }
+    if (st.indexes.length > 0) {
+      const idxKey = okey(p, `idx:${c.id}:${db}:${t.schema}:${t.name}`);
+      rows.push(node(depth, "Indexes", { key: idxKey, icon: "folder", extra: h("span", { class: "rdb-tag" }, formatCount(st.indexes.length)) }));
+      if (open.has(idxKey)) {
+        for (const idx of st.indexes) {
+          rows.push(node(depth + 1, idx.name, {
+            icon: "key",
+            title: idx.definition,
+            onClick: () => openTable(p, c.id, db, t, { tab: "structure" }),
+            menu: () => [
+              { label: "Copy name", icon: "copy", onClick: () => void navigator.clipboard?.writeText(idx.name).then(() => ctx.toast.success("Copied")) },
+              { label: "Copy definition", icon: "copy", onClick: () => void navigator.clipboard?.writeText(idx.definition).then(() => ctx.toast.success("Copied")) },
+              ...(!isView
+                ? [
+                    "separator" as const,
+                    {
+                      label: `Drop index ${idx.name}…`,
+                      icon: "trash",
+                      danger: true,
+                      disabled: c.readOnly,
+                      onClick: async () => {
+                        const ok = await confirmDialog({ title: `Drop index ${idx.name}?`, message: `Removed from ${t.name}.`, confirmLabel: "Drop index", danger: true, within: ctx.root });
+                        if (!ok) return;
+                        try {
+                          await at(p).api.dropIndex(c.id, db, t.schema, t.name, idx.name);
+                          ctx.toast.success(`Dropped index ${idx.name}`);
+                          void refreshTables(p, c.id, db);
+                        } catch (err) {
+                          ctx.toast.error(errorText(err));
+                        }
+                      },
+                    },
+                  ]
+                : []),
+            ],
+          }));
+        }
       }
     }
   }
@@ -712,14 +1003,104 @@ export function mountDb(ctx: AppContext): AppInstance {
     ];
   }
 
+  async function generateTableSql(p: PlaceId, c: Connection, db: string, t: TableInfo, kind: "select" | "insert" | "update" | "delete"): Promise<void> {
+    const place = at(p);
+    const key = skeyOf(c.id, db, t.schema, t.name);
+    let st = place.structures.get(key);
+    if (!st || typeof st === "string") {
+      const fetched = await loadTableStructure(p, c.id, db, t.schema, t.name);
+      if (fetched) st = fetched;
+    }
+    const cols = typeof st === "object" && st ? st.columns.map((x) => x.name) : [];
+    const pks = typeof st === "object" && st ? st.columns.filter((x) => x.primaryKey).map((x) => x.name) : [];
+    const pkMap = Object.fromEntries(pks.map((k) => [k, null]));
+    const sql =
+      kind === "select"
+        ? generateSelectSql(c.engine, t.schema, t.name, cols)
+        : kind === "insert"
+          ? generateInsertSql(c.engine, t.schema, t.name, cols)
+          : kind === "update"
+            ? generateUpdateSql(c.engine, t.schema, t.name, cols, pkMap)
+            : generateDeleteSql(c.engine, t.schema, t.name, pkMap);
+    newEditor(p, c.id, db, sql);
+  }
+
+  async function truncateTableFromMenu(p: PlaceId, c: Connection, db: string, t: TableInfo): Promise<void> {
+    if (c.readOnly) return;
+    const ok = await confirmDialog({ title: `Empty ${t.name}?`, message: "Every row of the table is deleted. The table stays.", confirmLabel: "Empty table", danger: true, requireTyped: t.name, within: ctx.root });
+    if (!ok) return;
+    try {
+      await at(p).api.truncateTable(c.id, db, t.schema, t.name);
+      ctx.toast.success(`Emptied ${t.name}`);
+      void refreshTables(p, c.id, db);
+      for (const tab of tabs.filter((x) => x.place === p && x.kind === "table" && x.connId === c.id && x.database === db && x.table === t.name)) void tab.refresh?.();
+    } catch (error) {
+      ctx.toast.error(errorText(error));
+    }
+  }
+
+  async function dropTableFromMenu(p: PlaceId, c: Connection, db: string, t: TableInfo): Promise<void> {
+    if (c.readOnly) return;
+    const isView = t.kind !== "table" && t.kind !== "BASE TABLE";
+    const ok = await confirmDialog({ title: `Drop ${t.name}?`, message: isView ? "The view is deleted." : "The table and all its rows are deleted.", confirmLabel: "Drop", danger: true, requireTyped: t.name, within: ctx.root });
+    if (!ok) return;
+    try {
+      await at(p).api.dropTable(c.id, db, t.schema, t.name);
+      for (const tab of tabs.filter((x) => x.place === p && x.kind === "table" && x.connId === c.id && x.database === db && x.table === t.name)) closeTab(tab.key);
+      recent = recent.filter((r) => !(r.place === p && r.connId === c.id && r.database === db && r.table === t.name));
+      ctx.toast.success(`Dropped ${t.name}`);
+      void refreshTables(p, c.id, db);
+    } catch (error) {
+      ctx.toast.error(errorText(error));
+    }
+  }
+
   function tableMenu(p: PlaceId, c: Connection, db: string, t: TableInfo): Array<ContextMenuItem | "separator"> {
-    const q = (name: string): string => (c.engine === "mysql" ? `\`${name.replace(/`/g, "``")}\`` : `"${name.replace(/"/g, '""')}"`);
-    const ref = c.engine === "postgres" && t.schema && t.schema !== "public" ? `${q(t.schema)}.${q(t.name)}` : q(t.name);
+    const isView = t.kind !== "table" && t.kind !== "BASE TABLE";
+    const api = at(p).api;
+    const ref = tableRef(c.engine, t.schema, t.name);
     return [
-      { label: "Open", icon: "grid", onClick: () => openTable(p, c.id, db, t) },
-      { label: "SELECT in a SQL editor", icon: "terminal", onClick: () => newEditor(p, c.id, db, `SELECT *\nFROM ${ref}\nLIMIT 100;\n`) },
-      ...(t.kind === "table" ? [{ label: "Import CSV…", icon: "upload", disabled: c.readOnly, onClick: () => void importInto(p, c, db, t.schema, t.name) }] : []),
-      { label: "Copy name", icon: "copy", onClick: () => void navigator.clipboard?.writeText(t.name) },
+      { label: "View data", icon: "grid", onClick: () => openTable(p, c.id, db, t, { tab: "data" }) },
+      { label: "Edit structure", icon: "properties", onClick: () => openTable(p, c.id, db, t, { tab: "structure" }) },
+      { label: "View DDL", icon: "logs", onClick: () => openTable(p, c.id, db, t, { tab: "ddl" }) },
+      "separator",
+      { label: "Generate SELECT", icon: "terminal", onClick: () => void generateTableSql(p, c, db, t, "select") },
+      ...(!isView
+        ? [
+            { label: "Generate INSERT", icon: "terminal", onClick: () => void generateTableSql(p, c, db, t, "insert") },
+            { label: "Generate UPDATE", icon: "terminal", onClick: () => void generateTableSql(p, c, db, t, "update") },
+            { label: "Generate DELETE", icon: "terminal", onClick: () => void generateTableSql(p, c, db, t, "delete") },
+          ]
+        : []),
+      "separator",
+      ...(!isView
+        ? [
+            { label: "Add column…", icon: "plus", disabled: c.readOnly, onClick: () => openTable(p, c.id, db, t, { tab: "structure" })?.tableView?.openAddColumn() },
+            { label: "Create index…", icon: "key", disabled: c.readOnly, onClick: () => openTable(p, c.id, db, t, { tab: "structure" })?.tableView?.openCreateIndex() },
+            { label: "Rename table…", icon: "rename", disabled: c.readOnly, onClick: () => openTable(p, c.id, db, t)?.tableView?.openRenameTable() },
+            { label: "Duplicate table…", icon: "copy", disabled: c.readOnly, onClick: () => openTable(p, c.id, db, t)?.tableView?.openDuplicateTable() },
+            "separator" as const,
+            { label: "Import CSV…", icon: "upload", disabled: c.readOnly, onClick: () => void importInto(p, c, db, t.schema, t.name) },
+          ]
+        : []),
+      { label: "Export CSV", icon: "download", onClick: () => downloadUrl(api.exportUrl(c.id, db, t.schema, t.name, "csv")) },
+      { label: "Export JSON", icon: "download", onClick: () => downloadUrl(api.exportUrl(c.id, db, t.schema, t.name, "json")) },
+      { label: "Export SQL INSERTs", icon: "download", onClick: () => downloadUrl(api.exportUrl(c.id, db, t.schema, t.name, "sql")) },
+      "separator",
+      { label: "Copy name", icon: "copy", onClick: () => void navigator.clipboard?.writeText(t.name).then(() => ctx.toast.success("Copied")) },
+      { label: "Copy qualified name", icon: "copy", onClick: () => void navigator.clipboard?.writeText(ref).then(() => ctx.toast.success("Copied")) },
+      {
+        label: "Refresh",
+        icon: "refresh",
+        onClick: () => {
+          at(p).structures.delete(skeyOf(c.id, db, t.schema, t.name));
+          void refreshTables(p, c.id, db);
+          for (const tab of tabs.filter((x) => x.place === p && x.kind === "table" && x.connId === c.id && x.database === db && x.table === t.name)) void tab.refresh?.();
+        },
+      },
+      "separator",
+      ...(!isView ? [{ label: "Empty table…", icon: "trash", disabled: c.readOnly, onClick: () => void truncateTableFromMenu(p, c, db, t) }] : []),
+      { label: isView ? "Drop view…" : "Drop table…", icon: "trash", danger: true, disabled: c.readOnly, onClick: () => void dropTableFromMenu(p, c, db, t) },
     ];
   }
 
@@ -766,6 +1147,8 @@ export function mountDb(ctx: AppContext): AppInstance {
 
   async function refreshTables(p: PlaceId, id: string, db: string): Promise<void> {
     forgetMaps(`${id}:${db}`);
+    const prefix = `${id}\u0000${db}\u0000`;
+    for (const k of [...at(p).structures.keys()]) if (k.startsWith(prefix)) at(p).structures.delete(k);
     await loadTables(p, id, db);
     renderTree();
     for (const t of tabs.filter((x) => x.place === p && x.kind === "database" && x.connId === id && x.database === db)) void t.refresh?.();
@@ -948,8 +1331,22 @@ export function mountDb(ctx: AppContext): AppInstance {
     openTab({ place: placeId, kind: "sql", connId: id, database: database ?? (connId ? c.database : where.database) ?? "", text }, true);
   }
 
-  function openTable(p: PlaceId, connId: string, database: string, t: { schema: string; name: string; kind: string }): void {
-    openTab({ place: p, kind: "table", connId, database, schema: t.schema, table: t.name, tableKind: t.kind });
+  function openTable(
+    p: PlaceId,
+    connId: string,
+    database: string,
+    t: { schema: string; name: string; kind: string },
+    opts?: { tab?: TableSubTab; filters?: ColumnFilter[] },
+  ): Tab {
+    const existing = tabs.find((x) => same(x, { place: p, kind: "table", connId, database, schema: t.schema, table: t.name }));
+    if (existing) {
+      activate(existing.key);
+      if (opts?.tab) existing.tableView?.showTab(opts.tab);
+      if (opts?.filters) for (const f of opts.filters) existing.tableView?.applyFilter(f);
+      return existing;
+    }
+    const tab = openTab({ place: p, kind: "table", connId, database, schema: t.schema, table: t.name, tableKind: t.kind }, false, opts);
+    return tab;
   }
 
   function remember(t: TabSpec): void {
@@ -980,7 +1377,11 @@ export function mountDb(ctx: AppContext): AppInstance {
   const same = (a: TabSpec, b: Partial<TabSpec>): boolean =>
     a.place === b.place && a.kind === b.kind && a.connId === (b.connId ?? "") && a.database === (b.database ?? "") && a.schema === (b.schema ?? "") && a.table === (b.table ?? "");
 
-  function openTab(spec: Partial<TabSpec> & { kind: TabKind; place: PlaceId }, fresh = false): Tab {
+  function openTab(
+    spec: Partial<TabSpec> & { kind: TabKind; place: PlaceId },
+    fresh = false,
+    tableOpts?: { tab?: TableSubTab; filters?: ColumnFilter[] },
+  ): Tab {
     if (!fresh) {
       const known = tabs.find((t) => same(t, spec));
       if (known) {
@@ -1001,15 +1402,17 @@ export function mountDb(ctx: AppContext): AppInstance {
       el: null,
       refresh: null,
       editor: null,
+      tableView: null,
       backUp: null,
+      destroy: null,
     };
     tabs.push(t);
-    build(t);
+    build(t, tableOpts);
     activate(t.key);
     return t;
   }
 
-  function build(t: Tab): void {
+  function build(t: Tab, tableOpts?: { tab?: TableSubTab; filters?: ColumnFilter[] }): void {
     const p = t.place;
     const api = at(p).api;
     const c = conn(p, t.connId);
@@ -1035,6 +1438,7 @@ export function mountDb(ctx: AppContext): AppInstance {
             }
             saveSoon();
           },
+          onSaveQuery: (name, sql, cid, db) => addSavedQuery(name, sql, cid, db),
         });
         t.editor = editor;
         t.el = editor.el;
@@ -1049,8 +1453,28 @@ export function mountDb(ctx: AppContext): AppInstance {
           schema: t.schema,
           table: t.table,
           kind: t.tableKind,
+          initialTab: tableOpts?.tab,
+          initialFilters: tableOpts?.filters,
           onImport: () => void importInto(p, cc, t.database, t.schema, t.table),
           onSql: (text) => newEditor(p, cc.id, t.database, text),
+          onOpenTable: (schema, table, filters) => {
+            const known = tablesOf(p, cc.id, t.database)?.find((x) => x.name === table && (!schema || x.schema === schema));
+            openTable(p, cc.id, t.database, known ?? { schema: schema || defaultSchema(cc), name: table, kind: "table" }, { tab: "data", filters });
+          },
+          onRenamed: (newName) => {
+            const oldName = t.table;
+            t.table = newName;
+            recent = recent.map((r) => (r.place === p && r.connId === cc.id && r.database === t.database && r.table === oldName ? { ...r, table: newName } : r));
+            renderTabs();
+            if (active === t.key) ctx.setTitle(`${title(t)} · RAST DB Studio`);
+            void refreshTables(p, cc.id, t.database);
+            saveSoon();
+          },
+          onDuplicated: (newName) => {
+            void refreshTables(p, cc.id, t.database).then(() => {
+              openTable(p, cc.id, t.database, { schema: t.schema, name: newName, kind: "table" });
+            });
+          },
           onDropped: () => {
             closeTab(t.key);
             recent = recent.filter((r) => !(r.place === p && r.connId === cc.id && r.database === t.database && r.table === t.table));
@@ -1059,6 +1483,8 @@ export function mountDb(ctx: AppContext): AppInstance {
         });
         t.el = view.el;
         t.refresh = view.refresh;
+        t.tableView = view;
+        t.destroy = view.destroy;
         break;
       }
       case "erd": {
@@ -1139,6 +1565,7 @@ export function mountDb(ctx: AppContext): AppInstance {
     const i = tabs.findIndex((x) => x.key === key);
     if (i < 0) return;
     const [gone] = tabs.splice(i, 1);
+    gone?.destroy?.();
     if (active === key) {
       active = "";
       // The next tab of the same part, else its home.
@@ -1176,9 +1603,13 @@ export function mountDb(ctx: AppContext): AppInstance {
         });
         tab.addEventListener("contextmenu", (e) => {
           e.preventDefault();
+          const idx = tabs.indexOf(t);
           contextMenu(e.clientX, e.clientY, [
             { label: "Close", onClick: () => closeTab(t.key) },
             { label: "Close others", onClick: () => { for (const x of tabs.filter((y) => y.key !== t.key)) closeTab(x.key); } },
+            ...(idx >= 0 && idx < tabs.length - 1
+              ? [{ label: "Close tabs to the right", onClick: () => { for (const x of tabs.slice(idx + 1)) closeTab(x.key); } }]
+              : []),
             { label: "Close all", onClick: () => { for (const x of [...tabs]) closeTab(x.key); } },
           ]);
         });
@@ -1210,10 +1641,18 @@ export function mountDb(ctx: AppContext): AppInstance {
 
     if (place.status !== "ready" && place.connections.length === 0) {
       const failed = place.status === "failed";
+      if (!failed) {
+        return h("div", { class: "rdb-home" }, head,
+          h("div", { class: "rdb-starting" },
+            h("span", { class: "rdb-spinner", ariaHidden: true }),
+            h("span", { class: "rdb-muted" }, place.message || "Connecting…"),
+          ),
+        );
+      }
       return h("div", { class: "rdb-home" }, head,
-        h("div", { class: `rdb-starting${failed ? " failed" : ""}` },
-          failed ? h("p", {}, place.message) : h("div", { class: "rdb-skeleton" }, h("span"), h("span"), h("span")),
-          failed ? h("button", { class: "btn btn-sm", type: "button", onClick: () => void bootMine() }, "Try again") : h("p", { class: "rdb-muted" }, place.message || "Starting…"),
+        h("div", { class: "rdb-starting failed" },
+          h("p", {}, place.message),
+          h("button", { class: "btn btn-sm", type: "button", onClick: () => void bootMine() }, "Try again"),
         ),
       );
     }
@@ -1231,6 +1670,7 @@ export function mountDb(ctx: AppContext): AppInstance {
             detail: c.engine === "sqlite" ? c.name : `${r.database} · ${c.name}`,
             end: info?.rowCount != null ? `${formatCount(info.rowCount)} rows` : formatDateTime(r.at),
             onOpen: () => openTable(p, r.connId, r.database, { schema: r.schema, name: r.table, kind: r.kind }),
+            menu: () => tableMenu(p, c, r.database, info ?? { schema: r.schema, name: r.table, kind: r.kind, rowCount: null, sizeBytes: null }),
           });
         })),
       ));
@@ -1674,6 +2114,7 @@ export function mountDb(ctx: AppContext): AppInstance {
   function restore(params: unknown): void {
     const state = params as Partial<SavedState> | null;
     if (!state || !Array.isArray(state.tabs)) return;
+    for (const old of tabs) old.destroy?.();
     tabs.splice(0, tabs.length);
     if (Array.isArray(state.open)) for (const k of state.open) if (typeof k === "string" && k.includes("|")) open.add(k);
     if (Array.isArray(state.recent)) recent = state.recent.filter((r) => r && typeof r.table === "string" && places.has(r.place)).slice(0, MAX_RECENT);
@@ -1684,7 +2125,7 @@ export function mountDb(ctx: AppContext): AppInstance {
       const place: PlaceId = spec.place === "mine" || spec.place === "server" ? spec.place : "server";
       if (!places.has(place)) continue;
       if (spec.kind !== "backups" && spec.kind !== "history" && !conn(place, spec.connId)) continue;
-      const t: Tab = { ...spec, place, key: `t${++tabSeq}`, el: null, refresh: null, editor: null, backUp: null };
+      const t: Tab = { ...spec, place, key: `t${++tabSeq}`, el: null, refresh: null, editor: null, tableView: null, backUp: null, destroy: null };
       tabs.push(t);
       build(t);
     }
@@ -1692,7 +2133,7 @@ export function mountDb(ctx: AppContext): AppInstance {
     active = "";
     renderPlaces();
     activate(pick?.key ?? "");
-    showTree(state.tree === true);
+    showTree(state.tree !== false);
   }
 
   ctx.onPlace((params) => restore(params));
@@ -1723,10 +2164,14 @@ export function mountDb(ctx: AppContext): AppInstance {
     const server = at("server");
     await loadConnections("server");
     server.status = "ready";
-    if (!server.connections.some((c) => c.local)) {
+    const hasLocalMy = server.connections.some((c) => c.local && c.engine === "mysql");
+    const hasLocalPg = server.connections.some((c) => c.local && c.engine === "postgres");
+    if (!hasLocalMy || !hasLocalPg) {
       try {
         const found = await server.api.discover();
-        if (found.postgresListening || found.mysqlListening) await localServers("server", true);
+        if ((found.postgresListening && !hasLocalPg) || (found.mysqlListening && !hasLocalMy)) {
+          await localServers("server", true);
+        }
       } catch {
         // The list stays as it is; "Add this server's databases" tries again.
       }
@@ -1734,6 +2179,7 @@ export function mountDb(ctx: AppContext): AppInstance {
   }
 
   void (async () => {
+    const saved = ctx.params as Partial<SavedState> | null;
     try {
       const me = await ctx.api.get<{ user?: { role?: string } }>("/api/auth/me");
       admin = me.user?.role === "admin";
@@ -1742,20 +2188,40 @@ export function mountDb(ctx: AppContext): AppInstance {
     }
     if (disposed) return;
     if (admin) places.set("server", makePlace("server"));
+    if (saved?.place && places.has(saved.place)) current = saved.place;
+    else if (admin && (saved?.tabs ?? []).some((t) => t?.place === "server")) current = "server";
     renderPlaces();
-    showHome();
-    const saved = ctx.params as Partial<SavedState> | null;
+    showTree(saved?.tree !== false);
+
+    // Boot both parts in parallel; do not block "This server" on "My databases" container startup.
     const mine = bootMine();
+    const wantServerFirst = admin && (current === "server" || (saved?.tabs ?? []).some((t) => t?.place !== "mine"));
     if (admin) await bootServer();
-    // Tabs of a part open once its connections are known.
-    if (saved?.place === "server" || (saved?.tabs ?? []).some((t) => t?.place !== "mine")) await Promise.race([mine, sleep(4000)]);
-    else await mine;
     if (disposed) return;
-    loaded = true;
-    if (open.size === 0) for (const p of places.values()) for (const c of p.connections) if (c.local) open.add(okey(p.id, `c:${c.id}`));
-    restore(ctx.params);
-    if (!tabs.length) activate("");
-    renderTree();
+
+    if (wantServerFirst) {
+      loaded = true;
+      if (open.size === 0) for (const p of places.values()) for (const c of p.connections) if (c.local) open.add(okey(p.id, `c:${c.id}`));
+      restore(ctx.params);
+      if (!tabs.length) activate("");
+      renderTree();
+      // Once "My databases" finishes booting in the background, refresh its tree/home/tabs quietly.
+      void mine.then(() => {
+        if (disposed) return;
+        const minePlace = at("mine");
+        for (const c of minePlace.connections) if (c.local) open.add(okey("mine", `c:${c.id}`));
+        renderTree();
+        if (!active && current === "mine") showHome();
+      });
+    } else {
+      await mine;
+      if (disposed) return;
+      loaded = true;
+      if (open.size === 0) for (const p of places.values()) for (const c of p.connections) if (c.local) open.add(okey(p.id, `c:${c.id}`));
+      restore(ctx.params);
+      if (!tabs.length) activate("");
+      renderTree();
+    }
     // A window just opened takes the keyboard, so Ctrl+K works at once.
     if (!ctx.params && !ctx.root.contains(document.activeElement)) ctx.root.focus({ preventScroll: true });
   })();
@@ -1763,6 +2229,7 @@ export function mountDb(ctx: AppContext): AppInstance {
   return {
     destroy: () => {
       disposed = true;
+      for (const t of tabs) t.destroy?.();
       mineEvents?.close();
       offChanged();
       offResync();

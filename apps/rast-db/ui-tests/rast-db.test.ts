@@ -5,6 +5,18 @@ import { cellValue, columnName, detectDelimiter, guessType, parseCsv, sqlType } 
 import { columnY, layoutErd, type ForeignKey } from "../src/apps/rast-db/erd";
 import { jumpMatches, jumpScore, type JumpEntry } from "../src/apps/rast-db/jump";
 import {
+  formatFilterLabel,
+  generateDeleteSql,
+  generateInsertSql,
+  generateSelectSql,
+  generateUpdateSql,
+  prettyJson,
+  toMarkdownTable,
+  upsertFilter,
+  whereClause,
+} from "../src/apps/rast-db/table-sql";
+import { computeColumnStats, detectChartSpec, formatSql, parseJsonSafe } from "../src/apps/rast-db/workbench-utils";
+import {
   changesData,
   completionPlace,
   splitStatements,
@@ -220,4 +232,71 @@ test("Go to a table: tables before databases, and db.table narrows to one databa
   assert.equal(jumpMatches(all, "crm cust", 10)[0]?.database, "crm");
   assert.deepEqual(jumpMatches(all, "zzz", 10), []);
   assert.equal(jumpMatches(all, "o", 2).length, 2);
+});
+
+test("table SQL generators quote identifiers per engine and escape literals", () => {
+  assert.equal(
+    generateSelectSql("postgres", "sales", "orders", ["id", "note"], { id: "7" }),
+    'SELECT "id", "note"\nFROM "sales"."orders"\nWHERE "id" = \'7\'\nLIMIT 100;\n',
+  );
+  assert.equal(
+    generateInsertSql("mysql", "shop", "users", ["id", "name"], { id: "1", name: "O'Hara" }),
+    "INSERT INTO `users` (`id`, `name`)\nVALUES ('1', 'O''Hara');\n",
+  );
+  assert.equal(
+    generateUpdateSql("sqlite", "main", "users", ["id", "name", "role"], { id: "1" }, { id: "1", name: "Ada", role: null }),
+    'UPDATE "users"\nSET\n  "name" = \'Ada\',\n  "role" = NULL\nWHERE "id" = \'1\';\n',
+  );
+  assert.equal(
+    generateDeleteSql("postgres", "public", "users", { id: "1" }),
+    'DELETE FROM "users"\nWHERE "id" = \'1\';\n',
+  );
+  assert.equal(whereClause("postgres", { a: null, b: "x" }), '"a" IS NULL AND "b" = \'x\'');
+});
+
+test("Markdown export, filter chips and JSON pretty-printer", () => {
+  assert.equal(
+    toMarkdownTable(["id", "note"], [{ id: "1", note: "a | b\nc" }, { id: "2", note: null }]),
+    "| id | note |\n| --- | --- |\n| 1 | a \\| b c |\n| 2 | NULL |\n",
+  );
+  assert.equal(formatFilterLabel({ column: "status", op: "eq", value: "active" }), "status = active");
+  assert.equal(formatFilterLabel({ column: "deleted_at", op: "is_null", value: "" }), "deleted_at IS NULL");
+  const f1 = upsertFilter([], { column: "status", op: "eq", value: "active" });
+  const f2 = upsertFilter(f1, { column: "status", op: "eq", value: "paused" });
+  assert.deepEqual(f2, [{ column: "status", op: "eq", value: "paused" }]);
+  assert.equal(prettyJson('{"a":1}'), '{\n  "a": 1\n}');
+  assert.equal(prettyJson("plain text"), null);
+});
+
+test("SQL formatter preserves string literals and formats major clauses", () => {
+  const formatted = formatSql("select id, name from users where status = 'from where' and active = 1 order by id desc limit 10;");
+  assert.equal(
+    formatted,
+    "SELECT id, name\nFROM users\nWHERE status = 'from where'\n  AND active = 1\nORDER BY id desc\nLIMIT 10;\n",
+  );
+});
+
+test("column statistics, chart series detection, and JSON parser", () => {
+  const stats = computeColumnStats(
+    [{ price: 10 }, { price: 20 }, { price: 10 }, { price: null }],
+    "price",
+  );
+  assert.equal(stats.total, 4);
+  assert.equal(stats.nonNull, 3);
+  assert.equal(stats.nulls, 1);
+  assert.equal(stats.distinct, 2);
+  assert.equal(stats.min, 10);
+  assert.equal(stats.max, 20);
+  assert.equal(stats.topValues[0]?.label, "10");
+  assert.equal(stats.topValues[0]?.count, 2);
+
+  const chart = detectChartSpec(["month", "orders", "revenue"], [
+    ["Jan", 12, "1200.5"],
+    ["Feb", 18, "1950.0"],
+  ]);
+  assert.deepEqual(chart, { labelCol: 0, numericCols: [1, 2] });
+  assert.equal(detectChartSpec(["a", "b"], [["x", "y"]]), null);
+
+  assert.deepEqual(parseJsonSafe('{"ok":true}'), { ok: true });
+  assert.equal(parseJsonSafe("hello"), null);
 });

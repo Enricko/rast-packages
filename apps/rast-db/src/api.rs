@@ -26,7 +26,7 @@ use subtle::ConstantTimeEq as _;
 use crate::{
     admin::{self, Access, UserInput},
     backup,
-    engine::{self, NewColumnDef, RowsQuery},
+    engine::{self, AlterColumnInput, ColumnFilter, NewColumnDef, RowsQuery},
     host::{HostClient, READ_CHUNK, UPLOAD_CHUNK},
     import::{self, ImportBatch},
     meta,
@@ -143,7 +143,19 @@ fn routes() -> Router<AppState> {
             get(list_tables).post(create_table).delete(drop_table),
         )
         .route(&format!("{c}/tables/truncate"), post(truncate_table))
+        .route(&format!("{c}/tables/rename"), post(rename_table))
+        .route(&format!("{c}/tables/duplicate"), post(duplicate_table))
         .route(&format!("{c}/structure"), get(get_structure))
+        .route(&format!("{c}/ddl"), get(get_ddl))
+        .route(
+            &format!("{c}/columns"),
+            post(add_column).patch(alter_column).delete(drop_column),
+        )
+        .route(
+            &format!("{c}/indexes"),
+            post(create_index).delete(drop_index),
+        )
+        .route(&format!("{c}/foreign-keys"), delete(drop_foreign_key))
         .route(
             &format!("{c}/rows"),
             get(get_rows)
@@ -151,6 +163,7 @@ fn routes() -> Router<AppState> {
                 .patch(update_row)
                 .delete(delete_row),
         )
+        .route(&format!("{c}/rows/delete-batch"), post(delete_rows_batch))
         .route(&format!("{c}/query"), post(run_query))
         .route(&format!("{c}/explain"), post(explain))
         .route(&format!("{c}/schema-map"), get(schema_map))
@@ -806,6 +819,257 @@ async fn get_structure(
     Ok(Json(st).into_response())
 }
 
+async fn get_ddl(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<TableQuery>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    let db = db_or_default(&conn, q.database);
+    let ddl = engine::table_ddl(&state.data_dir, &conn, &db, &q.schema, &q.table)
+        .await
+        .map_err(|e| bad("ddl_failed", e))?;
+    Ok(Json(json!({ "ddl": ddl })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameTableInput {
+    #[serde(default)]
+    database: String,
+    #[serde(default)]
+    schema: String,
+    table: String,
+    new_name: String,
+}
+
+async fn rename_table(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<RenameTableInput>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    writable(&conn)?;
+    let db = db_or_default(&conn, input.database);
+    engine::rename_table(
+        &state.data_dir,
+        &conn,
+        &db,
+        &input.schema,
+        &input.table,
+        &input.new_name,
+    )
+    .await
+    .map_err(|e| bad("rename_table_failed", e))?;
+    state.host.changed(&format!("tables:{id}:{db}")).await;
+    Ok(Json(json!({ "ok": true, "table": input.new_name })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DuplicateTableInput {
+    #[serde(default)]
+    database: String,
+    #[serde(default)]
+    schema: String,
+    table: String,
+    new_name: String,
+    #[serde(default)]
+    copy_data: bool,
+}
+
+async fn duplicate_table(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<DuplicateTableInput>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    writable(&conn)?;
+    let db = db_or_default(&conn, input.database);
+    engine::duplicate_table(
+        &state.data_dir,
+        &conn,
+        &db,
+        &input.schema,
+        &input.table,
+        &input.new_name,
+        input.copy_data,
+    )
+    .await
+    .map_err(|e| bad("duplicate_table_failed", e))?;
+    state.host.changed(&format!("tables:{id}:{db}")).await;
+    Ok(Json(json!({ "ok": true, "table": input.new_name })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddColumnInput {
+    #[serde(default)]
+    database: String,
+    #[serde(default)]
+    schema: String,
+    table: String,
+    column: NewColumnDef,
+}
+
+async fn add_column(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<AddColumnInput>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    writable(&conn)?;
+    let db = db_or_default(&conn, input.database);
+    engine::add_column(
+        &state.data_dir,
+        &conn,
+        &db,
+        &input.schema,
+        &input.table,
+        &input.column,
+    )
+    .await
+    .map_err(|e| bad("add_column_failed", e))?;
+    state.host.changed(&format!("tables:{id}:{db}")).await;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AlterColumnRequest {
+    #[serde(default)]
+    database: String,
+    #[serde(default)]
+    schema: String,
+    table: String,
+    #[serde(flatten)]
+    change: AlterColumnInput,
+}
+
+async fn alter_column(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<AlterColumnRequest>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    writable(&conn)?;
+    let db = db_or_default(&conn, input.database);
+    engine::alter_column(
+        &state.data_dir,
+        &conn,
+        &db,
+        &input.schema,
+        &input.table,
+        &input.change,
+    )
+    .await
+    .map_err(|e| bad("alter_column_failed", e))?;
+    state.host.changed(&format!("tables:{id}:{db}")).await;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct DropColumnQuery {
+    #[serde(default)]
+    database: String,
+    #[serde(default)]
+    schema: String,
+    table: String,
+    column: String,
+}
+
+async fn drop_column(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<DropColumnQuery>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    writable(&conn)?;
+    let db = db_or_default(&conn, q.database);
+    engine::drop_column(&state.data_dir, &conn, &db, &q.schema, &q.table, &q.column)
+        .await
+        .map_err(|e| bad("drop_column_failed", e))?;
+    state.host.changed(&format!("tables:{id}:{db}")).await;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateIndexInput {
+    #[serde(default)]
+    database: String,
+    #[serde(default)]
+    schema: String,
+    table: String,
+    name: String,
+    columns: Vec<String>,
+    #[serde(default)]
+    unique: bool,
+}
+
+async fn create_index(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<CreateIndexInput>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    writable(&conn)?;
+    let db = db_or_default(&conn, input.database);
+    engine::create_index(
+        &conn,
+        &db,
+        &input.schema,
+        &input.table,
+        &input.name,
+        &input.columns,
+        input.unique,
+    )
+    .await
+    .map_err(|e| bad("create_index_failed", e))?;
+    state.host.changed(&format!("tables:{id}:{db}")).await;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct NamedConstraintQuery {
+    #[serde(default)]
+    database: String,
+    #[serde(default)]
+    schema: String,
+    table: String,
+    name: String,
+}
+
+async fn drop_index(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<NamedConstraintQuery>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    writable(&conn)?;
+    let db = db_or_default(&conn, q.database);
+    engine::drop_index(&state.data_dir, &conn, &db, &q.schema, &q.table, &q.name)
+        .await
+        .map_err(|e| bad("drop_index_failed", e))?;
+    state.host.changed(&format!("tables:{id}:{db}")).await;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+async fn drop_foreign_key(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<NamedConstraintQuery>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    writable(&conn)?;
+    let db = db_or_default(&conn, q.database);
+    engine::drop_foreign_key(&state.data_dir, &conn, &db, &q.schema, &q.table, &q.name)
+        .await
+        .map_err(|e| bad("drop_fk_failed", e))?;
+    state.host.changed(&format!("tables:{id}:{db}")).await;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
 // --- Rows -------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -824,6 +1088,7 @@ struct RowsParams {
     #[serde(default)]
     order_dir: String,
     search: Option<String>,
+    filters: Option<String>,
 }
 
 fn default_limit() -> i64 {
@@ -837,6 +1102,11 @@ async fn get_rows(
 ) -> Answer {
     let conn = state.find_conn(&id)?;
     let db = db_or_default(&conn, p.database);
+    let filters: Vec<ColumnFilter> = match p.filters.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|e| bad("bad_filters", format!("Invalid filters: {e}")))?,
+        None => Vec::new(),
+    };
     let page = engine::table_rows(
         &state.data_dir,
         &conn,
@@ -849,6 +1119,7 @@ async fn get_rows(
             order_by: p.order_by,
             order_dir: p.order_dir,
             search: p.search,
+            filters,
         },
     )
     .await
@@ -953,6 +1224,41 @@ async fn delete_row(
         &input.schema,
         &input.table,
         &input.pk,
+    )
+    .await
+    .map_err(|e| bad("delete_failed", e))?;
+    state
+        .host
+        .changed(&format!("rows:{id}:{db}:{}", input.table))
+        .await;
+    Ok(Json(json!({ "ok": true, "rowsAffected": affected })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteRowsBatchInput {
+    #[serde(default)]
+    database: String,
+    #[serde(default)]
+    schema: String,
+    table: String,
+    pks: Vec<BTreeMap<String, Value>>,
+}
+
+async fn delete_rows_batch(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<DeleteRowsBatchInput>,
+) -> Answer {
+    let conn = state.find_conn(&id)?;
+    writable(&conn)?;
+    let db = db_or_default(&conn, input.database);
+    let affected = engine::delete_rows_batch(
+        &state.data_dir,
+        &conn,
+        &db,
+        &input.schema,
+        &input.table,
+        &input.pks,
     )
     .await
     .map_err(|e| bad("delete_failed", e))?;

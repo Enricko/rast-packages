@@ -190,6 +190,32 @@ export interface NewColumn {
   defaultValue: string;
 }
 
+export type FilterOp =
+  | "eq"
+  | "neq"
+  | "gt"
+  | "gte"
+  | "lt"
+  | "lte"
+  | "like"
+  | "not_like"
+  | "is_null"
+  | "not_null";
+
+export interface ColumnFilter {
+  column: string;
+  op: FilterOp;
+  value: string;
+}
+
+export interface AlterColumnInput {
+  oldName: string;
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  defaultValue: string;
+}
+
 /** Every call of the window, on RAST's API client, below `base`. */
 export function dbApi(api: ApiClient, base: string = API) {
   const c = (id: string): string => `${base}/connections/${encodeURIComponent(id)}`;
@@ -222,11 +248,29 @@ export function dbApi(api: ApiClient, base: string = API) {
       api.del<{ ok: boolean }>(`${c(id)}/tables`, { database, schema, table }),
     truncateTable: (id: string, database: string, schema: string, table: string) =>
       api.post<{ ok: boolean }>(`${c(id)}/tables/truncate`, { database, schema, table }),
+    renameTable: (id: string, database: string, schema: string, table: string, newName: string) =>
+      api.post<{ ok: boolean; table: string }>(`${c(id)}/tables/rename`, { database, schema, table, newName }),
+    duplicateTable: (id: string, database: string, schema: string, table: string, newName: string, copyData: boolean) =>
+      api.post<{ ok: boolean; table: string }>(`${c(id)}/tables/duplicate`, { database, schema, table, newName, copyData }),
     structure: (id: string, database: string, schema: string, table: string) =>
       api.get<TableStructure>(`${c(id)}/structure`, { database, schema, table }),
+    ddl: (id: string, database: string, schema: string, table: string) =>
+      api.get<{ ddl: string }>(`${c(id)}/ddl`, { database, schema, table }).then((r) => r.ddl),
+    addColumn: (id: string, database: string, schema: string, table: string, column: NewColumn) =>
+      api.post<{ ok: boolean }>(`${c(id)}/columns`, { database, schema, table, column }),
+    alterColumn: (id: string, database: string, schema: string, table: string, change: AlterColumnInput) =>
+      api.patch<{ ok: boolean }>(`${c(id)}/columns`, { database, schema, table, ...change }),
+    dropColumn: (id: string, database: string, schema: string, table: string, column: string) =>
+      api.del<{ ok: boolean }>(`${c(id)}/columns`, { database, schema, table, column }),
+    createIndex: (id: string, database: string, schema: string, table: string, name: string, columns: string[], unique: boolean) =>
+      api.post<{ ok: boolean }>(`${c(id)}/indexes`, { database, schema, table, name, columns, unique }),
+    dropIndex: (id: string, database: string, schema: string, table: string, name: string) =>
+      api.del<{ ok: boolean }>(`${c(id)}/indexes`, { database, schema, table, name }),
+    dropForeignKey: (id: string, database: string, schema: string, table: string, name: string) =>
+      api.del<{ ok: boolean }>(`${c(id)}/foreign-keys`, { database, schema, table, name }),
     rows: (
       id: string,
-      q: { database: string; schema: string; table: string; limit: number; offset: number; orderBy?: string; orderDir?: string; search?: string },
+      q: { database: string; schema: string; table: string; limit: number; offset: number; orderBy?: string; orderDir?: string; search?: string; filters?: string },
     ) => api.get<RowsPage>(`${c(id)}/rows`, q),
     insertRow: (id: string, database: string, schema: string, table: string, values: Record<string, unknown>) =>
       api.post<{ ok: boolean }>(`${c(id)}/rows`, { database, schema, table, values }),
@@ -240,6 +284,8 @@ export function dbApi(api: ApiClient, base: string = API) {
     ) => api.patch<{ rowsAffected: number }>(`${c(id)}/rows`, { database, schema, table, pk, values }),
     deleteRow: (id: string, database: string, schema: string, table: string, pk: Record<string, unknown>) =>
       api.request<{ rowsAffected: number }>("DELETE", `${c(id)}/rows`, { database, schema, table, pk }),
+    deleteRowsBatch: (id: string, database: string, schema: string, table: string, pks: Array<Record<string, unknown>>) =>
+      api.post<{ rowsAffected: number }>(`${c(id)}/rows/delete-batch`, { database, schema, table, pks }),
     query: (id: string, database: string, sql: string, signal?: AbortSignal) =>
       api.post<ScriptResult>(`${c(id)}/query`, { database, sql }, { signal }),
     explain: (id: string, database: string, sql: string) =>
