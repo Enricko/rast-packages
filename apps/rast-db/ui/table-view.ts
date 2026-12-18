@@ -260,7 +260,7 @@ export function tableView(o: TableViewOptions): TableView {
         "Batch",
       );
   const addButton = h("button", { class: "btn btn-sm", type: "button", disabled: conn.readOnly, onClick: () => void addRow() }, icon("plus"), "Add row");
-  const importButton = h("button", { class: "btn btn-sm btn-ghost", type: "button", disabled: conn.readOnly, onClick: () => o.onImport() }, "Import CSV");
+  const importButton = h("button", { class: "btn btn-sm btn-ghost", type: "button", disabled: conn.readOnly, onClick: () => o.onImport() }, "Import");
   const exportButton = h("button", { class: "btn btn-sm btn-ghost", type: "button" }, "Export");
   exportButton.addEventListener("click", () => {
     const rect = exportButton.getBoundingClientRect();
@@ -440,6 +440,9 @@ export function tableView(o: TableViewOptions): TableView {
       : [
           h("button", { class: "btn btn-sm btn-primary", type: "button", disabled: conn.readOnly, onClick: () => void openAddColumn() }, icon("plus"), "Add column"),
           h("button", { class: "btn btn-sm", type: "button", disabled: conn.readOnly, onClick: () => void openCreateIndex() }, icon("key", 13), "Add index"),
+          ...(conn.engine !== "sqlite"
+            ? [h("button", { class: "btn btn-sm", type: "button", disabled: conn.readOnly, onClick: () => void openCreateForeignKey() }, icon("link", 13), "Add FK")]
+            : []),
           h("button", { class: "btn btn-sm btn-ghost", type: "button", disabled: conn.readOnly, onClick: () => void openRenameTable() }, icon("rename", 14), "Rename"),
           h("button", { class: "btn btn-sm btn-ghost", type: "button", disabled: conn.readOnly, onClick: () => void openDuplicateTable() }, icon("copy", 14), "Duplicate"),
         ]),
@@ -2080,6 +2083,106 @@ export function tableView(o: TableViewOptions): TableView {
     } catch (error) {
       ctx.toast.error(errorText(error));
     }
+  }
+
+  async function openCreateForeignKey(): Promise<void> {
+    if (isView || !(await guard("Add foreign key"))) return;
+    if (conn.engine === "sqlite") {
+      ctx.toast.error("SQLite requires defining foreign keys when creating the table.");
+      return;
+    }
+    if (!structure) await loadStructure();
+    const localCols = structure?.columns.map((c) => c.name) ?? [];
+    if (localCols.length === 0) {
+      ctx.toast.error("This table has no columns.");
+      return;
+    }
+    let map;
+    try {
+      map = await api.schemaMap(conn.id, o.database);
+    } catch (err) {
+      ctx.toast.error(errorText(err));
+      return;
+    }
+    const targetTables = map.tables.filter((t) => t.kind !== "view");
+    if (targetTables.length === 0) {
+      ctx.toast.error("No target tables found.");
+      return;
+    }
+
+    const colSel = h("select", { class: "input" }, ...localCols.map((c) => h("option", { value: c }, c)));
+    const refTableSel = h(
+      "select",
+      { class: "input" },
+      ...targetTables.map((t) =>
+        h("option", { value: `${t.schema}\0${t.name}` }, conn.engine === "postgres" && t.schema && t.schema !== "public" ? `${t.schema}.${t.name}` : t.name),
+      ),
+    );
+    const refColSel = h("select", { class: "input" });
+    const rules = ["NO ACTION", "RESTRICT", "CASCADE", "SET NULL", "SET DEFAULT"];
+    const onDeleteSel = h("select", { class: "input" }, ...rules.map((r) => h("option", { value: r }, r)));
+    const onUpdateSel = h("select", { class: "input" }, ...rules.map((r) => h("option", { value: r }, r)));
+    const nameBox = input({ value: `fk_${tableName}_${localCols[0]}` });
+    const status = h("div", { class: "rdb-test-status bad" });
+
+    const syncRefCols = (): void => {
+      const [rs = "", rt = ""] = refTableSel.value.split("\0");
+      const found = targetTables.find((t) => t.schema === rs && t.name === rt);
+      const cols = found?.columns ?? [];
+      refColSel.replaceChildren(...cols.map((c) => h("option", { value: c.name }, `${c.name}${c.primaryKey ? " (PK)" : ""}`)));
+      const pk = cols.find((c) => c.primaryKey);
+      if (pk) refColSel.value = pk.name;
+    };
+    colSel.addEventListener("change", () => {
+      nameBox.value = `fk_${tableName}_${colSel.value}`;
+    });
+    refTableSel.addEventListener("change", syncRefCols);
+    syncRefCols();
+
+    modal({
+      title: `Add foreign key on ${tableName}`,
+      within: ctx.root,
+      body: h(
+        "div",
+        { class: "rdb-form" },
+        field("Constraint name", nameBox),
+        h("div", { class: "rdb-form-grid" }, field("Column", colSel), field("References table", refTableSel), field("References column", refColSel)),
+        h("div", { class: "rdb-form-grid" }, field("ON DELETE", onDeleteSel), field("ON UPDATE", onUpdateSel)),
+        status,
+      ),
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: (close) => close() },
+        {
+          label: "Create foreign key",
+          variant: "primary",
+          keepOpen: true,
+          onClick: async (close) => {
+            const fkName = nameBox.value.trim();
+            const [refSchema = "", refTable = ""] = refTableSel.value.split("\0");
+            if (!fkName || !colSel.value || !refTable || !refColSel.value) {
+              status.textContent = "Fill in constraint name, column, and referenced table/column.";
+              return;
+            }
+            try {
+              await api.createForeignKey(conn.id, o.database, o.schema, tableName, {
+                name: fkName,
+                column: colSel.value,
+                refSchema,
+                refTable,
+                refColumn: refColSel.value,
+                onDelete: onDeleteSel.value,
+                onUpdate: onUpdateSel.value,
+              });
+              close();
+              ctx.toast.success(`Created foreign key ${fkName}`);
+              await refreshAll();
+            } catch (error) {
+              status.textContent = errorText(error);
+            }
+          },
+        },
+      ],
+    });
   }
 
   async function dropForeignKey(name: string): Promise<void> {

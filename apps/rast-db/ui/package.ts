@@ -4,7 +4,13 @@
 import type { AppContext } from "../../core/app";
 import "./db.css";
 import { mountDb } from "./index";
+import { mountWebAppDbTab, type WebAppTabCtx } from "./web-app-tab";
 
 export default {
   mount: (ctx: AppContext) => mountDb(ctx),
+  webAppTabs: {
+    database: {
+      mount: (ctx: WebAppTabCtx) => mountWebAppDbTab(ctx),
+    },
+  },
 };

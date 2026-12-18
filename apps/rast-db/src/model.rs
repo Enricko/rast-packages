@@ -571,11 +571,28 @@ pub struct QueryHistoryEntry {
     pub user: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedDbGrant {
+    pub id: String,
+    pub connection_id: String,
+    pub database: String,
+    /// RAST account username granted access.
+    pub username: String,
+    /// `"read"` or `"write"`.
+    pub access: String,
+    #[serde(default)]
+    pub granted_by: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StoreData {
     pub connections: Vec<Connection>,
     pub history: Vec<QueryHistoryEntry>,
+    pub shared_grants: Vec<SharedDbGrant>,
 }
 
 pub fn store_path(data_dir: &Path) -> PathBuf {

@@ -2799,6 +2799,259 @@ pub async fn drop_foreign_key(
     Ok(())
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateForeignKeyInput {
+    pub name: String,
+    pub column: String,
+    #[serde(default)]
+    pub ref_schema: String,
+    pub ref_table: String,
+    pub ref_column: String,
+    #[serde(default)]
+    pub on_delete: String,
+    #[serde(default)]
+    pub on_update: String,
+}
+
+fn fk_action(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "" | "NO ACTION" => Ok("NO ACTION"),
+        "RESTRICT" => Ok("RESTRICT"),
+        "CASCADE" => Ok("CASCADE"),
+        "SET NULL" => Ok("SET NULL"),
+        "SET DEFAULT" => Ok("SET DEFAULT"),
+        other => Err(format!("Unsupported foreign key rule: {other}")),
+    }
+}
+
+pub async fn create_foreign_key(
+    conn: &Connection,
+    database: &str,
+    schema: &str,
+    table: &str,
+    input: &CreateForeignKeyInput,
+) -> Result<(), String> {
+    let table = validate_ident(table, "table")?;
+    let name = validate_ident(&input.name, "foreign key")?;
+    let col = validate_ident(&input.column, "column")?;
+    let ref_table = validate_ident(&input.ref_table, "referenced table")?;
+    let ref_col = validate_ident(&input.ref_column, "referenced column")?;
+    let on_delete = fk_action(&input.on_delete)?;
+    let on_update = fk_action(&input.on_update)?;
+
+    match conn.engine {
+        Engine::Postgres => {
+            let sch = if schema.trim().is_empty() {
+                "public".to_string()
+            } else {
+                validate_ident(schema, "schema")?
+            };
+            let ref_sch = if input.ref_schema.trim().is_empty() {
+                sch.clone()
+            } else {
+                validate_ident(&input.ref_schema, "referenced schema")?
+            };
+            let pool = pg_pool(conn, Some(database)).await?;
+            let sql = format!(
+                "ALTER TABLE {}.{} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}.{} ({}) ON DELETE {on_delete} ON UPDATE {on_update}",
+                quote_pg(&sch),
+                quote_pg(&table),
+                quote_pg(&name),
+                quote_pg(&col),
+                quote_pg(&ref_sch),
+                quote_pg(&ref_table),
+                quote_pg(&ref_col),
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Engine::Mysql => {
+            let db = validate_ident(database, "database")?;
+            let pool = mysql_pool(conn, Some(&db)).await?;
+            let sql = format!(
+                "ALTER TABLE {}.{} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}.{} ({}) ON DELETE {on_delete} ON UPDATE {on_update}",
+                quote_mysql(&db),
+                quote_mysql(&table),
+                quote_mysql(&name),
+                quote_mysql(&col),
+                quote_mysql(&db),
+                quote_mysql(&ref_table),
+                quote_mysql(&ref_col),
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Engine::Sqlite => {
+            return Err("SQLite does not support ALTER TABLE ADD CONSTRAINT FOREIGN KEY; recreate the table in SQL.".into());
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbSession {
+    pub pid: i64,
+    pub user: String,
+    pub database: String,
+    pub client: String,
+    pub state: String,
+    pub wait_event: String,
+    pub duration_secs: i64,
+    pub query: String,
+    pub is_self: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionsResponse {
+    pub supported: bool,
+    pub note: String,
+    pub items: Vec<DbSession>,
+}
+
+pub async fn list_sessions(conn: &Connection) -> Result<SessionsResponse, String> {
+    match conn.engine {
+        Engine::Postgres => {
+            let pool = pg_pool(conn, None).await?;
+            let rows = sqlx::query(
+                "SELECT pid::bigint, \
+                        COALESCE(usename::text, ''), \
+                        COALESCE(datname::text, ''), \
+                        COALESCE(host(client_addr), 'local'), \
+                        COALESCE(state::text, ''), \
+                        COALESCE(wait_event::text, ''), \
+                        COALESCE(EXTRACT(EPOCH FROM (now() - COALESCE(query_start, xact_start, backend_start)))::bigint, 0), \
+                        COALESCE(query::text, ''), \
+                        (pid = pg_backend_pid()) \
+                 FROM pg_stat_activity \
+                 WHERE backend_type = 'client backend' \
+                 ORDER BY (state = 'active') DESC, query_start ASC NULLS LAST \
+                 LIMIT 200",
+            )
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            let items = rows
+                .into_iter()
+                .map(|r| DbSession {
+                    pid: r.get(0),
+                    user: r.get(1),
+                    database: r.get(2),
+                    client: r.get(3),
+                    state: r.get(4),
+                    wait_event: r.get(5),
+                    duration_secs: r.get::<i64, _>(6).max(0),
+                    query: r.get(7),
+                    is_self: r.get(8),
+                })
+                .collect();
+            Ok(SessionsResponse {
+                supported: true,
+                note: String::new(),
+                items,
+            })
+        }
+        Engine::Mysql => {
+            let pool = mysql_pool(conn, None).await?;
+            let rows = sqlx::query(
+                "SELECT CAST(ID AS SIGNED), \
+                        COALESCE(USER, ''), \
+                        COALESCE(DB, ''), \
+                        COALESCE(HOST, ''), \
+                        COALESCE(COMMAND, ''), \
+                        COALESCE(STATE, ''), \
+                        CAST(COALESCE(TIME, 0) AS SIGNED), \
+                        COALESCE(INFO, ''), \
+                        (ID = CONNECTION_ID()) \
+                 FROM information_schema.PROCESSLIST \
+                 ORDER BY (COMMAND <> 'Sleep') DESC, TIME DESC \
+                 LIMIT 200",
+            )
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            let items = rows
+                .into_iter()
+                .map(|r| {
+                    let cmd: String = r.get(4);
+                    let st: String = r.get(5);
+                    let state = if cmd.eq_ignore_ascii_case("Sleep") {
+                        "idle".to_string()
+                    } else if !st.is_empty() {
+                        st
+                    } else {
+                        cmd.to_lowercase()
+                    };
+                    DbSession {
+                        pid: r.get(0),
+                        user: r.get(1),
+                        database: r.get(2),
+                        client: r.get(3),
+                        state,
+                        wait_event: String::new(),
+                        duration_secs: r.get::<i64, _>(6).max(0),
+                        query: r.get(7),
+                        is_self: r.get::<i64, _>(8) != 0,
+                    }
+                })
+                .collect();
+            Ok(SessionsResponse {
+                supported: true,
+                note: String::new(),
+                items,
+            })
+        }
+        Engine::Sqlite => Ok(SessionsResponse {
+            supported: false,
+            note: "SQLite is an embedded file database without server sessions.".into(),
+            items: Vec::new(),
+        }),
+    }
+}
+
+pub async fn kill_session(conn: &Connection, pid: i64, terminate: bool) -> Result<bool, String> {
+    if pid <= 0 {
+        return Err("Invalid session PID".into());
+    }
+    match conn.engine {
+        Engine::Postgres => {
+            let pool = pg_pool(conn, None).await?;
+            let pid32 = i32::try_from(pid).map_err(|_| "PID out of range".to_string())?;
+            let sql = if terminate {
+                "SELECT pg_terminate_backend($1)"
+            } else {
+                "SELECT pg_cancel_backend($1)"
+            };
+            let ok: Option<bool> = sqlx::query_scalar(sql)
+                .bind(pid32)
+                .fetch_one(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(ok.unwrap_or(false))
+        }
+        Engine::Mysql => {
+            let pool = mysql_pool(conn, None).await?;
+            let sql = if terminate {
+                format!("KILL {pid}")
+            } else {
+                format!("KILL QUERY {pid}")
+            };
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+        Engine::Sqlite => Err("SQLite does not support server session termination.".into()),
+    }
+}
+
 fn csv_escape(s: &str) -> String {
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))

@@ -18,23 +18,28 @@ import type { AppContext, AppInstance } from "../../core/app";
 import { h } from "../../core/dom";
 import { formatBytes, formatCount, formatDateTime } from "../../core/format";
 import { confirmDialog, contextMenu, modal, promptDialog, type ContextMenuItem } from "../../core/ui";
-import { API, dbApi, MINE, type ColumnFilter, type Connection, type DatabaseInfo, type DbApi, type HistoryEntry, type NewColumn, type TableInfo, type TableStructure } from "./api";
+import { API, dbApi, MINE, SHARED, type ColumnFilter, type Connection, type DatabaseInfo, type DbApi, type HistoryEntry, type MyPostgresStatus, type NewColumn, type SharedDbGrant, type TableInfo, type TableStructure } from "./api";
 import { backupsView } from "./backups-view";
 import { chevron, downloadUrl, ENGINES, engineBadge, errorText, field, icon as iconEl, input, kindDot } from "./common";
 import { connectionDialog } from "./connection-form";
 import { erdView } from "./erd-view";
-import { importCsv } from "./import-dialog";
+import { importData } from "./import-dialog";
 import { jumpMatches, type JumpEntry } from "./jump";
+import { emptyBuilderState } from "./query-builder";
+import { queryBuilderView } from "./query-builder-view";
+import { schemaDiffView } from "./schema-diff-view";
+import { sessionsView } from "./sessions-view";
 import { forgetMaps, sqlEditor, type SqlEditor } from "./sql-editor";
 import { generateDeleteSql, generateInsertSql, generateSelectSql, generateUpdateSql, tableRef } from "./table-sql";
 import { tableView, type TableSubTab, type TableView } from "./table-view";
 import { usersView } from "./users-view";
 import { loadSavedQueries, persistSavedQueries, type SavedQuery } from "./workbench-utils";
+import type { DbDeepLink } from "./web-app-tab";
 
-type PlaceId = "mine" | "server";
-type TabKind = "sql" | "table" | "erd" | "server" | "database" | "users" | "backups" | "history";
+type PlaceId = "mine" | "shared" | "server";
+type TabKind = "sql" | "builder" | "table" | "erd" | "server" | "database" | "users" | "sessions" | "diff" | "backups" | "history";
 
-const PLACE_LABEL: Record<PlaceId, string> = { mine: "My databases", server: "This server" };
+const PLACE_LABEL: Record<PlaceId, string> = { mine: "My databases", shared: "Shared with me", server: "This server" };
 
 /** What a tab is about: kept with the window. */
 interface TabSpec {
@@ -76,6 +81,7 @@ interface SavedState {
   place?: PlaceId;
   tree?: boolean;
   recent?: Recent[];
+  split?: { secondary: number; ratio: number };
 }
 
 /** The account's own MySQL server (RAST's MySQL app), as RAST tells it. */
@@ -102,13 +108,14 @@ const MAX_TREE_TABLES = 400;
 const MAX_RECENT = 10;
 /** Databases "Go to a table" reads the tables of, per part. */
 const MAX_JUMP_DATABASES = 40;
+const UI_VERSION = "0.5.0";
 
 export function mountDb(ctx: AppContext): AppInstance {
   let disposed = false;
   const places = new Map<PlaceId, Place>();
   const makePlace = (id: PlaceId): Place => ({
     id,
-    api: dbApi(ctx.api, id === "mine" ? MINE : API),
+    api: dbApi(ctx.api, id === "mine" ? MINE : id === "shared" ? SHARED : API),
     connections: [],
     dbs: new Map(),
     tables: new Map(),
@@ -117,13 +124,16 @@ export function mountDb(ctx: AppContext): AppInstance {
     message: "",
   });
   places.set("mine", makePlace("mine"));
+  places.set("shared", makePlace("shared"));
   let admin = false;
   let current: PlaceId = "mine";
   let myMysql: MyMysql | null = null;
+  let myPostgres: MyPostgresStatus | null = null;
   const open = new Set<string>();
   const tabs: Tab[] = [];
   let recent: Recent[] = [];
   let active = "";
+  let split: { secondary: string; ratio: number; focus: "primary" | "secondary" } | null = null;
   let filter = "";
   let tabSeq = 0;
   let loaded = false;
@@ -177,11 +187,13 @@ export function mountDb(ctx: AppContext): AppInstance {
   const splitter = h("div", { class: "rdb-splitter", role: "separator", ariaLabel: "Resize the tree" });
   const tabBar = h("div", { class: "rdb-tabs", role: "tablist" });
   const addTabBtn = h("button", { class: "rdb-tab-add", type: "button", title: "New SQL editor (Ctrl+])", ariaLabel: "New SQL editor", onClick: () => newEditor() }, iconEl("plus", 14));
-  const tabRow = h("div", { class: "rdb-tab-row" }, tabBar, addTabBtn);
+  const splitTabBtn = h("button", { class: "rdb-tab-add rdb-tab-split", type: "button", title: "Toggle split view (Ctrl+\\)", ariaLabel: "Toggle split view", onClick: () => toggleSplit() }, iconEl("pane", 14));
+  const tabRow = h("div", { class: "rdb-tab-row" }, tabBar, addTabBtn, splitTabBtn);
   const body = h("div", { class: "rdb-body" });
   const main = h("section", { class: "rdb-main" }, tabRow, body);
   const railExplorer = h("button", { class: "rdb-rail-btn is-on", type: "button", title: "Explorer (Ctrl+B)", ariaLabel: "Toggle Explorer", onClick: () => showTree(!treeShown) }, iconEl("layers", 17));
   const railSql = h("button", { class: "rdb-rail-btn", type: "button", title: "New SQL editor (Ctrl+])", ariaLabel: "New SQL editor", onClick: () => newEditor() }, iconEl("terminal", 17));
+  const railBuilder = h("button", { class: "rdb-rail-btn", type: "button", title: "Visual Query Builder", ariaLabel: "Visual Query Builder", onClick: () => newQueryBuilder() }, iconEl("filter", 17));
   const railSearch = h(
     "button",
     {
@@ -198,12 +210,57 @@ export function mountDb(ctx: AppContext): AppInstance {
     iconEl("search", 17),
   );
   const railHistory = h("button", { class: "rdb-rail-btn", type: "button", title: "SQL history", ariaLabel: "SQL history", onClick: () => openTab({ place: current, kind: "history" }) }, iconEl("clock", 17));
+  const railDiff = h("button", { class: "rdb-rail-btn", type: "button", title: "Schema Diff & Migration", ariaLabel: "Schema Diff", onClick: () => openSchemaDiff() }, iconEl("properties", 17));
   const railBackups = h("button", { class: "rdb-rail-btn", type: "button", title: "Backups", ariaLabel: "Backups", onClick: () => openTab({ place: current, kind: "backups" }) }, iconEl("backup", 17));
   const railAddConn = h("button", { class: "rdb-rail-btn", type: "button", title: "New connection", ariaLabel: "New connection", onClick: () => newConnection(current) }, iconEl("plus", 17));
-  const rail = h("nav", { class: "rdb-rail", ariaLabel: "Workbench navigation" }, railExplorer, railSql, railSearch, railHistory, railBackups, h("span", { class: "rdb-grow" }), railAddConn);
+  const rail = h("nav", { class: "rdb-rail", ariaLabel: "Workbench navigation" }, railExplorer, railSql, railBuilder, railSearch, railDiff, railHistory, railBackups, h("span", { class: "rdb-grow" }), railAddConn);
   const frame = h("div", { class: "rdb-frame tree-shown" }, rail, side, splitter, main);
+  const statusContext = h("span", { class: "rdb-statusbar-ctx" }, PLACE_LABEL[current]);
+  const statusSplit = h("span", { class: "rdb-tag rdb-statusbar-split", hidden: true }, "Split view");
+  const versionTag = h(
+    "span",
+    { class: "rdb-version-tag", title: `RAST DB Studio v${UI_VERSION}` },
+    h("span", { class: "rdb-version-dot", ariaHidden: true }),
+    `v${UI_VERSION}`,
+  );
+  const statusBar = h("footer", { class: "rdb-statusbar", ariaLabel: "Workbench status" }, statusContext, statusSplit, h("span", { class: "rdb-grow" }), versionTag);
   railExplorer.setAttribute("aria-pressed", "true");
-  ctx.root.append(bar, frame);
+  ctx.root.append(bar, frame, statusBar);
+
+  function updateStatusBar(): void {
+    const t = tabs.find((x) => x.key === active);
+    if (t) {
+      const c = conn(t.place, t.connId);
+      const parts = [PLACE_LABEL[t.place]];
+      if (c) parts.push(c.name);
+      if (t.database && c?.engine !== "sqlite") parts.push(t.database);
+      if (t.table) parts.push(t.table);
+      statusContext.textContent = parts.join(" · ");
+    } else {
+      statusContext.textContent = `${PLACE_LABEL[current]} · Home`;
+    }
+    statusSplit.hidden = !split;
+  }
+
+  function checkServerVersion(p: PlaceId): void {
+    void at(p)
+      .api.version()
+      .then((serverVer) => {
+        if (disposed || !serverVer) return;
+        const mismatch = serverVer !== UI_VERSION;
+        versionTag.classList.toggle("is-mismatch", mismatch);
+        versionTag.replaceChildren(
+          h("span", { class: "rdb-version-dot", ariaHidden: true }),
+          mismatch ? `UI v${UI_VERSION} · Server v${serverVer}` : `v${UI_VERSION}`,
+        );
+        versionTag.title = mismatch
+          ? `UI v${UI_VERSION} differs from backend v${serverVer} — reload window to sync`
+          : `RAST DB Studio v${UI_VERSION} (UI & server in sync)`;
+      })
+      .catch(() => {
+        // Older backend without /version keeps showing UI version.
+      });
+  }
 
   function addSavedQuery(name: string, sql: string, connId: string, database: string): void {
     const item: SavedQuery = {
@@ -327,6 +384,14 @@ export function mountDb(ctx: AppContext): AppInstance {
     } else if (mod && (event.key === "b" || event.key === "B") && !(event.target instanceof HTMLTextAreaElement)) {
       event.preventDefault();
       showTree(!treeShown);
+    } else if (mod && event.key === "\\") {
+      event.preventDefault();
+      toggleSplit();
+    } else if (mod && split && (event.key === "1" || event.key === "2")) {
+      event.preventDefault();
+      split.focus = event.key === "1" ? "primary" : "secondary";
+      renderBody();
+      renderTabs();
     }
   });
 
@@ -359,7 +424,12 @@ export function mountDb(ctx: AppContext): AppInstance {
 
   // --- Parts
   function renderPlaces(): void {
-    const ids: PlaceId[] = admin ? ["mine", "server"] : ["mine"];
+    const hasShared = (places.get("shared")?.connections.length ?? 0) > 0;
+    const ids: PlaceId[] = [
+      "mine",
+      ...(hasShared ? (["shared"] as PlaceId[]) : []),
+      ...(admin ? (["server"] as PlaceId[]) : []),
+    ];
     placeSwitch.hidden = ids.length < 2;
     placeSwitch.replaceChildren(...ids.map((id) => {
       const on = id === current;
@@ -504,6 +574,138 @@ export function mountDb(ctx: AppContext): AppInstance {
       ctx.toast.error(errorText(error));
       if (button) button.disabled = false;
     }
+  }
+
+  async function readMyPostgres(): Promise<void> {
+    try {
+      myPostgres = await at("mine").api.myPostgresStatus();
+    } catch {
+      myPostgres = null;
+    }
+  }
+
+  async function startMyPostgres(button: HTMLButtonElement | null): Promise<void> {
+    if (button) {
+      button.disabled = true;
+      button.textContent = "Starting…";
+    }
+    try {
+      await at("mine").api.startMyPostgres();
+      await readMyPostgres();
+      await localServers("mine", true);
+      ctx.toast.success("My PostgreSQL started");
+      showHome();
+    } catch (error) {
+      ctx.toast.error(errorText(error));
+      if (button) {
+        button.disabled = false;
+        button.textContent = "Start";
+      }
+    }
+  }
+
+  async function stopMyPostgres(): Promise<void> {
+    try {
+      await at("mine").api.stopMyPostgres();
+      await readMyPostgres();
+      ctx.toast.success("My PostgreSQL stopped");
+      if (!active && current === "mine") showHome();
+    } catch (error) {
+      ctx.toast.error(errorText(error));
+    }
+  }
+
+  function openShareDialog(c: Connection, db: string): void {
+    const userInput = input({ placeholder: "RAST username (e.g. alice)" });
+    const accessPick = h(
+      "select",
+      { class: "input" },
+      h("option", { value: "read" }, "Read-only (browse & SELECT)"),
+      h("option", { value: "write" }, "Read & Write (edit rows & run writes)"),
+    );
+    const listEl = h("div", { class: "rdb-rows" }, h("div", { class: "rdb-muted" }, "Loading grants…"));
+    const statusEl = h("div", { class: "rdb-test-status" });
+
+    const loadGrants = async (): Promise<void> => {
+      try {
+        const all: SharedDbGrant[] = await at("server").api.shares();
+        const mine = all.filter((g) => g.connectionId === c.id && g.database === db);
+        if (mine.length === 0) {
+          listEl.replaceChildren(h("div", { class: "rdb-muted" }, "Not shared with any account yet."));
+          return;
+        }
+        listEl.replaceChildren(
+          ...mine.map((g) =>
+            row({
+              icon: "user",
+              name: g.username,
+              detail: `${g.access === "write" ? "Read & Write" : "Read-only"} · shared by ${g.grantedBy || "admin"}`,
+              end: h(
+                "button",
+                {
+                  class: "btn btn-sm btn-ghost rdb-bad",
+                  type: "button",
+                  onClick: async () => {
+                    try {
+                      await at("server").api.deleteShare(g.id);
+                      ctx.toast.success(`Revoked ${g.username}'s access to ${db}`);
+                      void loadGrants();
+                    } catch (err) {
+                      ctx.toast.error(errorText(err));
+                    }
+                  },
+                },
+                "Revoke",
+              ),
+            }),
+          ),
+        );
+      } catch (err) {
+        listEl.replaceChildren(h("pre", { class: "rdb-error-box" }, errorText(err)));
+      }
+    };
+
+    modal({
+      title: `Share ${db} (${c.name})`,
+      within: ctx.root,
+      body: h(
+        "div",
+        { class: "rdb-form" },
+        h("p", { class: "rdb-muted" }, "Grant a non-admin RAST account isolated access to this database under their “Shared with me” tab."),
+        h("div", { class: "rdb-form-grid" }, field("RAST username", userInput), field("Access", accessPick)),
+        statusEl,
+        h("h4", {}, "Current access"),
+        listEl,
+      ),
+      actions: [
+        { label: "Close", variant: "ghost", onClick: (close) => close() },
+        {
+          label: "Grant access",
+          variant: "primary",
+          keepOpen: true,
+          onClick: async () => {
+            const u = userInput.value.trim();
+            if (!u) {
+              statusEl.className = "rdb-test-status bad";
+              statusEl.textContent = "Enter a RAST username";
+              return;
+            }
+            try {
+              await at("server").api.createShare(c.id, db, u, accessPick.value as "read" | "write");
+              userInput.value = "";
+              statusEl.className = "rdb-test-status";
+              statusEl.textContent = `Shared ${db} with ${u}`;
+              void loadGrants();
+              void bootShared();
+            } catch (err) {
+              statusEl.className = "rdb-test-status bad";
+              statusEl.textContent = errorText(err);
+            }
+          },
+        },
+      ],
+    });
+    void loadGrants();
   }
 
   // --- Live changes
@@ -977,7 +1179,9 @@ export function mountDb(ctx: AppContext): AppInstance {
       { label: "New SQL editor", icon: "terminal", onClick: () => newEditor(p, c.id, c.engine === "sqlite" ? "main" : c.database) },
       ...(sql ? [{ label: "Databases", icon: "database", onClick: () => openTab({ place: p, kind: "server", connId: c.id }) }] : [{ label: "Tables", icon: "grid", onClick: () => openTab({ place: p, kind: "database", connId: c.id, database: "main" }) }, { label: "ER diagram", icon: "network", onClick: () => openTab({ place: p, kind: "erd", connId: c.id, database: "main" }) }]),
       ...(sql ? [{ label: "Users", icon: "users", onClick: () => openTab({ place: p, kind: "users", connId: c.id }) }] : []),
-      { label: "Back up", icon: "backup", onClick: () => backUpFrom(p, c.id, c.engine === "sqlite" ? "main" : c.database) },
+      ...(sql ? [{ label: "Active sessions", icon: "activity", onClick: () => openTab({ place: p, kind: "sessions", connId: c.id }) }] : []),
+      ...(p === "mine" && c.id === "my-postgres" ? [{ label: "Stop My PostgreSQL", icon: "stop", onClick: () => void stopMyPostgres() }] : []),
+      ...(p === "shared" ? [] : [{ label: "Back up", icon: "backup", onClick: () => backUpFrom(p, c.id, c.engine === "sqlite" ? "main" : c.database) }]),
       "separator",
       ...(sql ? [{ label: "New database…", icon: "plus", disabled: c.readOnly, onClick: () => void newDatabase(p, c) }] : []),
       { label: "Refresh", icon: "refresh", onClick: () => void refreshConnection(p, c.id) },
@@ -993,9 +1197,12 @@ export function mountDb(ctx: AppContext): AppInstance {
     return [
       { label: "Tables", icon: "grid", onClick: () => openTab({ place: p, kind: "database", connId: c.id, database: db }) },
       { label: "New SQL editor", icon: "terminal", onClick: () => newEditor(p, c.id, db) },
+      { label: "Visual Query Builder", icon: "filter", onClick: () => newQueryBuilder(p, c.id, db) },
       { label: "ER diagram", icon: "network", onClick: () => openTab({ place: p, kind: "erd", connId: c.id, database: db }) },
+      { label: "Compare schema (Diff)…", icon: "properties", onClick: () => openSchemaDiff(p, c.id, db) },
+      ...(p === "server" && admin ? [{ label: "Share with account…", icon: "share", onClick: () => openShareDialog(c, db) }] : []),
       { label: "New table…", icon: "plus", disabled: c.readOnly, onClick: () => newTable(p, c, db) },
-      { label: "Import CSV as a table…", icon: "upload", disabled: c.readOnly, onClick: () => void importInto(p, c, db, defaultSchema(c), "") },
+      { label: "Import CSV / JSON / SQL…", icon: "upload", disabled: c.readOnly, onClick: () => void importInto(p, c, db, defaultSchema(c), "") },
       { label: "Back up", icon: "backup", onClick: () => backUpFrom(p, c.id, db) },
       { label: "Refresh", icon: "refresh", onClick: () => void refreshTables(p, c.id, db) },
       "separator",
@@ -1061,9 +1268,11 @@ export function mountDb(ctx: AppContext): AppInstance {
     const ref = tableRef(c.engine, t.schema, t.name);
     return [
       { label: "View data", icon: "grid", onClick: () => openTable(p, c.id, db, t, { tab: "data" }) },
+      { label: "Open in split pane", icon: "pane", onClick: () => openTable(p, c.id, db, t, { tab: "data", inSplit: true }) },
       { label: "Edit structure", icon: "properties", onClick: () => openTable(p, c.id, db, t, { tab: "structure" }) },
       { label: "View DDL", icon: "logs", onClick: () => openTable(p, c.id, db, t, { tab: "ddl" }) },
       "separator",
+      { label: "Build query from table…", icon: "filter", onClick: () => newQueryBuilder(p, c.id, db, { schema: t.schema, table: t.name }) },
       { label: "Generate SELECT", icon: "terminal", onClick: () => void generateTableSql(p, c, db, t, "select") },
       ...(!isView
         ? [
@@ -1080,7 +1289,7 @@ export function mountDb(ctx: AppContext): AppInstance {
             { label: "Rename table…", icon: "rename", disabled: c.readOnly, onClick: () => openTable(p, c.id, db, t)?.tableView?.openRenameTable() },
             { label: "Duplicate table…", icon: "copy", disabled: c.readOnly, onClick: () => openTable(p, c.id, db, t)?.tableView?.openDuplicateTable() },
             "separator" as const,
-            { label: "Import CSV…", icon: "upload", disabled: c.readOnly, onClick: () => void importInto(p, c, db, t.schema, t.name) },
+            { label: "Import CSV / JSON…", icon: "upload", disabled: c.readOnly, onClick: () => void importInto(p, c, db, t.schema, t.name) },
           ]
         : []),
       { label: "Export CSV", icon: "download", onClick: () => downloadUrl(api.exportUrl(c.id, db, t.schema, t.name, "csv")) },
@@ -1298,7 +1507,7 @@ export function mountDb(ctx: AppContext): AppInstance {
   }
 
   async function importInto(p: PlaceId, c: Connection, db: string, schema: string, table: string): Promise<void> {
-    await importCsv({
+    await importData({
       ctx,
       api: at(p).api,
       conn: c,
@@ -1307,7 +1516,9 @@ export function mountDb(ctx: AppContext): AppInstance {
       table,
       onDone: (target) => {
         void refreshTables(p, c.id, db);
-        openTab({ place: p, kind: "table", connId: c.id, database: db, schema: c.engine === "mysql" ? db : schema || defaultSchema(c), table: target, tableKind: "table" });
+        if (target) {
+          openTab({ place: p, kind: "table", connId: c.id, database: db, schema: c.engine === "mysql" ? db : schema || defaultSchema(c), table: target, tableKind: "table" });
+        }
       },
     });
   }
@@ -1319,7 +1530,7 @@ export function mountDb(ctx: AppContext): AppInstance {
     t.backUp?.();
   }
 
-  function newEditor(p?: PlaceId, connId?: string, database?: string, text = ""): void {
+  function newEditor(p?: PlaceId, connId?: string, database?: string, text = "", inSplit = false): void {
     const where = spot();
     const placeId = p ?? where.place;
     const id = connId ?? (placeId === where.place ? where.connId : at(placeId).connections[0]?.id ?? "");
@@ -1328,7 +1539,32 @@ export function mountDb(ctx: AppContext): AppInstance {
       ctx.toast.info("Add a connection first");
       return;
     }
-    openTab({ place: placeId, kind: "sql", connId: id, database: database ?? (connId ? c.database : where.database) ?? "", text }, true);
+    openTab({ place: placeId, kind: "sql", connId: id, database: database ?? (connId ? c.database : where.database) ?? "", text }, true, undefined, inSplit);
+  }
+
+  function newQueryBuilder(p?: PlaceId, connId?: string, database?: string, baseTable?: { schema: string; table: string }): void {
+    const where = spot();
+    const placeId = p ?? where.place;
+    const id = connId ?? (placeId === where.place ? where.connId : at(placeId).connections[0]?.id ?? "");
+    const c = conn(placeId, id);
+    if (!c) {
+      ctx.toast.info("Add a connection first");
+      return;
+    }
+    const db = database ?? (connId ? c.database : where.database) ?? (c.engine === "sqlite" ? "main" : "");
+    const initial = JSON.stringify(emptyBuilderState(baseTable));
+    openTab({ place: placeId, kind: "builder", connId: id, database: db, text: initial }, true);
+  }
+
+  function openSchemaDiff(p?: PlaceId, connId?: string, database?: string): void {
+    const where = spot();
+    const placeId = p ?? where.place;
+    openTab({
+      place: placeId,
+      kind: "diff",
+      connId: connId ?? (placeId === where.place ? where.connId : ""),
+      database: database ?? (placeId === where.place ? where.database : ""),
+    });
   }
 
   function openTable(
@@ -1336,16 +1572,17 @@ export function mountDb(ctx: AppContext): AppInstance {
     connId: string,
     database: string,
     t: { schema: string; name: string; kind: string },
-    opts?: { tab?: TableSubTab; filters?: ColumnFilter[] },
+    opts?: { tab?: TableSubTab; filters?: ColumnFilter[]; inSplit?: boolean },
   ): Tab {
     const existing = tabs.find((x) => same(x, { place: p, kind: "table", connId, database, schema: t.schema, table: t.name }));
     if (existing) {
-      activate(existing.key);
+      if (opts?.inSplit) openInSplit(existing.key);
+      else activate(existing.key);
       if (opts?.tab) existing.tableView?.showTab(opts.tab);
       if (opts?.filters) for (const f of opts.filters) existing.tableView?.applyFilter(f);
       return existing;
     }
-    const tab = openTab({ place: p, kind: "table", connId, database, schema: t.schema, table: t.name, tableKind: t.kind }, false, opts);
+    const tab = openTab({ place: p, kind: "table", connId, database, schema: t.schema, table: t.name, tableKind: t.kind }, false, opts, opts?.inSplit);
     return tab;
   }
 
@@ -1362,17 +1599,20 @@ export function mountDb(ctx: AppContext): AppInstance {
     const c = conn(t.place, t.connId);
     switch (t.kind) {
       case "sql": return `SQL · ${c?.name ?? ""}${t.database && c?.engine !== "sqlite" ? ` · ${t.database}` : ""}`;
+      case "builder": return `Query Builder · ${t.database || c?.name || ""}`;
       case "table": return t.table;
       case "erd": return `Diagram · ${t.database}`;
       case "server": return c?.name ?? "Connection";
       case "database": return c?.engine === "sqlite" ? c.name : t.database;
       case "users": return `Users · ${c?.name ?? ""}`;
+      case "sessions": return `Sessions · ${c?.name ?? ""}`;
+      case "diff": return "Schema Diff";
       case "backups": return "Backups";
       case "history": return "SQL history";
     }
   }
 
-  const tabIcon: Record<TabKind, string> = { sql: "terminal", table: "grid", erd: "network", server: "database", database: "database", users: "users", backups: "backup", history: "clock" };
+  const tabIcon: Record<TabKind, string> = { sql: "terminal", builder: "filter", table: "grid", erd: "network", server: "database", database: "database", users: "users", sessions: "activity", diff: "properties", backups: "backup", history: "clock" };
 
   const same = (a: TabSpec, b: Partial<TabSpec>): boolean =>
     a.place === b.place && a.kind === b.kind && a.connId === (b.connId ?? "") && a.database === (b.database ?? "") && a.schema === (b.schema ?? "") && a.table === (b.table ?? "");
@@ -1381,11 +1621,13 @@ export function mountDb(ctx: AppContext): AppInstance {
     spec: Partial<TabSpec> & { kind: TabKind; place: PlaceId },
     fresh = false,
     tableOpts?: { tab?: TableSubTab; filters?: ColumnFilter[] },
+    inSplit = false,
   ): Tab {
     if (!fresh) {
       const known = tabs.find((t) => same(t, spec));
       if (known) {
-        activate(known.key);
+        if (inSplit) openInSplit(known.key);
+        else activate(known.key);
         return known;
       }
     }
@@ -1408,7 +1650,11 @@ export function mountDb(ctx: AppContext): AppInstance {
     };
     tabs.push(t);
     build(t, tableOpts);
-    activate(t.key);
+    if (inSplit && active && active !== t.key) {
+      openInSplit(t.key);
+    } else {
+      activate(t.key);
+    }
     return t;
   }
 
@@ -1416,7 +1662,7 @@ export function mountDb(ctx: AppContext): AppInstance {
     const p = t.place;
     const api = at(p).api;
     const c = conn(p, t.connId);
-    if (t.kind !== "backups" && t.kind !== "history" && !c) {
+    if (t.kind !== "backups" && t.kind !== "history" && t.kind !== "diff" && !c) {
       t.el = h("div", { class: "rdb-empty-note" }, "This connection was removed.");
       return;
     }
@@ -1442,6 +1688,29 @@ export function mountDb(ctx: AppContext): AppInstance {
         });
         t.editor = editor;
         t.el = editor.el;
+        break;
+      }
+      case "builder": {
+        const view = queryBuilderView({
+          ctx,
+          api,
+          conn: cc,
+          database: t.database,
+          databases: () => databaseNames(p, cc),
+          initialState: t.text,
+          onChange: (serialized, database) => {
+            t.text = serialized;
+            if (t.database !== database) {
+              t.database = database;
+              renderTabs();
+            }
+            saveSoon();
+          },
+          onOpenSql: (sql, db) => newEditor(p, cc.id, db, sql),
+          onSaveQuery: (name, sql, cid, db) => addSavedQuery(name, sql, cid, db),
+        });
+        t.el = view.el;
+        t.refresh = view.refresh;
         break;
       }
       case "table": {
@@ -1488,13 +1757,42 @@ export function mountDb(ctx: AppContext): AppInstance {
         break;
       }
       case "erd": {
-        const view = erdView({ ctx, api, conn: cc, database: t.database, onOpenTable: (schema, table, kind) => openTable(p, cc.id, t.database, { schema, name: table, kind }) });
+        const view = erdView({
+          ctx,
+          api,
+          conn: cc,
+          database: t.database,
+          onOpenTable: (schema, table, kind) => openTable(p, cc.id, t.database, { schema, name: table, kind }),
+          onOpenTableSplit: (schema, table, kind) => openTable(p, cc.id, t.database, { schema, name: table, kind }, { inSplit: true }),
+          onBuildQuery: (schema, table) => newQueryBuilder(p, cc.id, t.database, { schema, table }),
+        });
         t.el = view.el;
         t.refresh = view.refresh;
         break;
       }
       case "users": {
         const view = usersView(ctx, api, cc, () => databaseNames(p, cc));
+        t.el = view.el;
+        t.refresh = view.refresh;
+        break;
+      }
+      case "sessions": {
+        const view = sessionsView({ ctx, api, conn: cc });
+        t.el = view.el;
+        t.refresh = view.refresh;
+        t.destroy = view.destroy;
+        break;
+      }
+      case "diff": {
+        const view = schemaDiffView({
+          ctx,
+          api,
+          connections: () => at(p).connections,
+          databases: (x) => databaseNames(p, x),
+          initialSourceConnId: t.connId || undefined,
+          initialSourceDb: t.database || undefined,
+          onOpenSql: (cid, db, sql) => newEditor(p, cid, db, sql),
+        });
         t.el = view.el;
         t.refresh = view.refresh;
         break;
@@ -1538,11 +1836,206 @@ export function mountDb(ctx: AppContext): AppInstance {
     }
   }
 
+  function renderBody(): void {
+    const primary = tabs.find((x) => x.key === active);
+    const secondary = split ? tabs.find((x) => x.key === split!.secondary) : undefined;
+    if (split && (!primary || !secondary || primary.key === secondary.key)) {
+      split = null;
+    }
+    splitTabBtn.classList.toggle("is-on", split !== null);
+    if (!split) {
+      if (primary) body.replaceChildren(primary.el ?? h("div"));
+      else body.replaceChildren(home());
+      return;
+    }
+    const pTab = primary as Tab;
+    const sTab = secondary as Tab;
+    const makePaneHead = (t: Tab, side: "primary" | "secondary"): HTMLElement =>
+      h(
+        "div",
+        { class: "rdb-split-head" },
+        iconEl(tabIcon[t.kind], 13),
+        h("span", { class: "rdb-split-title" }, title(t)),
+        h("span", { class: "rdb-grow" }),
+        h(
+          "button",
+          {
+            class: "btn btn-sm btn-ghost rdb-icon-button",
+            type: "button",
+            title: "Swap split panes",
+            ariaLabel: "Swap split panes",
+            onClick: (ev) => {
+              ev.stopPropagation();
+              swapSplit();
+            },
+          },
+          iconEl("sort", 12),
+        ),
+        ...(side === "secondary"
+          ? [
+              h(
+                "button",
+                {
+                  class: "btn btn-sm btn-ghost rdb-icon-button",
+                  type: "button",
+                  title: "Close split view",
+                  ariaLabel: "Close split view",
+                  onClick: (ev) => {
+                    ev.stopPropagation();
+                    split = null;
+                    renderBody();
+                    renderTabs();
+                    saveSoon();
+                  },
+                },
+                iconEl("close", 12),
+              ),
+            ]
+          : []),
+      );
+
+    const leftBody = h("div", { class: "rdb-split-content" }, pTab.el ?? h("div"));
+    const rightBody = h("div", { class: "rdb-split-content" }, sTab.el ?? h("div"));
+    const leftPane = h(
+      "div",
+      { class: `rdb-split-pane${split.focus === "primary" ? " is-focused" : ""}` },
+      makePaneHead(pTab, "primary"),
+      leftBody,
+    );
+    const rightPane = h(
+      "div",
+      { class: `rdb-split-pane${split.focus === "secondary" ? " is-focused" : ""}` },
+      makePaneHead(sTab, "secondary"),
+      rightBody,
+    );
+    const paneSplitter = h("div", {
+      class: "rdb-pane-splitter",
+      role: "separator",
+      title: "Drag to resize split panes (double-click to reset)",
+    });
+
+    const applyRatio = (): void => {
+      if (!split) return;
+      leftPane.style.flex = `0 0 ${Math.round(split.ratio * 1000) / 10}%`;
+    };
+    applyRatio();
+
+    const setFocus = (side: "primary" | "secondary"): void => {
+      if (!split || split.focus === side) return;
+      split.focus = side;
+      leftPane.classList.toggle("is-focused", side === "primary");
+      rightPane.classList.toggle("is-focused", side === "secondary");
+    };
+    leftPane.addEventListener("pointerdown", () => setFocus("primary"));
+    rightPane.addEventListener("pointerdown", () => setFocus("secondary"));
+
+    paneSplitter.addEventListener("dblclick", () => {
+      if (!split) return;
+      split.ratio = 0.5;
+      applyRatio();
+      saveSoon();
+    });
+    paneSplitter.addEventListener("pointerdown", (ev) => {
+      if (!split) return;
+      ev.preventDefault();
+      paneSplitter.setPointerCapture(ev.pointerId);
+      const total = Math.max(320, body.clientWidth);
+      const startX = ev.clientX;
+      const startW = leftPane.getBoundingClientRect().width;
+      const move = (m: PointerEvent): void => {
+        if (!split) return;
+        split.ratio = Math.min(0.75, Math.max(0.25, (startW + (m.clientX - startX)) / total));
+        applyRatio();
+      };
+      const up = (): void => {
+        paneSplitter.removeEventListener("pointermove", move);
+        paneSplitter.removeEventListener("pointerup", up);
+        saveSoon();
+      };
+      paneSplitter.addEventListener("pointermove", move);
+      paneSplitter.addEventListener("pointerup", up);
+    });
+
+    body.replaceChildren(h("div", { class: "rdb-split-panes" }, leftPane, paneSplitter, rightPane));
+  }
+
+  function openInSplit(key: string): void {
+    const t = tabs.find((x) => x.key === key);
+    if (!t) return;
+    if (!active || active === key) {
+      activate(key);
+      return;
+    }
+    split = { secondary: key, ratio: split?.ratio ?? 0.5, focus: "secondary" };
+    renderBody();
+    renderTabs();
+    saveSoon();
+  }
+
+  function swapSplit(): void {
+    if (!split) return;
+    const prevPrimary = active;
+    active = split.secondary;
+    split.secondary = prevPrimary;
+    renderBody();
+    renderTabs();
+    const t = tabs.find((x) => x.key === active);
+    ctx.setTitle(t ? `${title(t)} · RAST DB Studio` : "RAST DB Studio");
+    saveSoon();
+  }
+
+  function toggleSplit(): void {
+    if (split) {
+      split = null;
+      renderBody();
+      renderTabs();
+      saveSoon();
+      return;
+    }
+    const other = tabs.find((t) => t.key !== active);
+    if (active && other) {
+      openInSplit(other.key);
+      return;
+    }
+    if (active) {
+      newEditor(undefined, undefined, undefined, "", true);
+      return;
+    }
+    ctx.toast.info("Open a tab first to use split view");
+  }
+
   /** Show tab `key`, or with "" the active one again (the part's home when none). */
   function activate(key: string): void {
+    if (key && split) {
+      if (key === split.secondary) {
+        split.focus = "secondary";
+        renderBody();
+        renderTabs();
+        return;
+      }
+      if (key === active) {
+        split.focus = "primary";
+        renderBody();
+        renderTabs();
+        return;
+      }
+      if (split.focus === "secondary" && active) {
+        split.secondary = key;
+        const st = tabs.find((x) => x.key === key);
+        if (st) remember(st);
+        renderBody();
+        renderTabs();
+        if (st?.editor) setTimeout(() => st.editor?.focus(), 0);
+        saveSoon();
+        return;
+      }
+    }
     if (key) active = key;
     const t = tabs.find((x) => x.key === active);
-    if (!t) active = "";
+    if (!t) {
+      active = "";
+      split = null;
+    }
     if (t) {
       remember(t);
       lastTab.set(t.place, t.key);
@@ -1550,7 +2043,7 @@ export function mountDb(ctx: AppContext): AppInstance {
         current = t.place;
         renderPlaces();
       }
-      body.replaceChildren(t.el ?? h("div"));
+      renderBody();
     } else {
       showHome();
     }
@@ -1566,8 +2059,25 @@ export function mountDb(ctx: AppContext): AppInstance {
     if (i < 0) return;
     const [gone] = tabs.splice(i, 1);
     gone?.destroy?.();
+    if (split && split.secondary === key) {
+      const replacement = tabs.find((t) => t.key !== active);
+      if (replacement) split.secondary = replacement.key;
+      else split = null;
+      renderBody();
+      renderTabs();
+      saveSoon();
+      return;
+    }
     if (active === key) {
       active = "";
+      if (split) {
+        active = split.secondary;
+        const another = tabs.find((t) => t.key !== active);
+        if (another) split.secondary = another.key;
+        else split = null;
+        activate(active);
+        return;
+      }
       // The next tab of the same part, else its home.
       const same = tabs.filter((t) => t.place === gone?.place);
       const next = same.find((t) => tabs.indexOf(t) >= i) ?? same[same.length - 1];
@@ -1581,19 +2091,22 @@ export function mountDb(ctx: AppContext): AppInstance {
   function renderTabs(): void {
     tabRow.hidden = tabs.length === 0;
     const both = admin;
+    splitTabBtn.classList.toggle("is-on", split !== null);
     tabBar.replaceChildren(
-      h("button", { class: `rdb-tab rdb-home-tab${active ? "" : " active"}`, type: "button", role: "tab", ariaSelected: !active, title: PLACE_LABEL[current], ariaLabel: PLACE_LABEL[current], onClick: () => { lastTab.delete(current); active = ""; activate(""); } }, iconEl("home")),
+      h("button", { class: `rdb-tab rdb-home-tab${active ? "" : " active"}`, type: "button", role: "tab", ariaSelected: !active, title: PLACE_LABEL[current], ariaLabel: PLACE_LABEL[current], onClick: () => { lastTab.delete(current); active = ""; split = null; activate(""); } }, iconEl("home")),
       ...tabs.map((t) => {
         const c = conn(t.place, t.connId);
+        const isPrimary = t.key === active;
+        const isSecondary = split?.secondary === t.key;
         const close = h("button", { class: "rdb-tab-close", type: "button", ariaLabel: `Close ${title(t)}`, tabIndex: -1, onClick: (e) => { e.stopPropagation(); closeTab(t.key); } }, iconEl("close", 12));
         const tab = h("div", {
-          class: `rdb-tab${t.key === active ? " active" : ""}${c?.kind ? ` rdb-tab-${c.kind}` : ""}`,
+          class: `rdb-tab${isPrimary ? " active" : ""}${isSecondary ? " is-split-secondary" : ""}${c?.kind ? ` rdb-tab-${c.kind}` : ""}`,
           role: "tab",
           tabIndex: 0,
-          ariaSelected: t.key === active,
+          ariaSelected: isPrimary || isSecondary,
           title: both ? `${title(t)} · ${PLACE_LABEL[t.place]}` : title(t),
           onClick: () => activate(t.key),
-        }, iconEl(tabIcon[t.kind], 13), h("span", { class: "rdb-tab-label" }, title(t)), ...(both && t.place === "server" ? [h("span", { class: "rdb-tab-place", title: PLACE_LABEL.server }, iconEl("monitor", 12))] : []), close);
+        }, iconEl(tabIcon[t.kind], 13), h("span", { class: "rdb-tab-label" }, title(t)), ...(isSecondary ? [h("span", { class: "rdb-tag rdb-tab-split-tag" }, "2")] : []), ...(both && t.place === "server" ? [h("span", { class: "rdb-tab-place", title: PLACE_LABEL.server }, iconEl("monitor", 12))] : []), close);
         tab.addEventListener("auxclick", (e) => {
           if (e.button === 1) closeTab(t.key);
         });
@@ -1605,6 +2118,25 @@ export function mountDb(ctx: AppContext): AppInstance {
           e.preventDefault();
           const idx = tabs.indexOf(t);
           contextMenu(e.clientX, e.clientY, [
+            ...(!isSecondary && active && active !== t.key
+              ? [{ label: "Open in split pane", icon: "pane", onClick: () => openInSplit(t.key) }]
+              : []),
+            ...(split
+              ? [
+                  { label: "Swap split panes", icon: "sort", onClick: () => swapSplit() },
+                  {
+                    label: "Close split view",
+                    icon: "close",
+                    onClick: () => {
+                      split = null;
+                      renderBody();
+                      renderTabs();
+                      saveSoon();
+                    },
+                  },
+                ]
+              : []),
+            ...((!isSecondary && active && active !== t.key) || split ? ["separator" as const] : []),
             { label: "Close", onClick: () => closeTab(t.key) },
             { label: "Close others", onClick: () => { for (const x of tabs.filter((y) => y.key !== t.key)) closeTab(x.key); } },
             ...(idx >= 0 && idx < tabs.length - 1
@@ -1617,11 +2149,13 @@ export function mountDb(ctx: AppContext): AppInstance {
       }),
     );
     tabBar.querySelector(".rdb-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    updateStatusBar();
   }
 
   // --- Home: recent tables and the part's connections
   function showHome(): void {
     if (disposed || active) return;
+    split = null;
     body.replaceChildren(home());
     renderTabs();
   }
@@ -1635,7 +2169,7 @@ export function mountDb(ctx: AppContext): AppInstance {
     const place = here();
     const sections: HTMLElement[] = [];
     const head = h("div", { class: "rdb-home-head" },
-      h("div", { class: "rdb-grow" }, h("h2", {}, PLACE_LABEL[p]), h("p", { class: "rdb-muted" }, p === "server" ? "This server's databases, and other servers RAST reaches." : admin ? "Yours alone: your MySQL, SQLite files in your home folder, and servers you connect to." : "Yours alone: your MySQL and SQLite files in your home folder.")),
+      h("div", { class: "rdb-grow" }, h("h2", {}, PLACE_LABEL[p]), h("p", { class: "rdb-muted" }, p === "server" ? "This server's databases, and other servers RAST reaches." : p === "shared" ? "Server databases an administrator shared with your account." : admin ? "Yours alone: your MySQL, PostgreSQL, SQLite files in your home folder, and servers you connect to." : "Yours alone: your MySQL, PostgreSQL, and SQLite files in your home folder.")),
       h("button", { class: "btn btn-primary", type: "button", disabled: place.status !== "ready", onClick: () => newConnection(p) }, iconEl("plus"), "New connection"),
     );
 
@@ -1709,6 +2243,15 @@ export function mountDb(ctx: AppContext): AppInstance {
         extra.push(row({ badge: engineBadge("mysql"), name: "MySQL", detail: "A MySQL server for each account, from App Center", end: h("button", { class: "btn btn-sm", type: "button", onClick: () => ctx.openApp("packages") }, "App Center") }));
       }
     }
+    if (p === "mine" && myPostgres && (!myPostgres.running || !place.connections.some((c) => c.id === "my-postgres"))) {
+      if (myPostgres.installed) {
+        const start = h("button", { class: "btn btn-sm", type: "button" }, "Start");
+        start.addEventListener("click", () => void startMyPostgres(start));
+        extra.push(row({ badge: engineBadge("postgres"), name: "My PostgreSQL", detail: "A private PostgreSQL server in your home folder (Unix socket only)", end: start }));
+      } else if (admin) {
+        extra.push(row({ badge: engineBadge("postgres"), name: "PostgreSQL", detail: "Install PostgreSQL from App Center → Developer tools for per-account Postgres", end: h("button", { class: "btn btn-sm", type: "button", onClick: () => ctx.openApp("packages") }, "App Center") }));
+      }
+    }
 
     if (place.connections.length || extra.length) {
       sections.push(h("section", { class: "rdb-section" },
@@ -1740,7 +2283,7 @@ export function mountDb(ctx: AppContext): AppInstance {
     }
 
     sections.push(h("p", { class: "rdb-keys rdb-muted" },
-      h("kbd", {}, "Ctrl K"), " go to a table   ", h("kbd", {}, "Ctrl ]"), " new SQL editor   ", h("kbd", {}, "Ctrl B"), " tree"));
+      h("kbd", {}, "Ctrl K"), " go to a table   ", h("kbd", {}, "Ctrl ]"), " new SQL editor   ", h("kbd", {}, "Ctrl \\"), " split panes   ", h("kbd", {}, "Ctrl B"), " tree"));
     head.querySelector<HTMLButtonElement>(".btn-primary")?.toggleAttribute("hidden", place.connections.length === 0 && !extra.length);
     return h("div", { class: "rdb-home" }, head, ...sections);
   }
@@ -1770,6 +2313,7 @@ export function mountDb(ctx: AppContext): AppInstance {
         h("button", { class: "btn btn-sm btn-primary", type: "button", disabled: c.readOnly, onClick: () => void newDatabase(p, c) }, iconEl("plus"), "New database"),
         h("button", { class: "btn btn-sm", type: "button", onClick: () => newEditor(p, c.id, c.database) }, "SQL"),
         h("button", { class: "btn btn-sm", type: "button", onClick: () => openTab({ place: p, kind: "users", connId: c.id }) }, "Users"),
+        h("button", { class: "btn btn-sm", type: "button", onClick: () => openTab({ place: p, kind: "sessions", connId: c.id }) }, "Sessions"),
         h("button", { class: "btn btn-sm", type: "button", onClick: () => backUpFrom(p, c.id, c.database) }, "Back up"),
       ),
       listBody,
@@ -1807,7 +2351,8 @@ export function mountDb(ctx: AppContext): AppInstance {
       h("div", { class: "rdb-page-head" },
         h("div", { class: "rdb-grow" }, h("h2", {}, iconEl("database", 16), sqlite ? c.name : db), h("span", { class: "rdb-muted" }, sqlite ? c.filePath : c.name, " · ", count)),
         h("button", { class: "btn btn-sm btn-primary", type: "button", disabled: c.readOnly, onClick: () => newTable(p, c, db) }, iconEl("plus"), "New table"),
-        h("button", { class: "btn btn-sm", type: "button", disabled: c.readOnly, onClick: () => void importInto(p, c, db, defaultSchema(c), "") }, "Import CSV"),
+        h("button", { class: "btn btn-sm", type: "button", disabled: c.readOnly, onClick: () => void importInto(p, c, db, defaultSchema(c), "") }, "Import…"),
+        h("button", { class: "btn btn-sm", type: "button", onClick: () => newQueryBuilder(p, c.id, db) }, "Query Builder"),
         h("button", { class: "btn btn-sm", type: "button", onClick: () => newEditor(p, c.id, db) }, "SQL"),
         h("button", { class: "btn btn-sm", type: "button", onClick: () => openTab({ place: p, kind: "erd", connId: c.id, database: db }) }, "Diagram"),
         h("button", { class: "btn btn-sm", type: "button", onClick: () => backUpFrom(p, c.id, db) }, "Back up"),
@@ -1825,7 +2370,7 @@ export function mountDb(ctx: AppContext): AppInstance {
           h("p", {}, "Ready for its first table."),
           h("div", { class: "rdb-actions" },
             h("button", { class: "btn btn-primary", type: "button", disabled: c.readOnly, onClick: () => newTable(p, c, db) }, iconEl("plus"), "New table"),
-            h("button", { class: "btn", type: "button", disabled: c.readOnly, onClick: () => void importInto(p, c, db, defaultSchema(c), "") }, "Import CSV"),
+            h("button", { class: "btn", type: "button", disabled: c.readOnly, onClick: () => void importInto(p, c, db, defaultSchema(c), "") }, "Import CSV / JSON / SQL"),
           )));
         return;
       }
@@ -1918,7 +2463,8 @@ export function mountDb(ctx: AppContext): AppInstance {
 
   function jumpEntries(): JumpEntry[] {
     const out: JumpEntry[] = [];
-    for (const p of [current, ...(admin ? ([current === "mine" ? "server" : "mine"] as PlaceId[]) : [])]) {
+    const placeOrder = [current, ...([...places.keys()].filter((k) => k !== current))];
+    for (const p of placeOrder) {
       const place = places.get(p);
       if (!place) continue;
       for (const c of place.connections) {
@@ -2100,6 +2646,7 @@ export function mountDb(ctx: AppContext): AppInstance {
     saveTimer = window.setTimeout(save, 500);
   }
   function save(): void {
+    const secondaryIdx = split ? tabs.findIndex((t) => t.key === split!.secondary) : -1;
     const state: SavedState = {
       tabs: tabs.map((t) => ({ place: t.place, kind: t.kind, connId: t.connId, database: t.database, schema: t.schema, table: t.table, tableKind: t.tableKind, text: t.text.slice(0, MAX_SAVED_TEXT) })),
       active: tabs.findIndex((t) => t.key === active),
@@ -2107,6 +2654,7 @@ export function mountDb(ctx: AppContext): AppInstance {
       place: current,
       tree: treeShown,
       recent,
+      ...(split && secondaryIdx >= 0 ? { split: { secondary: secondaryIdx, ratio: split.ratio } } : {}),
     };
     ctx.saveState(state);
   }
@@ -2116,15 +2664,16 @@ export function mountDb(ctx: AppContext): AppInstance {
     if (!state || !Array.isArray(state.tabs)) return;
     for (const old of tabs) old.destroy?.();
     tabs.splice(0, tabs.length);
+    split = null;
     if (Array.isArray(state.open)) for (const k of state.open) if (typeof k === "string" && k.includes("|")) open.add(k);
     if (Array.isArray(state.recent)) recent = state.recent.filter((r) => r && typeof r.table === "string" && places.has(r.place)).slice(0, MAX_RECENT);
     if (state.place && places.has(state.place)) current = state.place;
     for (const spec of state.tabs.slice(0, 30)) {
       if (!spec || typeof spec !== "object" || typeof spec.kind !== "string") continue;
       // Tabs saved by 0.3.0 were this server's.
-      const place: PlaceId = spec.place === "mine" || spec.place === "server" ? spec.place : "server";
+      const place: PlaceId = spec.place === "mine" || spec.place === "shared" || spec.place === "server" ? spec.place : "server";
       if (!places.has(place)) continue;
-      if (spec.kind !== "backups" && spec.kind !== "history" && !conn(place, spec.connId)) continue;
+      if (spec.kind !== "backups" && spec.kind !== "history" && spec.kind !== "diff" && !conn(place, spec.connId)) continue;
       const t: Tab = { ...spec, place, key: `t${++tabSeq}`, el: null, refresh: null, editor: null, tableView: null, backUp: null, destroy: null };
       tabs.push(t);
       build(t);
@@ -2133,10 +2682,49 @@ export function mountDb(ctx: AppContext): AppInstance {
     active = "";
     renderPlaces();
     activate(pick?.key ?? "");
+    if (state.split && typeof state.split.secondary === "number" && pick) {
+      const sec = tabs[state.split.secondary];
+      if (sec && sec.key !== pick.key) {
+        const ratio = typeof state.split.ratio === "number" ? Math.min(0.75, Math.max(0.25, state.split.ratio)) : 0.5;
+        split = { secondary: sec.key, ratio, focus: "primary" };
+        renderBody();
+        renderTabs();
+      }
+    }
     showTree(state.tree !== false);
   }
 
-  ctx.onPlace((params) => restore(params));
+  function applyDeepLink(raw: unknown): boolean {
+    const dl = (raw as { deepLink?: DbDeepLink } | null)?.deepLink;
+    if (!dl || typeof dl.database !== "string" || !dl.database) return false;
+    const targetPlace: PlaceId = dl.place === "server" && places.has("server") ? "server" : "mine";
+    current = targetPlace;
+    renderPlaces();
+    const list = at(targetPlace).connections;
+    const c = list.find((x) => x.local && x.engine === "mysql") ?? list.find((x) => x.local) ?? list[0];
+    if (!c) return false;
+    open.add(okey(targetPlace, `c:${c.id}`));
+    open.add(okey(targetPlace, `d:${c.id}:${dl.database}`));
+    if (dl.action === "sql") {
+      newEditor(targetPlace, c.id, dl.database);
+    } else if (dl.action === "builder") {
+      newQueryBuilder(targetPlace, c.id, dl.database);
+    } else if (dl.action === "erd") {
+      openTab({ place: targetPlace, kind: "erd", connId: c.id, database: dl.database });
+    } else if (dl.action === "table" && dl.table) {
+      openTable(targetPlace, c.id, dl.database, { schema: dl.schema || defaultSchema(c), name: dl.table, kind: "table" });
+    } else {
+      openTab({ place: targetPlace, kind: "database", connId: c.id, database: dl.database });
+    }
+    return true;
+  }
+
+  ctx.onPlace((params) => {
+    if (!applyDeepLink(params)) restore(params);
+  });
+  ctx.onReopen((params) => {
+    if (loaded) applyDeepLink(params);
+  });
 
   const offChanged = ctx.events.on("db.changed", (event) => {
     const what = (event.data as { what?: unknown } | null)?.what;
@@ -2156,12 +2744,32 @@ export function mountDb(ctx: AppContext): AppInstance {
     const [ok] = await Promise.all([startMine(), readMyMysql()]);
     if (!ok || disposed) return;
     listenMine();
+    checkServerVersion("mine");
+    await readMyPostgres();
     await loadConnections("mine");
     await localServers("mine", true);
   }
 
+  async function bootShared(): Promise<void> {
+    const shared = at("shared");
+    try {
+      shared.connections = await shared.api.connections();
+      shared.status = "ready";
+      renderPlaces();
+      if (current === "shared") {
+        renderTree();
+        if (!active) showHome();
+      }
+    } catch {
+      shared.connections = [];
+      shared.status = "ready";
+      renderPlaces();
+    }
+  }
+
   async function bootServer(): Promise<void> {
     const server = at("server");
+    checkServerVersion("server");
     await loadConnections("server");
     server.status = "ready";
     const hasLocalMy = server.connections.some((c) => c.local && c.engine === "mysql");
@@ -2193,8 +2801,9 @@ export function mountDb(ctx: AppContext): AppInstance {
     renderPlaces();
     showTree(saved?.tree !== false);
 
-    // Boot both parts in parallel; do not block "This server" on "My databases" container startup.
+    // Boot parts in parallel; do not block "This server" on "My databases" container startup.
     const mine = bootMine();
+    void bootShared();
     const wantServerFirst = admin && (current === "server" || (saved?.tabs ?? []).some((t) => t?.place !== "mine"));
     if (admin) await bootServer();
     if (disposed) return;
@@ -2203,6 +2812,7 @@ export function mountDb(ctx: AppContext): AppInstance {
       loaded = true;
       if (open.size === 0) for (const p of places.values()) for (const c of p.connections) if (c.local) open.add(okey(p.id, `c:${c.id}`));
       restore(ctx.params);
+      applyDeepLink(ctx.params);
       if (!tabs.length) activate("");
       renderTree();
       // Once "My databases" finishes booting in the background, refresh its tree/home/tabs quietly.
@@ -2219,6 +2829,7 @@ export function mountDb(ctx: AppContext): AppInstance {
       loaded = true;
       if (open.size === 0) for (const p of places.values()) for (const c of p.connections) if (c.local) open.add(okey(p.id, `c:${c.id}`));
       restore(ctx.params);
+      applyDeepLink(ctx.params);
       if (!tabs.length) activate("");
       renderTree();
     }

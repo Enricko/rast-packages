@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { cellValue, columnName, detectDelimiter, guessType, parseCsv, sqlType } from "../src/apps/rast-db/csv";
-import { columnY, layoutErd, type ForeignKey } from "../src/apps/rast-db/erd";
+import { columnY, layoutErd, relatedNeighborhood, type ForeignKey } from "../src/apps/rast-db/erd";
+import { analyzeSqlDump, detectImportFormat, parseJsonImport, stripTransactionWrappers } from "../src/apps/rast-db/import-data";
 import { jumpMatches, jumpScore, type JumpEntry } from "../src/apps/rast-db/jump";
+import { buildSelectSql, emptyBuilderState, suggestJoins } from "../src/apps/rast-db/query-builder";
+import { diffSchemas, generateMigrationSql } from "../src/apps/rast-db/schema-diff";
 import {
   formatFilterLabel,
   generateDeleteSql,
@@ -299,4 +302,239 @@ test("column statistics, chart series detection, and JSON parser", () => {
 
   assert.deepEqual(parseJsonSafe('{"ok":true}'), { ok: true });
   assert.equal(parseJsonSafe("hello"), null);
+});
+
+test("visual query builder generates dialect-correct SQL and suggests FK joins", () => {
+  const schemaMap = {
+    tables: [
+      {
+        schema: "public",
+        name: "users",
+        kind: "table",
+        columns: [
+          { name: "id", dataType: "bigint", primaryKey: true },
+          { name: "email", dataType: "text", primaryKey: false },
+        ],
+      },
+      {
+        schema: "public",
+        name: "orders",
+        kind: "table",
+        columns: [
+          { name: "id", dataType: "bigint", primaryKey: true },
+          { name: "user_id", dataType: "bigint", primaryKey: false },
+          { name: "total", dataType: "numeric", primaryKey: false },
+        ],
+      },
+    ],
+    foreignKeys: [
+      {
+        name: "orders_user_fk",
+        schema: "public",
+        table: "orders",
+        columns: ["user_id"],
+        refSchema: "public",
+        refTable: "users",
+        refColumns: ["id"],
+      },
+    ],
+    truncated: false,
+  };
+
+  const state = emptyBuilderState({ schema: "public", table: "orders" });
+  const suggested = suggestJoins(schemaMap, [state.base!]);
+  assert.equal(suggested.length, 1);
+  assert.equal(suggested[0]?.table, "users");
+  assert.equal(suggested[0]?.leftCol, "user_id");
+  assert.equal(suggested[0]?.rightCol, "id");
+
+  state.joins.push({
+    id: "j1",
+    type: "LEFT",
+    schema: "public",
+    table: "users",
+    alias: "u",
+    leftAlias: state.base!.alias,
+    leftCol: "user_id",
+    rightCol: "id",
+  });
+  state.select.push(
+    { id: "c1", tableAlias: "u", column: "email", aggregate: "", alias: "" },
+    { id: "c2", tableAlias: state.base!.alias, column: "total", aggregate: "SUM", alias: "revenue" },
+  );
+  state.where.push(
+    { id: "w1", conj: "AND", tableAlias: "u", column: "email", op: "ilike", value: "%@example.com" },
+    { id: "w2", conj: "AND", tableAlias: state.base!.alias, column: "total", op: "gte", value: "50" },
+  );
+  state.groupBy.push({ tableAlias: "u", column: "email" });
+  state.orderBy.push({ id: "o1", tableAlias: state.base!.alias, column: "total", dir: "DESC" });
+  state.limit = 25;
+  state.offset = 10;
+
+  const pg = buildSelectSql(state, "postgres");
+  assert.match(pg, /SELECT "u"\."email", SUM\("o"\."total"\) AS "revenue"/);
+  assert.match(pg, /LEFT JOIN "users" AS "u" ON "o"\."user_id" = "u"\."id"/);
+  assert.match(pg, /WHERE "u"\."email" ILIKE '%@example\.com'/);
+  assert.match(pg, /GROUP BY "u"\."email"/);
+  assert.match(pg, /LIMIT 25\nOFFSET 10;/);
+
+  const mysql = buildSelectSql(state, "mysql");
+  assert.match(mysql, /SELECT `u`\.`email`, SUM\(`o`\.`total`\) AS `revenue`/);
+  assert.match(mysql, /LOWER\(`u`\.`email`\) LIKE LOWER\('%@example\.com'\)/);
+});
+
+test("unified import parses JSON, NDJSON, and analyzes SQL dumps", () => {
+  assert.equal(detectImportFormat("dump.sql", ""), "sql");
+  assert.equal(detectImportFormat("rows.ndjson", ""), "json");
+  assert.equal(detectImportFormat("data.txt", '[{"id":1}]'), "json");
+  assert.equal(detectImportFormat("script.txt", "CREATE TABLE a (id INT);"), "sql");
+
+  const wrapped = parseJsonImport('{"data":[{"id":1,"meta":{"k":"v"}},{"id":2,"name":"Bob"}]}');
+  assert.equal(wrapped.format, "json");
+  assert.deepEqual(wrapped.columns, ["id", "meta", "name"]);
+  assert.equal(wrapped.guesses[1], "json");
+  assert.equal(wrapped.rows[0]?.[1], '{"k":"v"}');
+  assert.equal(wrapped.rows[1]?.[1], null);
+
+  const ndjson = parseJsonImport('{"a":1,"ok":true}\n{"a":2,"ok":false}\n');
+  assert.equal(ndjson.format, "ndjson");
+  assert.equal(ndjson.rows.length, 2);
+
+  const dump = analyzeSqlDump(
+    "BEGIN;\nDROP TABLE IF EXISTS t;\nCREATE TABLE t (id INT);\nINSERT INTO t VALUES (1);\nCOMMIT;\n",
+    "postgres",
+  );
+  assert.equal(dump.statements.length, 5);
+  assert.equal(dump.destructiveCount, 1);
+  assert.equal(dump.counts.ddl, 1);
+  assert.equal(dump.counts.insert, 1);
+  assert.equal(dump.hasExplicitTx, true);
+  assert.equal(stripTransactionWrappers(dump.statements).length, 3);
+});
+
+test("interactive ERD compact mode and relationship neighborhood", () => {
+  const tables: MapTable[] = [
+    {
+      schema: "public",
+      name: "users",
+      kind: "table",
+      columns: [
+        { name: "id", dataType: "bigint", primaryKey: true },
+        { name: "bio", dataType: "text", primaryKey: false },
+        { name: "notes", dataType: "text", primaryKey: false },
+      ],
+    },
+    {
+      schema: "public",
+      name: "orders",
+      kind: "table",
+      columns: [
+        { name: "id", dataType: "bigint", primaryKey: true },
+        { name: "user_id", dataType: "bigint", primaryKey: false },
+        { name: "memo", dataType: "text", primaryKey: false },
+      ],
+    },
+    {
+      schema: "public",
+      name: "audit_logs",
+      kind: "table",
+      columns: [{ name: "id", dataType: "bigint", primaryKey: true }],
+    },
+  ];
+  const fks: ForeignKey[] = [
+    {
+      name: "fk_orders_user",
+      schema: "public",
+      table: "orders",
+      columns: ["user_id"],
+      refSchema: "public",
+      refTable: "users",
+      refColumns: ["id"],
+    },
+  ];
+  const compact = layoutErd(tables, fks, { compact: true, linkedOnly: true });
+  assert.equal(compact.nodes.length, 2);
+  const ordersNode = compact.nodes.find((n) => n.table.name === "orders");
+  assert.deepEqual(ordersNode?.visibleColumns.map((c) => c.name), ["id", "user_id"]);
+
+  const hood = relatedNeighborhood(compact, "public.users");
+  assert.equal(hood.nodes.has("public.users"), true);
+  assert.equal(hood.nodes.has("public.orders"), true);
+  assert.equal(hood.edges.size, 1);
+});
+
+test("schema diff detects added/changed/removed tables and generates migration SQL", () => {
+  const src = {
+    tables: [
+      {
+        schema: "public",
+        name: "users",
+        kind: "table",
+        columns: [
+          { name: "id", dataType: "bigint", primaryKey: true },
+          { name: "email", dataType: "varchar(320)", primaryKey: false },
+          { name: "active", dataType: "boolean", primaryKey: false },
+        ],
+      },
+      {
+        schema: "public",
+        name: "invoices",
+        kind: "table",
+        columns: [
+          { name: "id", dataType: "bigint", primaryKey: true },
+          { name: "user_id", dataType: "bigint", primaryKey: false },
+        ],
+      },
+    ],
+    foreignKeys: [
+      {
+        name: "fk_inv_user",
+        schema: "public",
+        table: "invoices",
+        columns: ["user_id"],
+        refSchema: "public",
+        refTable: "users",
+        refColumns: ["id"],
+      },
+    ],
+    truncated: false,
+  };
+  const tgt = {
+    tables: [
+      {
+        schema: "public",
+        name: "users",
+        kind: "table",
+        columns: [
+          { name: "id", dataType: "bigint", primaryKey: true },
+          { name: "email", dataType: "text", primaryKey: false },
+          { name: "legacy_col", dataType: "text", primaryKey: false },
+        ],
+      },
+      {
+        schema: "public",
+        name: "old_temp",
+        kind: "table",
+        columns: [{ name: "id", dataType: "integer", primaryKey: true }],
+      },
+    ],
+    foreignKeys: [],
+    truncated: false,
+  };
+
+  const diff = diffSchemas(src, tgt, "public", "public");
+  assert.equal(diff.addedCount, 1);
+  assert.equal(diff.changedCount, 1);
+  assert.equal(diff.removedCount, 1);
+
+  const safeSql = generateMigrationSql(diff, "postgres", { includeDrops: false });
+  assert.match(safeSql, /CREATE TABLE "invoices"/);
+  assert.match(safeSql, /ADD COLUMN "active" boolean/);
+  assert.match(safeSql, /ALTER COLUMN "email" TYPE varchar\(320\)/);
+  assert.match(safeSql, /ADD CONSTRAINT "fk_inv_user" FOREIGN KEY/);
+  assert.doesNotMatch(safeSql, /DROP TABLE "old_temp"/);
+
+  const dropSql = generateMigrationSql(diff, "postgres", { includeDrops: true });
+  assert.match(dropSql, /DROP TABLE "old_temp";/);
+  assert.match(dropSql, /DROP COLUMN "legacy_col";/);
 });

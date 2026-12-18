@@ -2,7 +2,7 @@
 // of the tables it refers to, and a curve for each foreign key from its
 // column to the referenced column. Pure; the window draws it as SVG.
 
-import type { MapTable } from "./sqltext";
+import type { MapColumn, MapTable } from "./sqltext";
 
 export interface ForeignKey {
   name: string;
@@ -23,6 +23,10 @@ export interface ErdNode {
   h: number;
   /** Columns drawn (the rest are "n more"). */
   shown: number;
+  /** Exact columns rendered in this box (all up to MAX_ROWS, or PK/FK only in compact mode). */
+  visibleColumns: MapColumn[];
+  /** Column names that participate in an outgoing foreign key. */
+  fkColumns: string[];
 }
 
 export interface ErdEdge {
@@ -40,43 +44,96 @@ export interface ErdLayout {
   height: number;
 }
 
+export interface ErdLayoutOptions {
+  /** Show only PK and FK columns per table. */
+  compact?: boolean;
+  /** Exclude standalone tables with no foreign key relationships. */
+  linkedOnly?: boolean;
+}
+
 export const HEAD = 30;
 export const ROW = 20;
 const MAX_ROWS = 14;
-const GAP_X = 90;
+const GAP_X = 96;
 const GAP_Y = 36;
 const MARGIN = 24;
 const MAX_COLUMN_HEIGHT = 1800;
 
 export const tableKey = (schema: string, name: string): string => `${schema}.${name}`;
 
-function size(table: MapTable): { w: number; h: number; shown: number } {
-  const shown = Math.min(table.columns.length, MAX_ROWS);
+function pickVisibleColumns(table: MapTable, fkSet: ReadonlySet<string>, compact: boolean): MapColumn[] {
+  if (!compact) return table.columns.slice(0, MAX_ROWS);
+  const keyCols = table.columns.filter((c) => c.primaryKey || fkSet.has(c.name));
+  return (keyCols.length ? keyCols : table.columns.slice(0, 3)).slice(0, MAX_ROWS);
+}
+
+function size(
+  table: MapTable,
+  visibleColumns: MapColumn[],
+): { w: number; h: number; shown: number } {
+  const shown = visibleColumns.length;
   const more = table.columns.length > shown ? 1 : 0;
   const longest = Math.max(
-    table.name.length + 2,
-    ...table.columns.slice(0, shown).map((c) => c.name.length + Math.min(c.dataType.length, 18) + 4),
+    table.name.length + 4,
+    ...visibleColumns.map((c) => c.name.length + Math.min(c.dataType.length, 18) + 6),
   );
-  return { w: Math.min(340, Math.max(170, longest * 7 + 28)), h: HEAD + (shown + more) * ROW + 8, shown };
+  return {
+    w: Math.min(350, Math.max(180, longest * 7 + 32)),
+    h: HEAD + (shown + more) * ROW + 8,
+    shown,
+  };
 }
 
 /** Where a column's row is, from the box's top. */
 export function columnY(node: ErdNode, column: string): number {
-  const index = node.table.columns.findIndex((c) => c.name === column);
+  const cols = node.visibleColumns ?? node.table.columns.slice(0, node.shown);
+  const index = cols.findIndex((c) => c.name === column);
   if (index < 0 || index >= node.shown) return HEAD / 2;
   return HEAD + index * ROW + ROW / 2;
 }
 
-export function layoutErd(tables: MapTable[], keys: ForeignKey[]): ErdLayout {
+/** Direct parent/child tables and connecting edge indexes for a selected node. */
+export function relatedNeighborhood(
+  layout: ErdLayout,
+  nodeKey: string,
+): { nodes: Set<string>; edges: Set<number> } {
+  const nodes = new Set<string>([nodeKey]);
+  const edges = new Set<number>();
+  layout.edges.forEach((edge, idx) => {
+    if (edge.from === nodeKey || edge.to === nodeKey) {
+      edges.add(idx);
+      nodes.add(edge.from);
+      nodes.add(edge.to);
+    }
+  });
+  return { nodes, edges };
+}
+
+export function layoutErd(
+  tables: MapTable[],
+  keys: ForeignKey[],
+  options: ErdLayoutOptions = {},
+): ErdLayout {
+  const compact = Boolean(options.compact);
+  const linkedOnly = Boolean(options.linkedOnly);
+
   const byKey = new Map(tables.map((t) => [tableKey(t.schema, t.name), t]));
   const refs = new Map<string, Set<string>>();
   const linked = new Set<string>();
+  const fkColsByTable = new Map<string, Set<string>>();
+
   for (const k of keys) {
     const from = tableKey(k.schema, k.table);
     const to = tableKey(k.refSchema, k.refTable);
     if (!byKey.has(from) || !byKey.has(to)) continue;
     linked.add(from);
     linked.add(to);
+    let set = fkColsByTable.get(from);
+    if (!set) {
+      set = new Set<string>();
+      fkColsByTable.set(from, set);
+    }
+    for (const col of k.columns) set.add(col);
     if (from === to) continue;
     if (!refs.has(from)) refs.set(from, new Set());
     refs.get(from)?.add(to);
@@ -102,8 +159,7 @@ export function layoutErd(tables: MapTable[], keys: ForeignKey[]): ErdLayout {
     const d = depthOf(key);
     (layers[d] ??= []).push(key);
   }
-  // Tables without keys go last, in columns of their own.
-  const loose = [...byKey.keys()].filter((k) => !linked.has(k)).sort();
+  const loose = linkedOnly ? [] : [...byKey.keys()].filter((k) => !linked.has(k)).sort();
 
   const nodes = new Map<string, ErdNode>();
   let x = MARGIN;
@@ -113,13 +169,25 @@ export function layoutErd(tables: MapTable[], keys: ForeignKey[]): ErdLayout {
     let width = 0;
     for (const key of keysInColumn) {
       const table = byKey.get(key) as MapTable;
-      const s = size(table);
+      const fkSet = fkColsByTable.get(key) ?? new Set<string>();
+      const visibleColumns = pickVisibleColumns(table, fkSet, compact);
+      const s = size(table, visibleColumns);
       if (y > MARGIN && y + s.h > MAX_COLUMN_HEIGHT) {
         x += width + GAP_X;
         y = MARGIN;
         width = 0;
       }
-      nodes.set(key, { key, table, x, y, w: s.w, h: s.h, shown: s.shown });
+      nodes.set(key, {
+        key,
+        table,
+        x,
+        y,
+        w: s.w,
+        h: s.h,
+        shown: s.shown,
+        visibleColumns,
+        fkColumns: [...fkSet],
+      });
       y += s.h + GAP_Y;
       width = Math.max(width, s.w);
       height = Math.max(height, y);
@@ -128,8 +196,8 @@ export function layoutErd(tables: MapTable[], keys: ForeignKey[]): ErdLayout {
   };
   for (const layer of layers) {
     if (!layer) continue;
-    // Tables referred to by many come first, so lines stay short.
-    const weight = (k: string): number => keys.filter((f) => tableKey(f.refSchema, f.refTable) === k).length;
+    const weight = (k: string): number =>
+      keys.filter((f) => tableKey(f.refSchema, f.refTable) === k).length;
     placeColumn([...layer].sort((a, b) => weight(b) - weight(a) || a.localeCompare(b)));
   }
   if (loose.length) placeColumn(loose);
@@ -151,7 +219,6 @@ export function layoutErd(tables: MapTable[], keys: ForeignKey[]): ErdLayout {
       const bend = Math.max(30, (x1 - x2) / 2);
       path = `M ${x1} ${y1} C ${x1 - bend} ${y1}, ${x2 + bend} ${y2}, ${x2} ${y2}`;
     } else {
-      // Same column (a cycle): around the right side.
       const x1 = from.x + from.w;
       const x2 = to.x + to.w;
       const out = Math.max(x1, x2) + 40;

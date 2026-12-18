@@ -10,6 +10,8 @@ import type { Dialect, MapTable } from "./sqltext";
 export const API = "/api/db";
 /** The account's own databases, served by RAST from the account's container. */
 export const MINE = "/api/dbstudio/mine";
+/** Server databases explicitly shared with this account by an administrator. */
+export const SHARED = "/api/db/shared";
 
 export type Engine = Dialect;
 export type SslMode = "disable" | "prefer" | "require" | "verify-ca" | "verify-full";
@@ -208,6 +210,68 @@ export interface ColumnFilter {
   value: string;
 }
 
+export interface SqlImportError {
+  index: number;
+  sqlPreview: string;
+  message: string;
+}
+
+export interface SqlImportResult {
+  executed: number;
+  failed: number;
+  rowsAffected: number;
+  elapsedMs: number;
+  rolledBack: boolean;
+  errors: SqlImportError[];
+}
+
+export type ConflictMode = "error" | "skip" | "replace";
+
+export interface CreateForeignKeyInput {
+  name: string;
+  column: string;
+  refSchema?: string;
+  refTable: string;
+  refColumn: string;
+  onDelete?: string;
+  onUpdate?: string;
+}
+
+export interface DbSession {
+  pid: number;
+  user: string;
+  database: string;
+  client: string;
+  state: string;
+  waitEvent: string;
+  durationSecs: number;
+  query: string;
+  isSelf: boolean;
+}
+
+export interface SessionsResponse {
+  supported: boolean;
+  note: string;
+  items: DbSession[];
+}
+
+export interface MyPostgresStatus {
+  installed: boolean;
+  running: boolean;
+  socket: string;
+  dataDir: string;
+}
+
+export interface SharedDbGrant {
+  id: string;
+  connectionId: string;
+  database: string;
+  username: string;
+  access: "read" | "write";
+  grantedBy: string;
+  createdAt: number;
+}
+
 export interface AlterColumnInput {
   oldName: string;
   name: string;
@@ -220,6 +284,7 @@ export interface AlterColumnInput {
 export function dbApi(api: ApiClient, base: string = API) {
   const c = (id: string): string => `${base}/connections/${encodeURIComponent(id)}`;
   return {
+    version: () => api.get<{ version: string }>(`${base}/version`).then((r) => r.version),
     connections: () => api.get<{ items: Connection[] }>(`${base}/connections`).then((r) => r.items),
     autoconnect: () =>
       api.post<{ items: Connection[]; added: number; errors: unknown }>(`${base}/autoconnect`, {}),
@@ -266,8 +331,13 @@ export function dbApi(api: ApiClient, base: string = API) {
       api.post<{ ok: boolean }>(`${c(id)}/indexes`, { database, schema, table, name, columns, unique }),
     dropIndex: (id: string, database: string, schema: string, table: string, name: string) =>
       api.del<{ ok: boolean }>(`${c(id)}/indexes`, { database, schema, table, name }),
+    createForeignKey: (id: string, database: string, schema: string, table: string, input: CreateForeignKeyInput) =>
+      api.post<{ ok: boolean }>(`${c(id)}/foreign-keys`, { database, schema, table, ...input }),
     dropForeignKey: (id: string, database: string, schema: string, table: string, name: string) =>
       api.del<{ ok: boolean }>(`${c(id)}/foreign-keys`, { database, schema, table, name }),
+    sessions: (id: string) => api.get<SessionsResponse>(`${c(id)}/sessions`),
+    killSession: (id: string, pid: number, terminate: boolean) =>
+      api.post<{ ok: boolean }>(`${c(id)}/sessions/kill`, { pid, terminate }),
     rows: (
       id: string,
       q: { database: string; schema: string; table: string; limit: number; offset: number; orderBy?: string; orderDir?: string; search?: string; filters?: string },
@@ -294,8 +364,12 @@ export function dbApi(api: ApiClient, base: string = API) {
       api.get<SchemaMap>(`${c(id)}/schema-map`, { database, schema }),
     importRows: (
       id: string,
-      batch: { database: string; schema: string; table: string; columns: string[]; rows: Array<Array<string | null>> },
+      batch: { database: string; schema: string; table: string; columns: string[]; rows: Array<Array<string | null>>; onConflict?: ConflictMode },
     ) => api.post<{ inserted: number }>(`${c(id)}/import`, batch).then((r) => r.inserted),
+    importSql: (
+      id: string,
+      batch: { database: string; statements: string[]; transactional: boolean; continueOnError: boolean },
+    ) => api.post<SqlImportResult>(`${c(id)}/import-sql`, batch),
     exportUrl: (id: string, database: string, schema: string, table: string, format: string) =>
       `${c(id)}/export?${new URLSearchParams({ database, schema, table, format }).toString()}`,
     users: (id: string) => api.get<{ items: DbUser[] }>(`${c(id)}/users`).then((r) => r.items),
@@ -320,6 +394,13 @@ export function dbApi(api: ApiClient, base: string = API) {
     downloadUrl: (bid: string) => `${base}/backups/${encodeURIComponent(bid)}/download`,
     history: () => api.get<{ items: HistoryEntry[] }>(`${base}/history`).then((r) => r.items),
     clearHistory: () => api.del<{ items: HistoryEntry[] }>(`${base}/history`),
+    myPostgresStatus: () => api.get<MyPostgresStatus>(`${base}/my-postgres/status`),
+    startMyPostgres: () => api.post<{ items: Connection[]; added: number }>(`${base}/my-postgres/start`, {}),
+    stopMyPostgres: () => api.post<{ ok: boolean }>(`${base}/my-postgres/stop`, {}),
+    shares: () => api.get<{ items: SharedDbGrant[] }>(`${base}/shares`).then((r) => r.items),
+    createShare: (connectionId: string, database: string, username: string, access: "read" | "write") =>
+      api.post<{ grant: SharedDbGrant }>(`${base}/shares`, { connectionId, database, username, access }).then((r) => r.grant),
+    deleteShare: (id: string) => api.del<{ ok: boolean }>(`${base}/shares/${encodeURIComponent(id)}`),
   };
 }
 

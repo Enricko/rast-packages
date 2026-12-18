@@ -1,5 +1,50 @@
 # RAST DB Studio changelog
 
+## 0.5.0
+
+- **Visual Query Builder**: build dialect-aware SELECT queries for PostgreSQL,
+  MySQL/MariaDB, and SQLite with 1-click foreign-key suggested joins, column &
+  aggregate pickers (`COUNT`, `COUNT DISTINCT`, `SUM`, `AVG`, `MIN`, `MAX`),
+  `WHERE` / `GROUP BY` / `ORDER BY` / `LIMIT` / `OFFSET` controls, live
+  syntax-highlighted SQL preview, inline execution (Table / JSON / CSV / TSV /
+  Markdown export), and one-click hand-off to a full SQL Editor tab.
+- **Split Panes workbench**: view and work in two tabs side-by-side (`Ctrl+\`
+  or tab bar split button, `Ctrl+1` / `Ctrl+2` pane focus, draggable divider,
+  Swap Panes, and "Open in split pane" from tabs, Explorer, and ER diagrams),
+  persisted with window state.
+- **Unified CSV, JSON / NDJSON & SQL Dump Import**:
+  - Tabular import now accepts CSV/TSV, JSON arrays/wrapped objects, and
+    NDJSON/JSONL with automatic type inference (including `jsonb`/`json`) and
+    duplicate handling (`Stop on error`, `Skip duplicates`, `Replace / Upsert`).
+  - SQL dump import (`.sql`) parses and classifies statements (handling
+    PostgreSQL dollar-quoting and MySQL `DELIMITER` directives), warns on
+    destructive `DROP`/`TRUNCATE` statements, and executes via
+    `POST /connections/{id}/import-sql` in either a single atomic transaction
+    or statement-by-statement / continue-on-error mode with progress and
+    per-statement error reporting.
+- **Interactive ER Diagram**: live table search & center, click-to-highlight
+  direct relationship neighborhoods with `1:N` cardinality markers and `PK`/`FK`
+  badges, Compact (PK/FK only) and Linked-only toggles, interactive bottom-right
+  minimap, persisted dragged table positions, node right-click actions (Open,
+  Open in Split Pane, Build Query), and Theme SVG / Light SVG / 2× HiDPI PNG
+  export.
+- **Schema Diff & Migration Generator**: compare any two databases/schemas
+  side-by-side across connections and generate dialect-correct migration SQL
+  (with optional `DROP` toggle, Copy, `.sql` download, and Open on target).
+- **Live Sessions & Query Monitor**: real-time `pg_stat_activity` / MySQL
+  `PROCESSLIST` view with auto-refresh, SQL inspector modal, and 1-click
+  Cancel / Terminate actions.
+- **Visual Foreign Key Editor**: create foreign keys with `ON DELETE` /
+  `ON UPDATE` rules directly in the Structure tab.
+- **Per-Account PostgreSQL & Admin-Shared Server Databases**: 1-click private
+  per-account PostgreSQL (Unix socket in the user's home folder when
+  `postgresql` is installed from App Center), plus admin **Share with
+  account…** grants (`read` / `write`) surfaced under **Shared with me**
+  (`/api/db/shared/*`).
+- **Web Apps integration hook & bottom status bar**: exports `webAppTabs`
+  (`database` → `DB Studio`) with deep-link support, and shows active context
+  plus live UI/server version status (`GET /version`) in a compact bottom bar.
+
 ## 0.4.0
 
 - My databases: every account given the app has databases of its own. RAST

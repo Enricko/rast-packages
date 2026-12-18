@@ -47,10 +47,11 @@ and opens files through File Station.
   protocols (CockroachDB, Timescale, Supabase, Neon, TiDB, PlanetScale,
   Aurora). No SQL Server or NoSQL.
 - Rows: search, sort, paging, cell and row editing by primary key, add,
-  delete, export (CSV, JSON, SQL), CSV import.
-- SQL editor tabs: run the statement at the cursor, the selection or the
-  script; EXPLAIN; autocomplete from the schema; history.
-- Structure, new tables and databases, ER diagram.
+  delete, export (CSV, JSON, SQL), unified import (CSV, JSON/NDJSON, SQL dumps).
+- SQL editor tabs and Visual Query Builder: run the statement at the cursor,
+  the selection or the script; EXPLAIN; autocomplete from the schema; history;
+  side-by-side split panes.
+- Structure, new tables and databases, interactive ER diagram (SVG/PNG export).
 - Users and privileges, backups and restores (administrators, server part).
 - *My databases* runs per account in that account's container: no network
   for accounts that are not administrators.

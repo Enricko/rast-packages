@@ -4,7 +4,7 @@
 import type { Engine } from "./api";
 
 export interface JumpEntry {
-  place: "mine" | "server";
+  place: "mine" | "shared" | "server";
   kind: "table" | "database" | "connection";
   name: string;
   /** "database · connection" for a table, the connection for a database. */
