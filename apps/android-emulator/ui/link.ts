@@ -7,6 +7,8 @@ export interface PhoneState {
   width: number;
   height: number;
   message?: string;
+  /** Why the phone is starting again by itself. */
+  note?: string;
   step?: string;
   done?: number;
   total?: number;

@@ -253,7 +253,8 @@ export function mountPhone(ctx: AppContext): AppInstance {
         say("The phone stopped", next.message ?? "Android did not start.", { action: ["Try again", () => void link?.ask("start").catch(failed)] });
         break;
       case "booting":
-        onFrame("Android is starting. It takes about half a minute.");
+        onFrame(next.note ?? "Android is starting. It takes about half a minute.");
+        if (next.note && before !== "booting") ctx.toast.info(next.note);
         break;
       default:
         if (before === "ready" || before === "booting") onFrame("Connecting to the phone…");
