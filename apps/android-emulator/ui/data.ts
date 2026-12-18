@@ -35,3 +35,29 @@ export function readPlace(latitude: string, longitude: string): { latitude: numb
   if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
   return { latitude: lat, longitude: lng };
 }
+
+export interface Model {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  density: number;
+}
+
+/** What the device panel offers: memory in MB. */
+export interface DeviceChoices {
+  models: Model[];
+  memory: number[];
+  cores: number[];
+}
+
+/** "2 GB", "1.5 GB" for megabytes. */
+export function memoryLabel(mb: number): string {
+  const gb = mb / 1024;
+  return `${Number.isInteger(gb) ? gb : gb.toFixed(1)} GB`;
+}
+
+/** A model as the device panel lists it: its name and screen. */
+export function modelLabel(model: Model): string {
+  return `${model.name} — ${model.width} × ${model.height}, ${model.density} dpi`;
+}

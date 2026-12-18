@@ -6,7 +6,7 @@
 import { h } from "../../core/dom";
 import { errorMessage } from "../../core/ui";
 import { toolIcon } from "./icons";
-import { PLACES, readPlace, SHORTCUTS } from "./data";
+import { memoryLabel, modelLabel, PLACES, readPlace, SHORTCUTS, type DeviceChoices } from "./data";
 import { shortcutLabel } from "./keys";
 
 export type Section = "location" | "cellular" | "battery" | "phone" | "fingerprint" | "device" | "shortcuts";
@@ -24,6 +24,9 @@ export interface Device {
   storage: string;
   serial: string;
   state?: string;
+  /** One of `choices.models`; empty for a phone made otherwise. */
+  model?: string;
+  choices?: DeviceChoices;
 }
 
 export interface Battery {
@@ -333,18 +336,21 @@ export function createControls(host: ControlsHost): Controls {
         const rows: Array<[string, string]> = [
           ["System", `${it.android} (API ${it.api}), ${it.abi}`],
           ["Screen", `${it.width} × ${it.height}, ${it.density} dpi`],
-          ["Memory", `${Math.round(it.memory / 1024)} GB`],
+          ["Memory", memoryLabel(it.memory)],
           ["CPU cores", String(it.cores)],
           ["Storage", it.storage.replace(/G$/, " GB")],
           ["Serial", it.serial],
         ];
         facts.replaceChildren(...rows.flatMap(([key, value]) => [h("dt", {}, key), h("dd", {}, value)]));
+        if (it.choices) hardware.replaceChildren(...settings(it, it.choices));
       })
       .catch((error: unknown) => facts.replaceChildren(h("dt", {}, errorMessage(error))));
+    const hardware = h("div", { class: "phone-x-hardware" });
     return pane(
       "Device",
       card,
       facts,
+      hardware,
       h(
         "div",
         { class: "phone-x-actions" },
@@ -364,6 +370,38 @@ export function createControls(host: ControlsHost): Controls {
       ),
       h("p", { class: "phone-x-hint" }, "From VS Code, adb finds this phone as emulator-5554."),
     );
+  }
+
+  /** The model, memory and cores to choose; saved, they apply at the
+   * phone's next start (now, when it is on). */
+  function settings(it: Device, offered: DeviceChoices): HTMLElement[] {
+    const models: Choice[] = offered.models.map((model) => [model.id, modelLabel(model)]);
+    if (!it.model) models.unshift(["", `Its own screen — ${it.width} × ${it.height}, ${it.density} dpi`]);
+    const model = choose(models, it.model ?? "", () => {});
+    const memory = choose(offered.memory.map((mb) => [String(mb), memoryLabel(mb)]), String(it.memory), () => {});
+    const cores = choose(offered.cores.map((n) => [String(n), `${n} cores`]), String(it.cores), () => {});
+    const on = it.state === "ready" || it.state === "booting";
+    const save = button(
+      on ? "Save and restart" : "Save",
+      (go) => {
+        go.disabled = true;
+        void host
+          .ask<Device>("settings", { model: model.value, memory: Number(memory.value), cores: Number(cores.value) })
+          .then(() => done(on ? "Saved. The phone is starting again with them." : "Saved. The phone starts with them next time."))
+          .catch((error: unknown) => host.failed(error))
+          .finally(() => {
+            go.disabled = false;
+          });
+      },
+      "btn btn-primary",
+    );
+    return [
+      h("span", { class: "phone-x-label" }, "Model, memory and processor"),
+      field("Model", model, "A larger screen draws slower: the phone draws in software."),
+      h("div", { class: "phone-x-row" }, field("Memory", memory), field("CPU cores", cores)),
+      h("div", { class: "phone-x-actions" }, save),
+      h("p", { class: "phone-x-hint" }, on ? "Saving restarts the phone. Its apps and files are kept." : "Its apps and files are kept."),
+    ];
   }
 
   function shortcuts(): HTMLElement {
