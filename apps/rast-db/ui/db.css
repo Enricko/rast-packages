@@ -1483,6 +1483,7 @@ input.rdb-search { width: 220px; }
   font-weight: 600;
   line-height: 15px;
   white-space: nowrap;
+  cursor: default;
 }
 .rdb-version-dot {
   width: 6px;
@@ -1490,9 +1491,17 @@ input.rdb-search { width: 220px; }
   border-radius: 999px;
   background: var(--ok);
 }
+.rdb-version-tag.is-update {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  color: var(--accent-text, var(--accent));
+  cursor: pointer;
+}
+.rdb-version-tag.is-update .rdb-version-dot { background: var(--accent); }
 .rdb-version-tag.is-mismatch {
   border-color: color-mix(in srgb, var(--warning) 55%, transparent);
   color: var(--warning);
+  cursor: pointer;
 }
 .rdb-version-tag.is-mismatch .rdb-version-dot { background: var(--warning); }
 

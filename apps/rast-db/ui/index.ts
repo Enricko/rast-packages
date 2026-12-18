@@ -218,8 +218,19 @@ export function mountDb(ctx: AppContext): AppInstance {
   const statusContext = h("span", { class: "rdb-statusbar-ctx" }, PLACE_LABEL[current]);
   const statusSplit = h("span", { class: "rdb-tag rdb-statusbar-split", hidden: true }, "Split view");
   const versionTag = h(
-    "span",
-    { class: "rdb-version-tag", title: `RAST DB Studio v${UI_VERSION}` },
+    "button",
+    {
+      class: "rdb-version-tag",
+      type: "button",
+      title: `RAST DB Studio v${UI_VERSION}`,
+      onClick: () => {
+        if (versionTag.dataset.action === "reload") {
+          window.location.reload();
+        } else if (versionTag.dataset.action === "update") {
+          ctx.openApp("packages", { packageId: "rast-db" });
+        }
+      },
+    },
     h("span", { class: "rdb-version-dot", ariaHidden: true }),
     `v${UI_VERSION}`,
   );
@@ -242,24 +253,78 @@ export function mountDb(ctx: AppContext): AppInstance {
     statusSplit.hidden = !split;
   }
 
+  function compareVer(a: string, b: string): number {
+    const parse = (v: string): [number[], boolean] => {
+      const [core = "", pre = ""] = v.replace(/^v/i, "").split("-", 2);
+      return [core.split(".").map((n) => Number.parseInt(n, 10) || 0), pre.length > 0];
+    };
+    const [an, aPre] = parse(a);
+    const [bn, bPre] = parse(b);
+    const len = Math.max(an.length, bn.length);
+    for (let i = 0; i < len; i += 1) {
+      const diff = (an[i] ?? 0) - (bn[i] ?? 0);
+      if (diff !== 0) return diff;
+    }
+    if (aPre !== bPre) return aPre ? -1 : 1;
+    return 0;
+  }
+
+  let detectedServerVer = "";
+  let detectedCatalogUpdate = "";
+
+  function renderVersionTag(): void {
+    const mismatch = Boolean(detectedServerVer && detectedServerVer !== UI_VERSION);
+    const hasUpdate = Boolean(detectedCatalogUpdate && compareVer(detectedCatalogUpdate, UI_VERSION) > 0);
+    versionTag.classList.toggle("is-mismatch", mismatch);
+    versionTag.classList.toggle("is-update", !mismatch && hasUpdate);
+    if (mismatch) {
+      versionTag.dataset.action = "reload";
+      versionTag.replaceChildren(
+        h("span", { class: "rdb-version-dot", ariaHidden: true }),
+        `UI v${UI_VERSION} · Server v${detectedServerVer} · Reload`,
+      );
+      versionTag.title = `UI v${UI_VERSION} differs from backend v${detectedServerVer} — click to reload`;
+    } else if (hasUpdate) {
+      versionTag.dataset.action = "update";
+      versionTag.replaceChildren(
+        h("span", { class: "rdb-version-dot", ariaHidden: true }),
+        `v${UI_VERSION} · Update v${detectedCatalogUpdate}`,
+      );
+      versionTag.title = `Newer RAST DB Studio v${detectedCatalogUpdate} available in App Center — click to update`;
+    } else {
+      versionTag.dataset.action = "";
+      versionTag.replaceChildren(h("span", { class: "rdb-version-dot", ariaHidden: true }), `v${UI_VERSION}`);
+      versionTag.title = `RAST DB Studio v${UI_VERSION} (up to date)`;
+    }
+  }
+
   function checkServerVersion(p: PlaceId): void {
     void at(p)
       .api.version()
       .then((serverVer) => {
         if (disposed || !serverVer) return;
-        const mismatch = serverVer !== UI_VERSION;
-        versionTag.classList.toggle("is-mismatch", mismatch);
-        versionTag.replaceChildren(
-          h("span", { class: "rdb-version-dot", ariaHidden: true }),
-          mismatch ? `UI v${UI_VERSION} · Server v${serverVer}` : `v${UI_VERSION}`,
-        );
-        versionTag.title = mismatch
-          ? `UI v${UI_VERSION} differs from backend v${serverVer} — reload window to sync`
-          : `RAST DB Studio v${UI_VERSION} (UI & server in sync)`;
+        detectedServerVer = serverVer;
+        renderVersionTag();
       })
       .catch(() => {
         // Older backend without /version keeps showing UI version.
       });
+    if (admin) {
+      void ctx.api
+        .get<{ packages?: Array<{ id?: string; latest?: { version?: string } | null; updates?: Array<{ to?: string }> }> }>("/api/packages")
+        .then((res) => {
+          if (disposed) return;
+          const pkg = res.packages?.find((x) => x.id === "rast-db");
+          const candidate = pkg?.updates?.[0]?.to ?? pkg?.latest?.version ?? "";
+          if (candidate && compareVer(candidate, UI_VERSION) > 0) {
+            detectedCatalogUpdate = candidate;
+            renderVersionTag();
+          }
+        })
+        .catch(() => {
+          // App Center unavailable or non-admin.
+        });
+    }
   }
 
   function addSavedQuery(name: string, sql: string, connId: string, database: string): void {
