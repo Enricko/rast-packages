@@ -201,6 +201,86 @@ class Controls(unittest.TestCase):
         self.assertEqual(phone.screenshot_name(datetime.datetime(2026, 12, 13, 9, 5, 7)), "Screenshot_20261213_090507.png")
 
 
+class Crashes(unittest.TestCase):
+    """The emulator stopping by itself: the phone starts again, a few times."""
+
+    def phone_with(self):
+        import asyncio
+
+        one = phone.Phone()
+        said, begun = [], []
+
+        async def off():
+            one.emulator = None
+
+        async def tell(state, **more):
+            said.append((state, more))
+
+        async def boot(note=""):
+            return note
+
+        one.off, one.set, one.boot = off, tell, boot
+        one.begin = begun.append
+
+        class Stopped:
+            returncode = -11
+
+            async def wait(self):
+                return -11
+
+        async def crash():
+            one.emulator = emulator = Stopped()
+            await one.watch(emulator)
+
+        def notes():
+            return [asyncio.run(work) for work in begun]
+
+        return one, said, begun, crash, notes
+
+    def test_the_phone_starts_again_and_says_why(self):
+        import asyncio
+
+        one, said, begun, crash, notes = self.phone_with()
+        asyncio.run(crash())
+        self.assertEqual(said, [])
+        self.assertEqual(len(begun), 1)
+        self.assertIn("stopped by itself", notes()[0])
+
+    def test_repeated_stops_leave_it_off_with_a_reason(self):
+        import asyncio
+
+        one, said, begun, crash, notes = self.phone_with()
+        for _ in range(phone.CRASH_RESTARTS + 1):
+            asyncio.run(crash())
+        self.assertEqual(len(notes()), phone.CRASH_RESTARTS)
+        self.assertEqual(said[-1][0], "failed")
+        self.assertIn(f"{phone.CRASH_RESTARTS + 1} times", said[-1][1]["message"])
+
+    def test_old_stops_are_forgotten(self):
+        import asyncio
+        import time
+
+        one, said, begun, crash, notes = self.phone_with()
+        one.crashes = [time.monotonic() - phone.CRASH_WINDOW - 1] * 10
+        asyncio.run(crash())
+        self.assertEqual((said, len(notes())), ([], 1))
+
+    def test_turning_it_off_is_no_crash(self):
+        import asyncio
+
+        one, said, begun, crash, notes = self.phone_with()
+
+        class Ended:
+            returncode = 0
+
+            async def wait(self):
+                return 0
+
+        one.emulator = None
+        asyncio.run(one.watch(Ended()))
+        self.assertEqual((said, begun), ([], []))
+
+
 class Package(unittest.TestCase):
     def test_googles_files_are_found(self):
         with tempfile.TemporaryDirectory() as root:

@@ -90,6 +90,14 @@ without https, or no H.264) gets two pictures a second.
 
 The phone turns off 30 minutes after its last window closed.
 
+The phone draws with the emulator's software graphics (SwiftShader): the
+server's GPU is not in the container. Those crash now and then with some
+apps (a Flutter app at its start, about one start in five with emulator
+37.3.10; every software mode the emulator offers does). The phone then
+starts again by itself and the window says why, up to three times in ten
+minutes; after that it stays off with the reason, and **Try again** starts
+it. Its apps and files are kept either way.
+
 ## Files
 
 | Path | What |
