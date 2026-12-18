@@ -34,9 +34,10 @@ concurrency:
 
 env:
   GH_TOKEN: ${{ github.token }}
-  # RAST release that ships the Rust catalog commands (0.14.1: runtimes
-  # released by this repository, such as PostgreSQL).
-  RAST_VERSION: "0.14.1"
+  # RAST release that ships the Rust catalog commands (0.15.1: every page
+  # of a release repository is read, so a package released long ago stays
+  # listed; 0.14.1 brought runtimes released by this repository).
+  RAST_VERSION: "0.15.1"
 
 jobs:
   discover:
