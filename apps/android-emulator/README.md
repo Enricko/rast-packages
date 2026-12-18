@@ -29,7 +29,13 @@ It looks and works like the emulator in Android Studio:
   - *Phone*: a call or an SMS to the phone from any number.
   - *Fingerprint*: touch the sensor with one of ten fingers.
   - *Device*: what the phone is (model, Android version, screen, memory,
-    storage), with cold boot, power off and wipe data.
+    storage), with cold boot, power off and wipe data. Its model (compact
+    or small phone, Pixel 9, Pixel 9 Pro XL, an open foldable or a tablet:
+    the screen's size and dpi), memory (2–8 GB, up to half the server's)
+    and CPU cores (2–8, the server's processors but two) are chosen there;
+    saving restarts a phone that is on, and its apps and files are kept.
+    Screens over 1920 pixels come to the window as a scaled video; touches
+    keep the phone's own pixels.
   - *Shortcuts*: the keyboard shortcuts.
 
 Keyboard shortcuts, with Ctrl (⌘ on a Mac): P power, = and - volume, ← and →

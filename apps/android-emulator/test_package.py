@@ -281,6 +281,63 @@ class Crashes(unittest.TestCase):
         self.assertEqual((said, begun), ([], []))
 
 
+class Settings(unittest.TestCase):
+    """The model, memory and cores the device panel offers and keeps."""
+
+    CONFIG = "AvdId=rast-phone\nhw.cpu.ncore=4\nhw.ramSize=2048\nhw.lcd.width=720\nhw.lcd.height=1600\nhw.lcd.density=320\nhw.gpu.mode=swiftshader\n"
+
+    def test_the_phone_is_one_of_the_models(self):
+        phone_now = phone.device_of(self.CONFIG)
+        self.assertEqual((phone_now["model"], phone_now["memory"], phone_now["cores"]), ("compact", 2048, 4))
+        self.assertEqual(phone.device_of(self.CONFIG.replace("density=320", "density=300"))["model"], "")
+
+    def test_the_server_bounds_the_choices(self):
+        now = phone.device_of(self.CONFIG)
+        big = phone.choices(32_000, 12, now)
+        self.assertEqual(big["memory"], [2048, 3072, 4096, 6144, 8192])
+        self.assertEqual(big["cores"], [2, 4, 6, 8])
+        small = phone.choices(4096, 4, now)
+        # Up to half the memory, all processors but two; the phone's own always.
+        self.assertEqual((small["memory"], small["cores"]), ([2048], [2, 4]))
+        self.assertEqual([m["id"] for m in big["models"]][0], "compact")
+
+    def test_a_choice_changes_those_lines_only(self):
+        offered = phone.choices(32_000, 12, phone.device_of(self.CONFIG))
+        after = phone.with_settings(self.CONFIG, offered, {"model": "tablet", "memory": 4096, "cores": 6})
+        seen = phone.device_of(after)
+        self.assertEqual(
+            (seen["model"], seen["width"], seen["height"], seen["density"], seen["memory"], seen["cores"]),
+            ("tablet", 2560, 1600, 320, 4096, 6),
+        )
+        self.assertIn("hw.gpu.mode=swiftshader\n", after)
+        self.assertTrue(after.startswith("AvdId=rast-phone\n"))
+        # A config without the lines gets them.
+        self.assertEqual(phone.device_of(phone.with_settings("AvdId=x\n", offered, {"model": "pixel-9", "memory": 2048, "cores": 2}))["model"], "pixel-9")
+
+    def test_only_what_is_offered(self):
+        offered = phone.choices(4096, 4, phone.device_of(self.CONFIG))
+        for wrong in (
+            {"model": "iphone", "memory": 2048, "cores": 2},
+            {"model": "compact", "memory": 8192, "cores": 2},
+            {"model": "compact", "memory": 2048, "cores": 8},
+            {"model": "compact", "memory": "2048", "cores": 2},
+            {"model": "compact", "memory": 2048, "cores": True},
+            {"model": "compact\nhw.gpu.mode=host", "memory": 2048, "cores": 2},
+        ):
+            with self.assertRaises(ValueError, msg=wrong):
+                phone.with_settings(self.CONFIG, offered, wrong)
+
+    def test_touches_and_video_follow_the_screen(self):
+        tablet = (2560, 1600)
+        self.assertEqual(phone.turned_size(1, tablet), (1600, 2560))
+        self.assertEqual(phone.on_panel(0, 0, 0, tablet), (0, 0))
+        self.assertEqual(phone.on_panel(10, 20, 1, tablet), (2539, 10))
+        self.assertEqual(phone.on_panel(99999, 99999, 2, tablet), (0, 0))
+        self.assertEqual(phone.video_size(720, 1600), (720, 1600))
+        self.assertEqual(phone.video_size(2560, 1600), (1920, 1200))
+        self.assertEqual(phone.video_size(1344, 2992), (862, 1920))
+
+
 class Package(unittest.TestCase):
     def test_googles_files_are_found(self):
         with tempfile.TemporaryDirectory() as root:

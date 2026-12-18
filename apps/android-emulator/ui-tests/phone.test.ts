@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { COMMANDS, createCommands } from "../src/apps/android/commands";
-import { readPlace, SHORTCUTS } from "../src/apps/android/data";
+import { memoryLabel, modelLabel, readPlace, SHORTCUTS } from "../src/apps/android/data";
 import { TOOL_ICONS } from "../src/apps/android/icons";
 import { codecOf, phoneKey, phonePoint, shortcut, shortcutLabel, typed } from "../src/apps/android/keys";
 import { deviceLayout, MARGIN, zoomLabel, zoomStep, ZOOMS } from "../src/apps/android/layout";
@@ -119,4 +119,20 @@ test("a place is a latitude and a longitude", () => {
   assert.equal(readPlace("", "0"), null);
   assert.equal(readPlace("north", "0"), null);
   assert.ok(TOOL_ICONS.includes("rotateLeft") && TOOL_ICONS.includes("camera"));
+});
+
+test("the device panel names its models and memory", () => {
+  assert.equal(memoryLabel(2048), "2 GB");
+  assert.equal(memoryLabel(3072), "3 GB");
+  assert.equal(memoryLabel(1536), "1.5 GB");
+  assert.equal(modelLabel({ id: "pixel-9", name: "Pixel 9", width: 1080, height: 2424, density: 420 }), "Pixel 9 — 1080 × 2424, 420 dpi");
+});
+
+test("a tablet or a tall phone fits the window", () => {
+  for (const phone of [{ width: 2560, height: 1600 }, { width: 1344, height: 2992 }, { width: 2076, height: 2152 }]) {
+    const view = { width: 540, height: 880 };
+    const fit = deviceLayout(view, phone, "fit");
+    assert.ok(fit.frame.width <= view.width - 2 * MARGIN + 1 && fit.frame.height <= view.height - 2 * MARGIN + 1, JSON.stringify(fit));
+    assert.ok(Math.abs(fit.screen.width / fit.screen.height - phone.width / phone.height) < 0.01);
+  }
 });

@@ -55,6 +55,21 @@ ADB = SDK / "platform-tools" / "adb"
 SERIAL = "emulator-5554"
 CONSOLE = 5554
 WIDTH, HEIGHT, DENSITY = 720, 1600, 320
+# The models the device panel offers: their screens (Android's natural
+# orientation, dpi). The first is a new phone's.
+MODELS = (
+    {"id": "compact", "name": "Compact phone", "width": 720, "height": 1600, "density": 320},
+    {"id": "small", "name": "Small phone", "width": 720, "height": 1280, "density": 320},
+    {"id": "pixel-9", "name": "Pixel 9", "width": 1080, "height": 2424, "density": 420},
+    {"id": "pixel-9-pro-xl", "name": "Pixel 9 Pro XL", "width": 1344, "height": 2992, "density": 480},
+    {"id": "foldable", "name": "Foldable, open", "width": 2076, "height": 2152, "density": 390},
+    {"id": "tablet", "name": "Tablet", "width": 2560, "height": 1600, "density": 320},
+)
+MEMORY_CHOICES = (2048, 3072, 4096, 6144, 8192)  # MB
+CORE_CHOICES = (2, 4, 6, 8)
+# The video's longest side: larger screens are sent scaled (the touches
+# keep the phone's own pixels).
+VIDEO_SIDE = 1920
 BIT_RATE = 4_000_000
 BOOT_LIMIT = 300
 # The emulator stopping by itself (its software graphics crash with some
@@ -379,17 +394,31 @@ def text_pieces(text: str) -> list:
     return [piece.replace(" ", "%s") for piece in pieces if piece]
 
 
-def turned_size(rotation: int) -> tuple:
-    return (HEIGHT, WIDTH) if rotation % 2 else (WIDTH, HEIGHT)
+def turned_size(rotation: int, size: tuple = (WIDTH, HEIGHT)) -> tuple:
+    """The picture's size with the phone turned (`size`: its panel's)."""
+    width, height = size
+    return (height, width) if rotation % 2 else (width, height)
 
 
-def on_panel(x: float, y: float, rotation: int) -> tuple:
+def on_panel(x: float, y: float, rotation: int, size: tuple = (WIDTH, HEIGHT)) -> tuple:
     """A point of the picture as the person sees it, on the phone's panel,
     which does not turn (`rotation`: Android's, in quarter turns)."""
-    width, height = turned_size(rotation)
+    panel_width, panel_height = size
+    width, height = turned_size(rotation, size)
     x = min(max(int(x), 0), width - 1)
     y = min(max(int(y), 0), height - 1)
-    return ((x, y), (WIDTH - 1 - y, x), (WIDTH - 1 - x, HEIGHT - 1 - y), (y, HEIGHT - 1 - x))[rotation]
+    return (
+        (x, y), (panel_width - 1 - y, x), (panel_width - 1 - x, panel_height - 1 - y), (y, panel_height - 1 - x)
+    )[rotation]
+
+
+def video_size(width: int, height: int) -> tuple:
+    """The video's size for a picture of `width` × `height`: the same, or
+    scaled to VIDEO_SIDE on its longest side (even numbers, as encoders
+    want)."""
+    scale = min(1.0, VIDEO_SIDE / max(width, height))
+    even = lambda n: max(2, int(n * scale) // 2 * 2)  # noqa: E731
+    return even(width), even(height)
 
 
 def number_in(message: dict, name: str, low: float, high: float) -> float:
@@ -487,16 +516,65 @@ def device_of(config: str) -> dict:
     """The phone as the window's device panel shows it (its config.ini)."""
     seen = dict(line.split("=", 1) for line in config.splitlines() if "=" in line)
     number = lambda key, default: int(seen[key]) if seen.get(key, "").isdigit() else default  # noqa: E731
+    width, height = number("hw.lcd.width", WIDTH), number("hw.lcd.height", HEIGHT)
+    density = number("hw.lcd.density", DENSITY)
+    model = next(
+        (m["id"] for m in MODELS if (m["width"], m["height"], m["density"]) == (width, height, density)), ""
+    )
     return {
         "name": seen.get("avd.ini.displayname", "RAST phone"),
         "android": "Android 14.0", "api": 34,
         "abi": seen.get("abi.type", "x86_64"),
-        "width": number("hw.lcd.width", WIDTH), "height": number("hw.lcd.height", HEIGHT),
-        "density": number("hw.lcd.density", DENSITY),
+        "width": width, "height": height, "density": density, "model": model,
         "memory": number("hw.ramSize", 2048), "cores": number("hw.cpu.ncore", 4),
         "storage": seen.get("disk.dataPartition.size", "6G"),
         "serial": SERIAL,
     }
+
+
+def choices(memory_mb: int, cpus: int, phone: dict) -> dict:
+    """What the device panel offers on a server with `memory_mb` of memory
+    and `cpus` processors: up to half its memory, and its processors but two;
+    the phone's own memory and cores (`phone`, device_of's) always."""
+    memory = {m for m in MEMORY_CHOICES if m <= max(memory_mb // 2, MEMORY_CHOICES[0])}
+    cores = {c for c in CORE_CHOICES if c <= max(cpus - 2, CORE_CHOICES[0])}
+    return {
+        "models": [dict(m) for m in MODELS],
+        "memory": sorted(memory | {phone["memory"]}),
+        "cores": sorted(cores | {phone["cores"]}),
+    }
+
+
+def with_settings(config: str, offered: dict, message: dict) -> str:
+    """config.ini with the model, memory and cores the person chose (each one
+    of what is `offered`); other lines stay as they are."""
+    model = next((m for m in offered["models"] if m["id"] == message.get("model")), None)
+    if model is None:
+        raise ValueError(f"choose a model: {', '.join(m['id'] for m in offered['models'])}")
+    memory, cores = message.get("memory"), message.get("cores")
+    if isinstance(memory, bool) or memory not in offered["memory"]:
+        raise ValueError(f"choose memory in MB: {', '.join(map(str, offered['memory']))}")
+    if isinstance(cores, bool) or cores not in offered["cores"]:
+        raise ValueError(f"choose CPU cores: {', '.join(map(str, offered['cores']))}")
+    wanted = {
+        "hw.lcd.width": model["width"], "hw.lcd.height": model["height"], "hw.lcd.density": model["density"],
+        "hw.ramSize": memory, "hw.cpu.ncore": cores,
+    }
+    lines = []
+    for line in config.splitlines():
+        key = line.split("=", 1)[0]
+        if key in wanted:
+            line = f"{key}={wanted.pop(key)}"
+        lines.append(line)
+    lines += [f"{key}={value}" for key, value in wanted.items()]
+    return "".join(f"{line}\n" for line in lines)
+
+
+def server_memory_mb() -> int:
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (1 << 20)
+    except (OSError, ValueError):
+        return 4096
 
 
 def screenshot_name(now: datetime.datetime) -> str:
@@ -521,6 +599,8 @@ class Phone:
         self.work = None
         self.watching = []
         self.crashes = []
+        # The panel's size: the phone's settings, read at each start.
+        self.size = (WIDTH, HEIGHT)
         self.rotation = 0
         # The rotation the person chose (Android's, quarter turns); 0 lets
         # apps turn the screen as they like.
@@ -541,7 +621,7 @@ class Phone:
         }
 
     async def set(self, state: str, **more) -> None:
-        width, height = turned_size(self.rotation)
+        width, height = turned_size(self.rotation, self.size)
         self.state = {"state": state, "width": width, "height": height, **more}
         await self.tell(type="state", **self.state)
 
@@ -635,8 +715,10 @@ class Phone:
         await self.off()
         started = time.monotonic()
         self.rotation, self.locked = 0, 0
-        await self.set("booting", **({"note": note} if note else {}))
         write_phone(AVDS)
+        phone = device_of(self.config_text())
+        self.size = (phone["width"], phone["height"])
+        await self.set("booting", **({"note": note} if note else {}))
         quiet = {"stdin": asyncio.subprocess.DEVNULL, "stdout": None, "stderr": None}
         await self.start_adb()
         self.emulator = await asyncio.create_subprocess_exec(
@@ -845,13 +927,35 @@ class Phone:
         file.write_bytes(picture)
         return f"/{file.relative_to(HOME)}"
 
-    def device(self) -> dict:
-        config = AVDS / f"{AVD}.avd" / "config.ini"
+    def config_text(self) -> str:
         try:
-            text = config.read_text()
+            return (AVDS / f"{AVD}.avd" / "config.ini").read_text()
         except OSError:
-            text = ""
-        return {**device_of(text), "state": self.state.get("state")}
+            return ""
+
+    def offered(self) -> dict:
+        return choices(server_memory_mb(), os.cpu_count() or 2, device_of(self.config_text()))
+
+    def device(self) -> dict:
+        return {**device_of(self.config_text()), "state": self.state.get("state"), "choices": self.offered()}
+
+    async def settings(self, message: dict) -> dict:
+        """The model, memory and cores the person chose: kept in the phone's
+        config.ini; a phone that is on starts again with them."""
+        if self.state["state"] in ("licence", "installing"):
+            raise OSError("The phone is not set up yet.")
+        if self.work and not self.work.done():
+            raise OSError("The phone is starting; choose again in a moment.")
+        write_phone(AVDS)
+        config = AVDS / f"{AVD}.avd" / "config.ini"
+        before = config.read_text()
+        after = with_settings(before, self.offered(), message)
+        if after != before:
+            config.write_text(after)
+            log("the phone's settings changed:", {k: message.get(k) for k in ("model", "memory", "cores")})
+            if self.state["state"] in ("ready", "booting"):
+                self.begin(self.boot("The phone is starting again with its new settings."))
+        return self.device()
 
     async def power_off(self) -> None:
         await self.off()
@@ -879,7 +983,7 @@ class Phone:
         self.console = (asyncio.create_task(drain()), writer)
 
     def touch(self, x: float, y: float, down: bool) -> None:
-        x, y = on_panel(x, y, self.rotation)
+        x, y = on_panel(x, y, self.rotation, self.size)
         if self.console:
             self.console[1].write(f"event mouse {x} {y} 0 {int(down)}\r\n".encode())
 
@@ -994,6 +1098,8 @@ class Phone:
             return self.begin(self.start())
         if kind == "device":
             return self.device()
+        if kind == "settings":
+            return await self.settings(message)
         if kind == "wipe":
             if self.state["state"] in ("licence", "installing"):
                 raise OSError("The phone is not set up yet.")
@@ -1064,9 +1170,12 @@ class Phone:
     async def record(self) -> None:
         while self.watched():
             began = time.monotonic()
+            picture = turned_size(self.rotation, self.size)
+            scaled = video_size(*picture)
+            size = f" --size {scaled[0]}x{scaled[1]}" if scaled != picture else ""
             process = await asyncio.create_subprocess_exec(
                 str(ADB), "-s", SERIAL, "exec-out",
-                f"screenrecord --output-format=h264 --bit-rate {BIT_RATE} --time-limit 0 -",
+                f"screenrecord --output-format=h264 --bit-rate {BIT_RATE}{size} --time-limit 0 -",
                 env=self.env, stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=1 << 22,
             )
