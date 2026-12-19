@@ -2839,7 +2839,7 @@ async fn shared_export_table(
 mod tests {
     #[test]
     fn a_databases_own_words_reach_the_window() {
-        let answer = upstream("You have an error in your SQL syntax".into());
+        let answer = super::upstream("You have an error in your SQL syntax".into());
         assert!(answer.status().is_client_error(), "{}", answer.status());
     }
 
