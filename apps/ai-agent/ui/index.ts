@@ -30,6 +30,31 @@ import { createStatisticsView, createTrajectoryView } from "./harness-views";
 import { artifactCard, artifactKey, createArtifactView, type ArtifactView } from "./artifact";
 import { createAttachments, picture, sentFiles } from "./attachments";
 import { askCard } from "./ask";
+import {
+  CHAT_MODES,
+  DraftStore,
+  MessageQueue,
+  PromptHistory,
+  assembleOutgoing,
+  caretOnFirstLine,
+  caretOnLastLine,
+  chatModeSpec,
+  draftHasContent,
+  makePasteChip,
+  modePatch,
+  nextCycleMode,
+  resolveChatMode,
+  shouldCollapsePaste,
+  toComposerCommand,
+  type ChatModeId,
+  type ComposerCommand,
+  type ComposerDraft,
+  type MentionChip,
+  type PasteChip,
+} from "./composer-state";
+import { createActionDock } from "./dock";
+import { createMentionMenu, type MentionScope } from "./mentions";
+import { openPopover, type Popover } from "./popover";
 import { createSlashMenu } from "./slash";
 import { createSidePanel, type TabSpec } from "./panel";
 import { badgeOf, folderOf, isWebUrl, kindLabel, looksLikePath, viewOfChatFile, viewOfLink, viewOfPath, viewOfUrl, type ViewTarget } from "./view";
@@ -54,11 +79,10 @@ import {
   maySkipAsking,
   messageText,
   messageFiles,
-  PERMISSION_MODES,
-  permissionMode,
   pickWrittenFiles,
   TOOL_INFO,
   chatArtifacts,
+  compactBlockOf,
   fileUrl,
   openAppTarget,
   toolArgument,
@@ -66,12 +90,14 @@ import {
   wholeMessage,
   toolBlocks,
   upsertMessage,
+  type CompactBlock,
   type ContentBlock,
   type Conversation,
   type ConversationDetail,
   type ArtifactHistoryItem,
   type ConversationEvent,
   type DeltaEvent,
+  type FileBlock,
   type JobEvent,
   type SubagentEvent,
   type SubagentSummary,
@@ -266,23 +292,31 @@ function mountAgentApp(ctx: AppContext): AppInstance {
 
   const sideTabChats = h(
     "button",
-    { class: "ai-side-tab is-active", type: "button", onClick: () => setSideMode("chats") },
+    { class: "ai-side-tab is-active", type: "button", title: "Chats", ariaLabel: "Chats", onClick: () => setSideMode("chats") },
     iconSvg("compose", 13),
-    h("span", {}, "Chats"),
   );
   const sideTabArtifacts = h(
     "button",
-    { class: "ai-side-tab", type: "button", onClick: () => setSideMode("artifacts") },
+    { class: "ai-side-tab", type: "button", title: "Artifacts", ariaLabel: "Artifacts", onClick: () => setSideMode("artifacts") },
     iconSvg("layers", 13),
-    h("span", {}, "Artifacts"),
   );
-  const sideTabs = h("div", { class: "ai-side-tabs", role: "tablist" }, sideTabChats, sideTabArtifacts);
+  const sideTabs = h("div", { class: "ai-side-tabs", role: "tablist", ariaLabel: "Sidebar view" }, sideTabChats, sideTabArtifacts);
 
   const filterRow = h("div", { class: "ai-filter-row" });
+  function activeChatCount(): number {
+    return shownChats().filter(
+      (c) =>
+        !c.parentId &&
+        (c.groupId ?? null) === shownSpace &&
+        (shownSpace || !shownWorkspace || c.workspaceId === shownWorkspace) &&
+        Boolean(c.running || c.waiting || (c.activeSubagents && c.activeSubagents > 0) || (c.activeJobs && c.activeJobs > 0)),
+    ).length;
+  }
   function renderChatFilters(): void {
-    const specs: Array<{ id: ChatFilter; label: string }> = [
+    const activeCount = activeChatCount();
+    const specs: Array<{ id: ChatFilter; label: string; badge?: number }> = [
       { id: "all", label: "All" },
-      { id: "running", label: "Active" },
+      { id: "running", label: "Active", badge: activeCount },
       { id: "pinned", label: "Pinned" },
     ];
     filterRow.replaceChildren(
@@ -298,7 +332,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
               renderList();
             },
           },
-          f.label,
+          h("span", {}, f.label),
+          f.badge ? h("span", { class: "ai-filter-count" }, String(f.badge)) : null,
         ),
       ),
     );
@@ -391,14 +426,13 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     h(
       "div",
       { class: "ai-brand" },
-      h("span", { class: "ai-brand-icon" }, appIconSvg("agent", "activity", 22)),
+      h("span", { class: "ai-brand-icon" }, appIconSvg("agent", "activity", 20)),
       h("span", { class: "ai-brand-name" }, "RAST AI"),
       sideClose,
     ),
-    wsSwitch,
     newButton,
-    sideTabs,
-    h("label", { class: "ai-search-wrap" }, iconSvg("search", 14), search),
+    h("div", { class: "ai-side-controls" }, wsSwitch, sideTabs),
+    h("label", { class: "ai-search-wrap" }, iconSvg("search", 13), search),
     filterRow,
     list,
     artifactsHub.el,
@@ -430,6 +464,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     iconSvg("layers", 15),
     h("span", { class: "ai-panel-count hidden" }),
   );
+  const headNavSlot = h("div", { class: "ai-head-nav-slot" });
   const headPillsSlot = h("div", { class: "ai-head-pills-slot" });
   const head = h(
     "header",
@@ -437,6 +472,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     sideToggle,
     headAvatar,
     h("div", { class: "ai-head-text" }, titleEl, h("span", { class: "ai-head-sub" }, subEl, ownerEl)),
+    headNavSlot,
     headPillsSlot,
     panelButton,
     menuButton,
@@ -454,45 +490,328 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   const input = h("textarea", {
     class: "ai-input",
     rows: 1,
-    placeholder: "Message, or / for commands",
+    placeholder: "Message RAST AI… (@ files, / commands, Shift+Tab mode)",
     ariaLabel: "Message",
     spellcheck: true,
   }) as HTMLTextAreaElement;
-  // `/` at the start: RAST AI's commands and the skills.
+
+  // Power-user composer state: per-chat drafts, prompt history, active
+  // command pill, @ mention chips, collapsible paste chips, follow-up queue.
+  const draftStore = new DraftStore();
+  const promptHistory = new PromptHistory();
+  const messageQueue = new MessageQueue();
+  let activeDraftKey = "__new__";
+  let activeCommand: ComposerCommand | null = null;
+  let activeMentions: MentionChip[] = [];
+  let activePastes: PasteChip[] = [];
+  let pasteSeq = 1;
+  let pastePopover: Popover | null = null;
+  let compacting = false;
+  let queueDraining = false;
+  let interruptAndSendId: string | null = null;
+  let activeHarnessTab: HarnessTab = "chat";
+
+  const contextStrip = h("div", { class: "ai-context-strip hidden", role: "list", ariaLabel: "Active context" });
+
+  function currentDraft(): ComposerDraft {
+    return {
+      text: input.value,
+      command: activeCommand,
+      mentions: activeMentions,
+      pastes: activePastes,
+    };
+  }
+
+  function saveCurrentDraft(): void {
+    draftStore.set(activeDraftKey, currentDraft());
+  }
+
+  function renderContextStrip(): void {
+    const nodes: HTMLElement[] = [];
+    if (activeCommand) {
+      const cmd = activeCommand;
+      nodes.push(
+        h(
+          "span",
+          { class: "ai-ctx-pill is-command", role: "listitem", title: cmd.description || `/${cmd.name}` },
+          iconSvg(cmd.icon || "sparkle", 12),
+          h("span", { class: "ai-ctx-pill-label" }, `/${cmd.name}`),
+          h(
+            "button",
+            {
+              class: "ai-ctx-pill-x",
+              type: "button",
+              title: `Remove /${cmd.name}`,
+              ariaLabel: `Remove /${cmd.name}`,
+              onClick: () => {
+                activeCommand = null;
+                renderContextStrip();
+                saveCurrentDraft();
+                updateComposer();
+                input.focus();
+              },
+            },
+            iconSvg("close", 11),
+          ),
+        ),
+      );
+    }
+    for (const mention of activeMentions) {
+      const icon = mention.kind === "folder" ? "folder" : mention.kind === "file" ? "file" : "sparkle";
+      const tip = mention.path ? `${mention.place === "server" ? "Server: " : ""}${mention.path}` : mention.label;
+      nodes.push(
+        h(
+          "span",
+          { class: `ai-ctx-pill is-mention is-${mention.kind}`, role: "listitem", title: tip },
+          mention.kind === "agent" ? agentAvatar(mention.label, 14) : iconSvg(icon, 12),
+          h("span", { class: "ai-ctx-pill-label" }, `@${mention.label}`),
+          h(
+            "button",
+            {
+              class: "ai-ctx-pill-x",
+              type: "button",
+              title: `Remove @${mention.label}`,
+              ariaLabel: `Remove @${mention.label}`,
+              onClick: () => {
+                activeMentions = activeMentions.filter((m) => m.id !== mention.id);
+                renderContextStrip();
+                saveCurrentDraft();
+                updateComposer();
+                input.focus();
+              },
+            },
+            iconSvg("close", 11),
+          ),
+        ),
+      );
+    }
+    for (const paste of activePastes) {
+      const pill = h(
+        "span",
+        { class: "ai-ctx-pill is-paste", role: "listitem", title: "Click to preview or expand pasted text" },
+        h(
+          "button",
+          {
+            class: "ai-ctx-pill-main",
+            type: "button",
+            onClick: (event) => {
+              const anchor = event.currentTarget as HTMLElement;
+              pastePopover?.close();
+              const view = h(
+                "div",
+                { class: "ai-paste-pop" },
+                h(
+                  "div",
+                  { class: "ai-paste-pop-head" },
+                  h("strong", {}, `Pasted #${paste.index}`),
+                  h("span", { class: "small muted" }, `${paste.lines} lines · ${paste.chars.toLocaleString()} chars`),
+                ),
+                h("pre", { class: "ai-paste-pop-body" }, paste.text),
+                h(
+                  "div",
+                  { class: "ai-paste-pop-foot" },
+                  h(
+                    "button",
+                    {
+                      class: "btn btn-sm",
+                      type: "button",
+                      onClick: () => {
+                        pastePopover?.close();
+                        activePastes = activePastes.filter((p) => p.id !== paste.id);
+                        const sep = input.value && !input.value.endsWith("\n") ? "\n" : "";
+                        input.value = `${input.value}${sep}${paste.text}`;
+                        renderContextStrip();
+                        autoGrow();
+                        saveCurrentDraft();
+                        updateComposer();
+                        input.focus();
+                      },
+                    },
+                    "Expand into box",
+                  ),
+                  h(
+                    "button",
+                    {
+                      class: "btn btn-ghost btn-sm",
+                      type: "button",
+                      onClick: () => void copyText(paste.text).then((ok) => ok && ctx.toast.success("Copied.")),
+                    },
+                    "Copy",
+                  ),
+                ),
+              );
+              pastePopover = openPopover(ctx.root, anchor, view, {
+                className: "ai-paste-popover",
+                label: `Pasted text ${paste.index}`,
+                onClose: () => {
+                  pastePopover = null;
+                },
+              });
+            },
+          },
+          iconSvg("paste", 12),
+          h("span", { class: "ai-ctx-pill-label" }, `Pasted #${paste.index} · ${paste.lines}L`),
+        ),
+        h(
+          "button",
+          {
+            class: "ai-ctx-pill-x",
+            type: "button",
+            title: "Remove pasted text",
+            ariaLabel: `Remove pasted text ${paste.index}`,
+            onClick: () => {
+              pastePopover?.close();
+              activePastes = activePastes.filter((p) => p.id !== paste.id);
+              renderContextStrip();
+              saveCurrentDraft();
+              updateComposer();
+              input.focus();
+            },
+          },
+          iconSvg("close", 11),
+        ),
+      );
+      nodes.push(pill);
+    }
+    contextStrip.classList.toggle("hidden", nodes.length === 0);
+    contextStrip.replaceChildren(...nodes);
+  }
+
+  function restoreDraftFor(key: string, saveOld = true): void {
+    if (saveOld) saveCurrentDraft();
+    pastePopover?.close();
+    activeDraftKey = key;
+    const saved = draftStore.get(key);
+    input.value = saved.text;
+    activeCommand = saved.command;
+    activeMentions = saved.mentions;
+    activePastes = saved.pastes;
+    promptHistory.reset();
+    renderContextStrip();
+    autoGrow();
+  }
+
+  function clearActiveDraft(): void {
+    pastePopover?.close();
+    input.value = "";
+    activeCommand = null;
+    activeMentions = [];
+    activePastes = [];
+    draftStore.clear(activeDraftKey);
+    promptHistory.reset();
+    renderContextStrip();
+    autoGrow();
+  }
+
+  function mentionScope(): MentionScope {
+    const chatSpace = current
+      ? current.conversation.groupId
+        ? (current.space ?? spaceById(current.conversation.groupId))
+        : null
+      : spaceById(draftSpace);
+    if (chatSpace) {
+      return { place: "files", root: chatSpace.folder || "/", label: chatSpace.name };
+    }
+    const ws = workspaces.byId(chatWorkspace());
+    if (ws) {
+      return { place: ws.place, root: ws.path || "/", label: ws.name };
+    }
+    return { place: "files", root: "/", label: "Home" };
+  }
+
+  // `@` mentions: workspace files, folders, and agents.
+  const mentions = createMentionMenu(ctx, {
+    input,
+    scope: () => mentionScope(),
+    agents: () => options?.agents ?? [],
+    onPick: (chip) => {
+      if (!activeMentions.some((m) => m.id === chip.id)) {
+        activeMentions = [...activeMentions, chip];
+      }
+      renderContextStrip();
+      saveCurrentDraft();
+      updateComposer();
+    },
+  });
+
+  // `/` grouped command palette: prompt commands become removable pills;
+  // quick actions run immediately.
   const slash = createSlashMenu({
     input,
     commands: () => options?.commands ?? [],
     onAction: (name) => {
-      if (name === "new") openNew();
+      void runSlashAction(name);
+    },
+    onPickCommand: (command) => {
+      activeCommand = toComposerCommand(command);
+      renderContextStrip();
+      saveCurrentDraft();
+      updateComposer();
     },
   });
+
+  const mentionBtn = h(
+    "button",
+    {
+      class: "ai-bar-btn ai-bar-mention",
+      type: "button",
+      title: "Mention file, folder, or agent (@)",
+      ariaLabel: "Mention file, folder, or agent",
+      onClick: () => mentions.openFromButton(),
+    },
+    h("span", { class: "ai-bar-glyph" }, "@"),
+  );
+  const slashBtn = h(
+    "button",
+    {
+      class: "ai-bar-btn ai-bar-slash",
+      type: "button",
+      title: "Commands & skills (/)",
+      ariaLabel: "Commands and skills",
+      onClick: () => slash.openFromButton(),
+    },
+    h("span", { class: "ai-bar-glyph" }, "/"),
+  );
+  const stopButton = h(
+    "button",
+    {
+      class: "btn btn-icon ai-stop-inline hidden",
+      type: "button",
+      title: "Stop reply (Esc)",
+      ariaLabel: "Stop reply",
+      onClick: () => void stop(),
+    },
+    iconSvg("stop", 14),
+  );
   const sendButton = h(
     "button",
     { class: "btn btn-primary btn-icon ai-send", type: "button", title: "Send (Enter)", ariaLabel: "Send" },
-    iconSvg("arrowUp", 17),
+    iconSvg("arrowUp", 16),
   );
-  // What may run without asking, and how hard the model thinks.
+  // Mode & permissions pill in the status rail (cycled with Shift+Tab).
+  const guardIcon = h("span", { class: "ai-guard-icon" }, iconSvg("shield", 12));
   const guardLabel = h("span", { class: "ai-chip-label" });
+  const guardKbd = h("kbd", { class: "ai-kbd" }, "Shift+Tab");
   const guard = h(
     "button",
-    { class: "ai-chip ai-guard", type: "button", title: "What the agent may do without asking", ariaLabel: "Permissions" },
-    iconSvg("shield", 13),
+    { class: "ai-rail-chip ai-guard", type: "button", title: "Mode & permissions (Shift+Tab to cycle)", ariaLabel: "Mode and permissions" },
+    guardIcon,
     guardLabel,
-    iconSvg("chevronDown", 12),
+    guardKbd,
   );
   guard.setAttribute("aria-haspopup", "menu");
   const composerNote = h("div", { class: "ai-composer-note small muted" });
-  // The chat's workspace: its folder, and a menu to move the chat.
+  // The chat's workspace pill in the status rail.
+  const wsChipIcon = h("span", { class: "ai-ws-chip-icon" }, iconSvg("folder", 12));
   const wsChipLabel = h("span", { class: "ai-chip-label" });
   const wsChip = h(
     "button",
-    { class: "ai-chip ai-ws-chip", type: "button", title: "Workspace", ariaLabel: "Workspace" },
-    iconSvg("folder", 13),
+    { class: "ai-rail-chip ai-ws-chip", type: "button", title: "Workspace", ariaLabel: "Workspace" },
+    wsChipIcon,
     wsChipLabel,
   );
   wsChip.setAttribute("aria-haspopup", "dialog");
   wsChip.addEventListener("click", () => {
-    // A group's chat stays in the group's folder.
     if (groupChat()) return;
     workspaces.menu(wsChip, {
       current: chatWorkspace(),
@@ -501,10 +820,9 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       onPick: (id) => void setChatWorkspace(id),
     });
   });
-  // Files for the next message: the attach button, a drop on the chat or a
-  // paste; they upload at once and wait above the text.
+  // Files for the next message: the + button, a drop on the chat or a paste.
   const attachments = createAttachments(ctx, () => updateComposer(), () => options?.fileLimit ?? DEFAULT_FILE_LIMIT);
-  // The model and how hard it thinks: one chip with a menu.
+  // Split direct Model picker + inline 1-click Effort selector.
   const modelMenu = createModelMenu({
     root: ctx.root,
     picker,
@@ -517,27 +835,73 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     },
     onEffort: (effort) => void setEffort(effort),
   });
-  // What the chat used and the limits of the provider answering.
+  // Workbench status rail below the composer card.
   const usage = createUsageBar(ctx, {
     root: ctx.root,
+    leftControls: [wsChip, guard],
     messages: () => current?.messages ?? [],
     providerId: () => answering().providerId,
     model: () => answering().model,
+    canCompact: () => canCompactNow(),
+    onCompact: () => void compactChat(),
   });
-  const composer = h(
+  // Pinned interactive Ask-Question sheet, scroll-aware Tool Approval bar, &
+  // queued follow-up messages dock.
+  const dock = createActionDock({
+    appName: (id) => appName(id),
+    onDecide: (call, decision, always) => void decide(call, decision, always),
+    onAnswerAsk: (call, answers) => void decide(call, "answer", false, answers),
+    onJumpToCall: (callId) => {
+      const target = thread.querySelector<HTMLElement>(`[data-call="${CSS.escape(callId)}"]`);
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        target.querySelector<HTMLElement>("input, button")?.focus({ preventScroll: true });
+      }
+    },
+    onEditQueued: (itemId) => {
+      if (!current) return;
+      const removed = messageQueue.remove(current.conversation.id, itemId);
+      if (!removed) return;
+      input.value = removed.draft.text;
+      activeCommand = removed.draft.command;
+      activeMentions = removed.draft.mentions;
+      activePastes = removed.draft.pastes;
+      if (removed.files.length) attachments.restoreReady(removed.files);
+      renderContextStrip();
+      autoGrow();
+      saveCurrentDraft();
+      updateComposer();
+      input.focus();
+    },
+    onInterruptQueued: (itemId) => {
+      if (!current) return;
+      interruptAndSendId = itemId;
+      void stop();
+    },
+    onRemoveQueued: (itemId) => {
+      if (!current) return;
+      messageQueue.remove(current.conversation.id, itemId);
+      updateComposer();
+    },
+  });
+
+  const inputWrap = h(
     "div",
-    { class: "ai-composer" },
-    composerNote,
+    { class: "ai-input-wrap" },
+    slash.el,
+    mentions.el,
+    contextStrip,
+    attachments.tray,
+    input,
     h(
       "div",
-      { class: "ai-input-wrap" },
-      slash.el,
-      attachments.tray,
-      input,
-      h("div", { class: "ai-composer-bar" }, attachments.button, wsChip, modelMenu.button, guard, sendButton),
+      { class: "ai-composer-bar" },
+      h("div", { class: "ai-bar-left" }, attachments.button, mentionBtn, slashBtn),
+      h("div", { class: "ai-bar-right" }, modelMenu.modelButton, modelMenu.effortButton, stopButton, sendButton),
     ),
-    usage.el,
   );
+  const composer = h("div", { class: "ai-composer" }, composerNote, dock.el, inputWrap, usage.el);
+  const emptyIdeas = h("div", { class: "ai-empty-ideas hidden" });
   const dropHint = h("div", { class: "ai-drop-hint", ariaHidden: true }, iconSvg("attach", 22), h("span", {}, "Drop files to add them"));
   const parentBanner = h("div", { class: "ai-parent-banner hidden" });
   const activityCallbacks: ActivityCallbacks = {
@@ -630,19 +994,35 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   };
 
   function syncHarnessTab(tab: HarnessTab): void {
+    activeHarnessTab = tab;
     const isChat = tab === "chat";
     scrollArea.classList.toggle("hidden", !isChat);
     composer.classList.toggle("is-tab-hidden", !isChat);
     trajectoryView.el.classList.toggle("hidden", tab !== "trajectory");
     statisticsView.el.classList.toggle("hidden", tab !== "statistics");
+    syncEmptyLayout();
     if (tab === "trajectory") trajectoryView.update(current, isAdmin);
     if (tab === "statistics") statisticsView.update(current, isAdmin);
+  }
+
+  function syncEmptyLayout(): void {
+    const empty = Boolean(
+      options?.configured &&
+        picker.value &&
+        (!current || current.messages.length === 0) &&
+        activeHarnessTab === "chat" &&
+        !current?.readOnly,
+    );
+    main.classList.toggle("is-empty-chat", empty);
+    emptyIdeas.classList.toggle("hidden", !empty || emptyIdeas.children.length === 0);
+    harnessHeader.subnav.classList.toggle("hidden", !current);
   }
 
   const harnessHeader = createHarnessHeader(ctx, {
     ...activityCallbacks,
     onTabChange: (tab) => syncHarnessTab(tab),
   });
+  headNavSlot.replaceWith(harnessHeader.subnav);
   headPillsSlot.replaceWith(harnessHeader.pills);
   const trajectoryView = createTrajectoryView(activityCallbacks);
   const statisticsView = createStatisticsView();
@@ -650,12 +1030,12 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     "section",
     { class: "ai-main" },
     head,
-    harnessHeader.subnav,
     parentBanner,
     scrollArea,
     trajectoryView.el,
     statisticsView.el,
     composer,
+    emptyIdeas,
     dropHint,
   );
   const settingsHost = h("section", { class: "ai-settings hidden" });
@@ -786,13 +1166,14 @@ function mountAgentApp(ctx: AppContext): AppInstance {
           {
             class: "btn btn-ghost btn-sm ai-parent-back",
             type: "button",
+            title: `Return to ${parentTitle}`,
             onClick: () => void openConversation(parentId),
           },
-          iconSvg("chevronLeft", 14),
-          h("span", {}, `Back to ${parentTitle}`),
+          iconSvg("chevronLeft", 13),
+          h("span", {}, parentTitle),
         ),
-        h("span", { class: "ai-parent-badge" }, iconSvg("sparkle", 12), h("span", {}, `Subagent · ${roleName}`)),
-        h("span", { class: `ai-kind-pill ${isMain ? "is-main" : "is-temp"}` }, isMain ? "Main Agent" : "Temporary"),
+        h("span", { class: "ai-parent-sep", ariaHidden: true }, "/"),
+        h("span", { class: `ai-kind-pill ${isMain ? "is-main" : "is-temp"}` }, isMain ? "Main Agent" : "Subagent"),
       ];
       if (task) bannerNodes.push(h("span", { class: "ai-parent-task small muted", title: task }, task));
       if (!ro && isAdmin && !isMain && current) {
@@ -1088,7 +1469,14 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   const isDrawer = () => getComputedStyle(side).position === "absolute";
   function setDrawer(open: boolean): void {
     ctx.root.classList.toggle("ai-side-open", open);
-    if (open) window.setTimeout(() => newButton.focus({ preventScroll: true }), 30);
+    if (open) {
+      window.setTimeout(() => {
+        const target = side.classList.contains("is-settings")
+          ? settingsNav.querySelector<HTMLElement>(".ai-set-nav-back")
+          : newButton;
+        target?.focus({ preventScroll: true });
+      }, 30);
+    }
   }
   function toggleSide(): void {
     if (isDrawer()) {
@@ -1121,24 +1509,38 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   };
   let draftEffort: Effort = storedEffort();
   let draftAllowed: string[] = [];
-  guard.addEventListener("click", () => {
+  let draftPlanMode = false;
+
+  function activePlanMode(): boolean {
+    return current ? Boolean(current.conversation.planMode) : draftPlanMode;
+  }
+
+  function currentChatMode(): ChatModeId | "custom" {
     const allowed = current ? allowedIn(current.conversation) : draftAllowed;
-    const mode = permissionMode(allowed);
-    const icons: Record<string, string> = { ask: "shield", read: "eye", edit: "edit", act: "network", all: "terminal" };
+    return resolveChatMode(activePlanMode(), allowed);
+  }
+
+  function openModeMenu(): void {
+    const allowed = current ? allowedIn(current.conversation) : draftAllowed;
+    const mode = currentChatMode();
     contextMenu(
       0,
       0,
       [
-        ...PERMISSION_MODES.map((m) => ({
+        ...CHAT_MODES.map((m) => ({
           label: m.label,
-          hint: m.id === "all" ? (isAdmin ? "Also runs commands without asking, as root on this server" : "Also runs commands without asking (they cannot change the server)") : m.hint,
-          icon: icons[m.id],
-          checked: mode?.id === m.id,
-          onClick: () => void setPermissions([...m.tools]),
+          hint:
+            m.id === "all"
+              ? isAdmin
+                ? "Also runs commands without asking, as root on this server"
+                : "Also runs commands without asking (they cannot change the server)"
+              : m.hint,
+          icon: m.icon,
+          checked: mode === m.id,
+          onClick: () => void setMode(m.id),
         })),
-        ...(mode
-          ? []
-          : [
+        ...(mode === "custom"
+          ? [
               {
                 label: "Allowed one by one",
                 hint: allowed.map((name) => TOOL_INFO[name]?.label ?? name).join(", "),
@@ -1146,27 +1548,181 @@ function mountAgentApp(ctx: AppContext): AppInstance {
                 checked: true,
                 onClick: () => undefined,
               },
-            ]),
+            ]
+          : []),
       ],
-      { anchor: guard, ariaLabel: "Permissions" },
+      { anchor: guard, ariaLabel: "Mode and permissions" },
     );
+  }
+
+  guard.addEventListener("click", openModeMenu);
+
+  async function setMode(id: ChatModeId): Promise<void> {
+    const patch = modePatch(id);
+    const allowed = current ? allowedIn(current.conversation) : draftAllowed;
+    if (isAdmin && patch.allowedTools.includes("run_command") && !allowed.includes("run_command")) {
+      const ok = await confirmDialog({
+        title: "Allow everything",
+        message: "The agent will run commands as root on this server without asking, in this chat and in your new chats until you pick another mode. You can still stop a reply, and every command shows in the chat.",
+        confirmLabel: "Allow everything",
+        danger: true,
+        within: ctx.root,
+      });
+      if (!ok) return;
+    }
+    if (!patch.planMode) {
+      void saveDefaults({ allowedTools: patch.allowedTools });
+    }
+    if (!current) {
+      draftPlanMode = patch.planMode;
+      draftAllowed = patch.allowedTools;
+      updateComposer();
+      return;
+    }
+    await patchConversation({ planMode: patch.planMode, allowedTools: patch.allowedTools });
+  }
+
+  async function togglePlanMode(): Promise<void> {
+    const nextPlan = !activePlanMode();
+    if (nextPlan) {
+      await setMode("plan");
+    } else {
+      const fallback = options?.chatDefaults?.allowedTools ?? [];
+      if (!current) {
+        draftPlanMode = false;
+        draftAllowed = [...fallback];
+        updateComposer();
+        return;
+      }
+      await patchConversation({ planMode: false, allowedTools: [...fallback] });
+    }
+  }
+
+  async function cycleMode(): Promise<void> {
+    if (current?.readOnly) return;
+    const next = nextCycleMode(currentChatMode());
+    await setMode(next);
+  }
+
+  function canCompactNow(): boolean {
+    if (!current || current.readOnly || current.conversation.running || compacting) return false;
+    const after = current.conversation.compactedUpTo ?? 0;
+    const finished = current.messages.filter(
+      (m) => m.id > after && m.status !== "streaming" && m.status !== "waiting" && !compactBlockOf(m),
+    );
+    return finished.length >= 2;
+  }
+
+  async function compactChat(instructions = ""): Promise<void> {
+    if (!current) {
+      ctx.toast.info("Start a conversation before compacting.");
+      return;
+    }
+    if (current.readOnly) return;
+    if (current.conversation.running) {
+      ctx.toast.warning("Wait for the current reply to finish before compacting.");
+      return;
+    }
+    if (!canCompactNow()) {
+      ctx.toast.info("Need at least two messages since the last compaction.");
+      return;
+    }
+    if (compacting) return;
+    compacting = true;
+    const chatId = current.conversation.id;
+    updateComposer();
+    try {
+      const res = await ctx.api.post<{
+        conversation: Conversation;
+        message?: Message;
+        count: number;
+      }>(`/api/ai/conversations/${encodeURIComponent(chatId)}/compact`, instructions.trim() ? { instructions: instructions.trim() } : {});
+      if (current?.conversation.id === chatId) {
+        current.conversation = { ...current.conversation, ...res.conversation };
+        if (res.message) upsertMessage(current.messages, res.message);
+        upsertConversation(res.conversation);
+        renderAll(false);
+        followLatest();
+      }
+      ctx.toast.success(`Compacted ${res.count} earlier messages.`);
+    } catch (error) {
+      ctx.toast.error(errorMessage(error));
+    } finally {
+      compacting = false;
+      updateComposer();
+    }
+  }
+
+  async function runSlashAction(name: string, arg = ""): Promise<void> {
+    switch (name) {
+      case "new":
+      case "clear":
+        openNew();
+        break;
+      case "plan-mode":
+        await togglePlanMode();
+        break;
+      case "compact":
+        await compactChat(arg);
+        break;
+      case "model":
+        modelMenu.openModel();
+        break;
+      case "effort":
+        modelMenu.openEffort();
+        break;
+      case "workspace":
+        wsChip.click();
+        break;
+      case "permissions":
+        openModeMenu();
+        break;
+    }
+  }
+
+  ctx.root.addEventListener("keydown", (event) => {
+    if (event.key === "Tab" && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      const win = ctx.root.closest(".window");
+      if (!settingsHost.classList.contains("hidden") || composer.classList.contains("hidden") || dialogOpen(win)) return;
+      if (ctx.root.querySelector(".ai-popover")) return;
+      const target = event.target as HTMLElement | null;
+      if (target && !main.contains(target)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void cycleMode();
+    }
   });
+
   search.addEventListener("input", () => {
     if (sideMode === "chats") renderList();
     searchRefresh.run();
   });
   input.addEventListener("input", () => {
     autoGrow();
+    saveCurrentDraft();
     updateComposer();
     slash.update();
+    mentions.update();
   });
-  // A pasted picture or file joins the message (text pastes as text).
+  // Pasted files attach directly; large multi-line text collapses into a
+  // Claude Code-style expandable paste chip so the chat box stays calm.
   input.addEventListener("paste", (event) => {
     const data = event.clipboardData;
     const files = Array.from(data?.files ?? []);
-    if (!files.length || data?.types.includes("text/plain")) return;
-    event.preventDefault();
-    attachments.add(files);
+    const plain = data?.getData("text/plain") ?? "";
+    if (files.length && !plain) {
+      event.preventDefault();
+      attachments.add(files);
+      return;
+    }
+    if (plain && shouldCollapsePaste(plain)) {
+      event.preventDefault();
+      const chip = makePasteChip(plain, pasteSeq++);
+      activePastes = [...activePastes, chip];
+      renderContextStrip();
+      saveCurrentDraft();
+      updateComposer();
+    }
   });
   // Files dropped anywhere on the chat.
   let dragDepth = 0;
@@ -1198,14 +1754,106 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   });
   input.addEventListener("keydown", (event) => {
     if (slash.keydown(event)) return;
+    if (mentions.keydown(event)) return;
+    if (event.key === "Tab" && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      void cycleMode();
+      return;
+    }
+    if (
+      event.key === "Backspace" &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      input.selectionStart === 0 &&
+      input.selectionEnd === 0
+    ) {
+      if (activeCommand && !input.value) {
+        event.preventDefault();
+        activeCommand = null;
+        renderContextStrip();
+        saveCurrentDraft();
+        updateComposer();
+        return;
+      }
+      if (!input.value && activePastes.length) {
+        event.preventDefault();
+        activePastes = activePastes.slice(0, -1);
+        renderContextStrip();
+        saveCurrentDraft();
+        updateComposer();
+        return;
+      }
+      if (!input.value && activeMentions.length) {
+        event.preventDefault();
+        activeMentions = activeMentions.slice(0, -1);
+        renderContextStrip();
+        saveCurrentDraft();
+        updateComposer();
+        return;
+      }
+    }
+    if (
+      event.key === "ArrowUp" &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      caretOnFirstLine(input.value, input.selectionStart ?? 0)
+    ) {
+      const prev = promptHistory.stepUp(input.value);
+      if (prev !== null) {
+        event.preventDefault();
+        input.value = prev;
+        autoGrow();
+        saveCurrentDraft();
+        updateComposer();
+        input.setSelectionRange(prev.length, prev.length);
+        return;
+      }
+    }
+    if (
+      event.key === "ArrowDown" &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      promptHistory.browsing() &&
+      caretOnLastLine(input.value, input.selectionStart ?? input.value.length)
+    ) {
+      const next = promptHistory.stepDown();
+      if (next !== null) {
+        event.preventDefault();
+        input.value = next;
+        autoGrow();
+        saveCurrentDraft();
+        updateComposer();
+        input.setSelectionRange(next.length, next.length);
+        return;
+      }
+    }
+    if (event.key === "Escape" && current?.conversation.running && !input.value.trim()) {
+      event.preventDefault();
+      void stop();
+      return;
+    }
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
-      void send();
+      if (current?.conversation.running) {
+        enqueueCurrent();
+      } else {
+        void send();
+      }
     }
   });
   sendButton.addEventListener("click", () => {
-    if (current?.conversation.running) void stop();
-    else void send();
+    if (current?.conversation.running) {
+      if (draftHasContent(currentDraft(), attachments.ready().length)) enqueueCurrent();
+      else void stop();
+    } else {
+      void send();
+    }
   });
   picker.addEventListener("change", () => {
     drawPickFace();
@@ -1376,6 +2024,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       if (token !== loadToken || disposed) return;
       const switching = current?.conversation.id !== id;
       if (switching) stowPanel();
+      if (switching) restoreDraftFor(id, Boolean(current) || activeDraftKey === "__new__");
       current = detail;
       if (switching) seenArtifacts = new Set(chatArtifacts(detail.messages).map((a) => a.callId));
       if (switching) seenOpens = doneOpens(detail.messages);
@@ -1406,10 +2055,12 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     loadToken += 1;
     current = null;
     draftAllowed = [];
+    draftPlanMode = false;
     draftEffort = storedEffort();
     applyDefaults();
     draftSpace = shownSpace;
     draftWorkspace = shownSpace ? null : shownWorkspace;
+    restoreDraftFor("__new__", true);
     ctx.saveState({});
     renderAll(true);
     input.focus();
@@ -1418,12 +2069,30 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   /** A new chat with `text` in the message box (another app's "Ask AI"). */
   function askWith(text: string): void {
     openNew();
+    activeCommand = null;
+    activeMentions = [];
+    activePastes = [];
     input.value = text;
+    renderContextStrip();
     autoGrow();
+    saveCurrentDraft();
     updateComposer();
     input.focus();
     input.setSelectionRange(input.value.length, input.value.length);
     input.scrollTop = input.scrollHeight;
+  }
+
+  /** A new chat with an agent (Settings → Agents), remembered as the choice
+   * as picking it in a new chat is. */
+  async function tryAgentInChat(agentId: string): Promise<void> {
+    await loadOptions();
+    if (disposed) return;
+    if (!options?.agents.some((a) => a.id === agentId)) {
+      ctx.toast.warning("This agent's provider is not available to your account right now.");
+      return;
+    }
+    writeChoice(`agent:${agentId}`);
+    openNew();
   }
 
   function openSettings(page?: "agents" | "skills"): void {
@@ -1444,6 +2113,14 @@ function mountAgentApp(ctx: AppContext): AppInstance {
           if (current) saveWindow();
           else ctx.saveState({});
         },
+        onToggleSide: () => toggleSide(),
+        onOptionsChanged: () => void loadOptions(),
+        onTryAgent: (agentId) => void tryAgentInChat(agentId),
+        chatDefaults: () => options?.chatDefaults ?? { effort: "", allowedTools: [] },
+        onChatDefaultsChange: (next) => {
+          if (options) options.chatDefaults = next;
+          updateComposer();
+        },
         openConversation: (id) => void openConversation(id),
       });
     } else {
@@ -1460,6 +2137,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     main.classList.remove("hidden");
     syncPanel();
     updateTitle();
+    void loadOptions();
   }
 
   // ----------------------------------------------------------- actions
@@ -1480,29 +2158,74 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       ...choiceBody(choice),
       effort: draftEffort,
       allowedTools: draftAllowed,
+      planMode: draftPlanMode,
       ...(draftSpace ? { groupId: draftSpace } : draftWorkspace ? { workspaceId: draftWorkspace } : {}),
     });
     const id = created.conversation.id;
     conversations = [created.conversation, ...conversations.filter((c) => c.id !== id)];
     current = { conversation: created.conversation, messages: [], seq: 0, readOnly: false, space: spaceById(created.conversation.groupId) };
+    activeDraftKey = id;
     saveWindow();
     return id;
   }
 
-  async function send(): Promise<void> {
-    const text = input.value.trim();
-    if (text === "/new") {
-      input.value = "";
-      autoGrow();
-      openNew();
+  /** Queue the current composer draft to send automatically once the running reply ends. */
+  function enqueueCurrent(): void {
+    if (!current || current.readOnly) return;
+    if (attachments.busy()) {
+      ctx.toast.warning("Files are still uploading; wait a moment to queue.");
       return;
     }
     const files = attachments.ready();
-    if ((!text && !files.length) || current?.readOnly || current?.conversation.running) return;
-    if (attachments.busy()) {
-      ctx.toast.warning("Files are still uploading; they send once they are ready.");
-      return;
+    const draft = currentDraft();
+    if (!draftHasContent(draft, files.length)) return;
+    messageQueue.enqueue(current.conversation.id, draft, files);
+    attachments.sent();
+    clearActiveDraft();
+    updateComposer();
+    input.focus();
+  }
+
+  async function drainQueue(conversationId: string): Promise<void> {
+    if (queueDraining || disposed) return;
+    if (!current || current.conversation.id !== conversationId || current.readOnly || current.conversation.running) return;
+    let next = null;
+    if (interruptAndSendId) {
+      next = messageQueue.remove(conversationId, interruptAndSendId);
+      interruptAndSendId = null;
     }
+    if (!next) next = messageQueue.shift(conversationId);
+    if (!next) return;
+    queueDraining = true;
+    try {
+      await dispatchMessage(next.draft, next.files, false);
+    } finally {
+      queueDraining = false;
+      updateComposer();
+    }
+  }
+
+  async function dispatchMessage(draft: ComposerDraft, files: FileBlock[], clearInputOnSuccess: boolean): Promise<void> {
+    const rawTrimmed = draft.text.trim();
+    // Instant slash actions typed directly without picking from menu.
+    if (!draft.command && !files.length && !draft.mentions.length && !draft.pastes.length) {
+      const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(rawTrimmed);
+      if (m) {
+        const cmdName = (m[1] ?? "").toLowerCase();
+        const cmdArg = (m[2] ?? "").trim();
+        if (["new", "clear", "compact", "plan-mode", "model", "effort", "workspace", "permissions"].includes(cmdName)) {
+          if (clearInputOnSuccess) clearActiveDraft();
+          await runSlashAction(cmdName, cmdArg);
+          return;
+        }
+      }
+    }
+    const existingRastPaths = files.flatMap((file) => (file.source === "rast" && file.path ? [file.path] : []));
+    const assembled = assembleOutgoing(draft, files.length, existingRastPaths);
+    const text = assembled.text;
+    const allPaths = [...existingRastPaths, ...assembled.extraPaths];
+    const uploadedIds = files.filter((file) => file.source !== "rast" && file.id).map((file) => file.id);
+    if ((!text && !uploadedIds.length && !allPaths.length) || current?.readOnly || current?.conversation.running) return;
     const choice = picker.value;
     if (!current && !choice) {
       ctx.toast.warning("Pick an agent or a model first.");
@@ -1514,13 +2237,13 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       markStarted(id);
       const sent = await ctx.api.post<{ conversation: Conversation; message: Message; reply: Message }>(
         `/api/ai/conversations/${encodeURIComponent(id)}/messages`,
-        { text, files: files.filter((file) => file.source !== "rast").map((file) => file.id), paths: files.flatMap((file) => (file.source === "rast" && file.path ? [file.path] : [])) },
+        { text, files: uploadedIds, paths: allPaths },
       );
-      input.value = "";
-      attachments.sent();
-      autoGrow();
-      // A quick reply (or a quick refusal) may have ended before this
-      // answer came: what the events said is newer than its copy.
+      if (draft.text.trim()) promptHistory.push(draft.text.trim());
+      if (clearInputOnSuccess) {
+        attachments.sent();
+        clearActiveDraft();
+      }
       const heardReply = heardCount(sent.reply.id) > 0;
       if (current?.conversation.id === id) {
         if (!heardCount(sent.message.id)) upsertMessage(current.messages, sent.message);
@@ -1539,6 +2262,14 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       sendButton.disabled = false;
       updateComposer();
     }
+  }
+
+  async function send(): Promise<void> {
+    if (attachments.busy()) {
+      ctx.toast.warning("Files are still uploading; they send once they are ready.");
+      return;
+    }
+    await dispatchMessage(currentDraft(), attachments.ready(), true);
   }
 
   async function stop(): Promise<void> {
@@ -1592,29 +2323,6 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     }
   }
 
-  /** What runs without asking: this chat's, or the next new chat's. */
-  async function setPermissions(tools: string[]): Promise<void> {
-    // Commands as root without asking: say so once more.
-    const allowed = current ? allowedIn(current.conversation) : draftAllowed;
-    if (isAdmin && tools.includes("run_command") && !allowed.includes("run_command")) {
-      const ok = await confirmDialog({
-        title: "Allow everything",
-        message: "The agent will run commands as root on this server without asking, in this chat and in your new chats until you pick another mode. You can still stop a reply, and every command shows in the chat.",
-        confirmLabel: "Allow everything",
-        danger: true,
-        within: ctx.root,
-      });
-      if (!ok) return;
-    }
-    void saveDefaults({ allowedTools: tools });
-    if (!current) {
-      draftAllowed = tools;
-      updateComposer();
-      return;
-    }
-    await patchConversation({ allowedTools: tools });
-  }
-
   /** New chats start with what the account picked last (kept on the
    * server, so every device does). */
   function applyDefaults(): void {
@@ -1645,7 +2353,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     await patchConversation({ effort });
   }
 
-  async function patchConversation(change: { allowedTools?: string[]; effort?: Effort }): Promise<void> {
+  async function patchConversation(change: { allowedTools?: string[]; effort?: Effort; planMode?: boolean }): Promise<void> {
     if (!current || current.readOnly) return;
     const id = current.conversation.id;
     try {
@@ -1780,7 +2488,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     renderList();
     syncActivity();
     renderPicker();
-    renderThread();
+    renderThread(!resetScroll);
     updateTitle();
     updateComposer();
     if (resetScroll) followLatest();
@@ -1821,6 +2529,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   }
 
   function renderList(): void {
+    const savedListScroll = list.scrollTop;
+    renderChatFilters();
     const query = search.value.trim().toLowerCase();
     const items = shownChats().filter((c) => {
       if (c.parentId) return false;
@@ -1861,6 +2571,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       );
       const more = olderButton();
       if (more) list.appendChild(more);
+      list.scrollTop = savedListScroll;
       return;
     }
     for (const group of groupByDay(items)) {
@@ -1919,6 +2630,33 @@ function mountAgentApp(ctx: AppContext): AppInstance {
             )
           : null;
 
+        const moreBtn = h(
+          "button",
+          {
+            class: "ai-list-more-btn",
+            type: "button",
+            title: "Chat actions",
+            ariaLabel: `Actions for ${item.title || "New chat"}`,
+            onClick: (event) => {
+              event.stopPropagation();
+              const anchor = event.currentTarget as HTMLElement;
+              contextMenu(
+                0,
+                0,
+                [
+                  item.pinnedAt
+                    ? { label: "Unpin", icon: "unpin", onClick: () => void pin(item, false) }
+                    : { label: "Pin to top", icon: "pin", onClick: () => void pin(item, true) },
+                  { label: "Rename", icon: "rename", onClick: () => void rename(item) },
+                  { label: "Delete", icon: "trash", danger: true, onClick: () => void remove(item) },
+                ],
+                { anchor, ariaLabel: item.title || "Chat actions" },
+              );
+            },
+          },
+          iconSvg("more", 13),
+        );
+
         const row = h(
           "div",
           {
@@ -1959,6 +2697,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
             : item.waiting
               ? h("span", { class: "ai-dot is-waiting", title: "Waiting for your answer" })
               : null,
+          moreBtn,
         );
         list.appendChild(row);
 
@@ -1994,6 +2733,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     }
     const more = olderButton();
     if (more) list.appendChild(more);
+    list.scrollTop = savedListScroll;
   }
 
   function showWorkspace(id: string | null): void {
@@ -2020,6 +2760,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     // A group's chat works in the group's folder.
     const chatSpace = current ? (current.conversation.groupId ? (current.space ?? spaceById(current.conversation.groupId)) : null) : spaceById(draftSpace);
     if (chatSpace) {
+      wsChipIcon.replaceChildren(iconSvg("users", 12));
       wsChipLabel.textContent = chatSpace.name;
       wsChip.classList.add("is-on");
       wsChip.classList.remove("is-empty");
@@ -2028,10 +2769,11 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       return;
     }
     const chat = workspaces.byId(chatWorkspace());
-    wsChipLabel.textContent = chat?.name ?? "";
+    wsChipIcon.replaceChildren(iconSvg(chat?.place === "server" ? "terminal" : "folder", 12));
+    wsChipLabel.textContent = chat?.name ?? "Home";
     wsChip.classList.toggle("is-on", Boolean(chat));
     wsChip.classList.toggle("is-empty", !chat);
-    wsChip.title = chat ? `Works in ${chat.name}: ${placeText(chat)}` : "Choose a folder for this chat to focus on";
+    wsChip.title = chat ? `Workspace ${chat.name}: ${placeText(chat)} (/workspace)` : "Workspace: Home folder (/workspace)";
     wsChip.classList.toggle("hidden", Boolean(current?.readOnly));
   }
 
@@ -2123,48 +2865,206 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   function updateComposer(): void {
     const running = Boolean(current?.conversation.running);
     const readOnly = Boolean(current?.readOnly);
+    const hasContent = draftHasContent(currentDraft(), attachments.ready().length);
+    const canQueue = running && hasContent;
     composer.classList.toggle("hidden", readOnly || !options?.configured);
-    sendButton.replaceChildren(iconSvg(running ? "stop" : "arrowUp", 17));
-    sendButton.title = running ? "Stop" : "Send (Enter)";
-    sendButton.setAttribute("aria-label", running ? "Stop" : "Send");
-    sendButton.classList.toggle("is-stop", running);
-    sendButton.disabled = !running && ((!input.value.trim() && !attachments.ready().length) || !picker.value);
-    const allowed = current ? allowedIn(current.conversation) : draftAllowed;
-    const mode = permissionMode(allowed);
-    guardLabel.textContent = mode?.short ?? "Some allowed";
-    guard.classList.toggle("is-on", mode?.id !== "ask");
+
+    stopButton.classList.toggle("hidden", !canQueue);
+    if (canQueue) {
+      sendButton.replaceChildren(iconSvg("arrowUp", 16));
+      sendButton.title = "Queue follow-up message (Enter)";
+      sendButton.setAttribute("aria-label", "Queue message");
+      sendButton.classList.remove("is-stop");
+      sendButton.classList.add("is-queue");
+      sendButton.disabled = false;
+    } else if (running) {
+      sendButton.replaceChildren(iconSvg("stop", 15));
+      sendButton.title = "Stop reply (Esc)";
+      sendButton.setAttribute("aria-label", "Stop");
+      sendButton.classList.add("is-stop");
+      sendButton.classList.remove("is-queue");
+      sendButton.disabled = false;
+    } else {
+      sendButton.replaceChildren(iconSvg("arrowUp", 16));
+      sendButton.title = "Send (Enter)";
+      sendButton.setAttribute("aria-label", "Send");
+      sendButton.classList.remove("is-stop", "is-queue");
+      sendButton.disabled = compacting || !hasContent || !picker.value;
+    }
+
+    const modeId = currentChatMode();
+    const spec = modeId === "custom" ? null : chatModeSpec(modeId);
+    const tone = spec?.tone ?? "edit";
+    guardIcon.replaceChildren(iconSvg(spec?.icon ?? "check", 12));
+    guardLabel.textContent = spec?.badge ?? "Custom";
+    guard.className = `ai-rail-chip ai-guard is-tone-${tone}`;
+    guard.title = spec ? `${spec.label} — ${spec.hint} (Shift+Tab to cycle)` : "Custom tool permissions (Shift+Tab to cycle)";
+
+    inputWrap.classList.toggle("is-mode-plan", modeId === "plan");
+    inputWrap.classList.toggle("is-mode-edit", modeId === "edit");
+    inputWrap.classList.toggle("is-mode-act", modeId === "act");
+    inputWrap.classList.toggle("is-mode-danger", modeId === "all");
+
     modelMenu.update();
-    usage.update();
     drawWorkspace();
+    usage.update();
+
+    const latest = current?.messages[current.messages.length - 1] ?? null;
+    const waiting = !running && latest?.status === "waiting";
+    syncDock();
+    const waitingAsk = Boolean(waiting && latest?.content.some((b) => b.type === "tool" && b.status === "pending" && b.name === "ask"));
+
     const allowance = options?.allowance;
-    const waiting = !running && current?.messages[current.messages.length - 1]?.status === "waiting";
-    input.placeholder = waiting ? "Or write something else" : "Message, or / for commands";
-    composerNote.textContent =
-      allowance && allowanceUsed(allowance) === 1
+    input.placeholder = compacting
+      ? "Compacting conversation…"
+      : running
+        ? "Queue a follow-up message… (Enter to queue, Esc to stop)"
+        : waitingAsk
+          ? "Answer the question above, or write a message to skip…"
+          : waiting
+            ? "Approve above, or write something else to skip…"
+            : modeId === "plan"
+              ? "Plan mode (read-only) — describe what to explore or plan…"
+              : "Message RAST AI… (@ files, / commands, Shift+Tab mode)";
+    composerNote.textContent = compacting
+      ? "Summarizing earlier messages to free context window space…"
+      : allowance && allowanceUsed(allowance) === 1
         ? "You have used your AI allowance for now."
-        : waiting
-          ? current && askerOf(current) !== me
-            ? `The agent is waiting for ${waitingFor()} to answer above. Writing a message instead skips that request.`
-            : "The agent is waiting for your answer above. Writing a message instead skips its request."
-          : "";
+        : "";
+    syncEmptyLayout();
   }
 
   const bodies = new Map<number, { el: HTMLElement; frame: number }>();
   const allowanceRefresh = debounceTask(() => void loadOptions(), 400);
   const quotaRefresh = debounceTask(() => void usage.refresh(), 1500);
+  let renderedChatId: string | null = null;
+  let preservingScroll = false;
 
-  function renderThread(): void {
-    thread.replaceChildren();
-    bodies.clear();
-    if (!options) return;
-    if (!current) {
+  /**
+   * Reconcile a parent element's children in place without detaching unchanged
+   * nodes. Unlike `replaceChildren`, keeping unchanged nodes attached preserves
+   * scroll positions inside `<pre class="ai-tool-code">`, text selections, and
+   * focus when siblings update or new messages arrive.
+   */
+  function reconcileChildren(parent: HTMLElement, next: HTMLElement[]): void {
+    const keep = new Set<Element>(next);
+    for (let i = parent.children.length - 1; i >= 0; i -= 1) {
+      const child = parent.children[i]!;
+      if (!keep.has(child)) child.remove();
+    }
+    for (let i = 0; i < next.length; i += 1) {
+      const want = next[i]!;
+      const cur = parent.children[i] ?? null;
+      if (cur !== want) parent.insertBefore(want, cur);
+    }
+  }
+
+  function innerScrollKey(el: HTMLElement, fallbackIndex: number): string {
+    const host = el.closest<HTMLElement>("[data-call],[data-key],[data-id]");
+    const hostKey = host?.dataset.call || host?.dataset.key || host?.dataset.id || "";
+    const cls = el.className || el.tagName;
+    return `${hostKey}|${cls}|${fallbackIndex}`;
+  }
+
+  function captureInnerScrolls(root: ParentNode): Map<string, { top: number; left: number }> {
+    const saved = new Map<string, { top: number; left: number }>();
+    const nodes = root.querySelectorAll<HTMLElement>(".ai-tool-code, .ai-thinking-text, .ai-compact-body");
+    nodes.forEach((el, idx) => {
+      if (el.scrollTop > 0 || el.scrollLeft > 0) {
+        saved.set(innerScrollKey(el, idx), { top: el.scrollTop, left: el.scrollLeft });
+      }
+    });
+    return saved;
+  }
+
+  function restoreInnerScrolls(root: ParentNode, saved: Map<string, { top: number; left: number }>): void {
+    if (!saved.size) return;
+    const nodes = root.querySelectorAll<HTMLElement>(".ai-tool-code, .ai-thinking-text, .ai-compact-body");
+    nodes.forEach((el, idx) => {
+      const pos = saved.get(innerScrollKey(el, idx));
+      if (pos) {
+        el.scrollTop = pos.top;
+        el.scrollLeft = pos.left;
+      }
+    });
+  }
+
+  function renderThread(preserve = false): void {
+    const nextChatId = current?.conversation.id ?? null;
+    if (!options || !current || !current.messages.length) {
+      renderedChatId = nextChatId;
+      thread.replaceChildren();
+      emptyIdeas.replaceChildren();
+      bodies.clear();
+      if (!options) {
+        syncEmptyLayout();
+        return;
+      }
       thread.appendChild(welcome());
+      syncEmptyLayout();
       return;
     }
-    if (!current.messages.length) {
-      thread.appendChild(welcome());
+
+    // Same conversation refresh / incoming message: reconcile messages in place
+    // so open tool steps, <pre> scroll offsets, and upward thread scroll never snap back.
+    if (preserve && renderedChatId === nextChatId) {
+      const savedScrollTop = scroller.scrollTop;
+      const wasFollowing = following;
+      const innerScrolls = captureInnerScrolls(thread);
+      preservingScroll = true;
+      try {
+        emptyIdeas.replaceChildren();
+        const existing = new Map<string, HTMLElement>();
+        for (const child of Array.from(thread.children) as HTMLElement[]) {
+          if (child.dataset.id) existing.set(child.dataset.id, child);
+        }
+        const liveIds = new Set<number>();
+        const nextNodes: HTMLElement[] = [];
+        for (const message of current.messages) {
+          liveIds.add(message.id);
+          const key = String(message.id);
+          const prev = existing.get(key);
+          if (prev) {
+            const entry = bodies.get(message.id);
+            if (entry) {
+              if (entry.frame) {
+                window.cancelAnimationFrame(entry.frame);
+                entry.frame = 0;
+              }
+              fillReply(entry.el, message);
+            }
+            nextNodes.push(prev);
+          } else {
+            nextNodes.push(messageEl(message));
+          }
+        }
+        for (const [id, entry] of bodies) {
+          if (!liveIds.has(id)) {
+            if (entry.frame) window.cancelAnimationFrame(entry.frame);
+            bodies.delete(id);
+          }
+        }
+        reconcileChildren(thread, nextNodes);
+        restoreInnerScrolls(thread, innerScrolls);
+        syncEmptyLayout();
+        if (!wasFollowing) {
+          scroller.scrollTop = savedScrollTop;
+          lastScrollTop = scroller.scrollTop;
+        }
+      } finally {
+        preservingScroll = false;
+      }
+      if (wasFollowing) toEnd();
+      else updateJump();
+      return;
     }
+
+    renderedChatId = nextChatId;
+    thread.replaceChildren();
+    emptyIdeas.replaceChildren();
+    bodies.clear();
     for (const message of current.messages) thread.appendChild(messageEl(message));
+    syncEmptyLayout();
   }
 
   function welcome(): HTMLElement {
@@ -2200,39 +3100,60 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     const greeting = hour < 5 ? "Working late" : hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
     const agent = agents.find((a) => `agent:${a.id}` === picker.value);
     const suggestions: Array<[string, string, string]> = [
-      ["folder", "What's in my home folder?", "List what is in my home folder and tell me what takes the most space."],
-      ["edit", "Write a note", "Write a short note to notes.md with a checklist for today."],
+      ["folder", "Inspect home folder", "List what is in my home folder and tell me what takes the most space."],
+      ["edit", "Draft a checklist", "Write a short note to notes.md with a checklist for today."],
       isAdmin
-        ? ["terminal", "Check the server", "How is the server doing? Check disk space, memory and uptime."]
+        ? ["terminal", "Check server health", "How is the server doing? Check disk space, memory and uptime."]
         : ["search", "Find a file", "Find the files in my folders whose name mentions \"invoice\"."],
-      ["external", "Read a web page", "Summarize this page for me: https://"],
+      ["external", "Summarize a web page", "Summarize this page for me: https://"],
     ];
-    // Sandbox Studio, for accounts that may open it: an app, or a site
-    // deployed at /app/<name> (the agent asks what it needs first).
     if (ctx.desktop.apps().some((app) => app.id === "studio")) {
       suggestions.push(
         [
           "studio",
-          "Build an app with Studio",
+          "Build an app in Studio",
           "Build me an app in Sandbox Studio: write its files in a new folder under /projects, create a Studio project for that folder and start its preview. The app: ",
         ],
         [
           "upload",
-          "Build and deploy a site",
+          "Build & deploy a site",
           "Build a website and deploy it: ask me first what you need (its name and address, style, sections), write its files in a new folder under /projects, create a Sandbox Studio project for it, deploy it to /app/<name> and give me its address. The site: ",
         ],
       );
     }
-    const orb = h("div", { class: "ai-orb" }, who ? who.picture(60) : agentAvatar("AI", 60));
+    // Suggestion chips render cleanly below the centered composer card.
+    emptyIdeas.replaceChildren(
+      ...suggestions.map(([icon, label, prompt]) =>
+        h(
+          "button",
+          {
+            class: "ai-idea-pill",
+            type: "button",
+            title: prompt,
+            onClick: () => {
+              input.value = prompt;
+              autoGrow();
+              saveCurrentDraft();
+              updateComposer();
+              input.focus();
+              input.setSelectionRange(prompt.length, prompt.length);
+            },
+          },
+          h("span", { class: "ai-idea-pill-icon" }, iconSvg(icon, 13)),
+          h("span", { class: "ai-idea-pill-label" }, label),
+        ),
+      ),
+    );
+
+    const mark = h("div", { class: "ai-hero-mark" }, who ? who.picture(34) : agentAvatar("AI", 34));
     return h(
       "div",
-      { class: "ai-welcome" },
-      orb,
-      h("p", { class: "ai-welcome-title" }, first ? `${greeting}, ${first}` : greeting),
+      { class: "ai-welcome ai-hero" },
+      h("div", { class: "ai-hero-head" }, mark, h("h1", { class: "ai-welcome-title" }, first ? `${greeting}, ${first}` : greeting)),
       h(
         "p",
         { class: "ai-welcome-sub muted" },
-        agent?.description || (who ? `${who.name} is ready. It asks you before it touches your files, runs a command or opens the web.` : ""),
+        agent?.description || (who ? `${who.name} · Press Shift+Tab for Plan mode, @ for files, / for commands.` : ""),
       ),
       agents.length > 1
         ? h(
@@ -2254,43 +3175,99 @@ function mountAgentApp(ctx: AppContext): AppInstance {
                     input.focus();
                   },
                 },
-                agentAvatar(a.name, 18),
+                agentAvatar(a.name, 16),
                 h("span", {}, a.name),
               ),
             ),
           )
         : null,
-      h(
-        "div",
-        { class: "ai-ideas" },
-        ...suggestions.map(([icon, label, prompt]) =>
-          h(
-            "button",
-            {
-              class: "ai-idea",
-              type: "button",
-              onClick: () => {
-                input.value = prompt;
-                autoGrow();
-                updateComposer();
-                input.focus();
-                input.setSelectionRange(prompt.length, prompt.length);
-              },
-            },
-            h("span", { class: "ai-idea-icon" }, iconSvg(icon, 15)),
-            h("span", { class: "ai-idea-label" }, label),
-          ),
-        ),
-      ),
     );
   }
 
-  /** A sent message's words; the command it started with as a chip. */
+  /** Whether a pending inline tool card is currently visible in the scroll viewport. */
+  function isPendingCallVisible(msg: Message | null): boolean {
+    if (!msg || msg.status !== "waiting") return false;
+    const pending = msg.content.find((b): b is ToolBlock => b.type === "tool" && b.status === "pending");
+    if (!pending) return false;
+    const card = thread.querySelector<HTMLElement>(`[data-call="${CSS.escape(pending.id)}"]`);
+    if (!card) return false;
+    const sRect = scroller.getBoundingClientRect();
+    const cRect = card.getBoundingClientRect();
+    if (sRect.height <= 0 || cRect.height <= 0) return false;
+    return cRect.bottom > sRect.top + 28 && cRect.top < sRect.bottom - 28;
+  }
+
+  function syncDock(): void {
+    const running = Boolean(current?.conversation.running);
+    const latest = current?.messages[current.messages.length - 1] ?? null;
+    const waiting = !running && latest?.status === "waiting";
+    const canAnswer = Boolean(waiting && current && !current.readOnly && askerOf(current) === me);
+    dock.update({
+      waitingMessage: waiting ? latest : null,
+      canAnswer,
+      waitingFor: waiting && !canAnswer ? waitingFor() : null,
+      pendingCardVisible: isPendingCallVisible(waiting ? latest : null),
+      queued: current ? messageQueue.list(current.conversation.id) : [],
+      running,
+    });
+  }
+
+  /** Flash a check icon briefly on a Copy icon button. */
+  function flashCopied(btn: HTMLButtonElement): void {
+    btn.classList.add("is-copied");
+    btn.replaceChildren(iconSvg("check", 13));
+    window.setTimeout(() => {
+      btn.classList.remove("is-copied");
+      btn.replaceChildren(iconSvg("copy", 13));
+    }, 1400);
+  }
+
+  /** A sent message's words; leading /command and appended Context mentions as crisp pills. */
   function userBubble(message: Message, text: string): HTMLElement {
     const command = message.content.find((b): b is CommandBlock => b.type === "command");
     const lead = command ? `/${command.name}` : "";
-    if (!lead || !text.toLowerCase().startsWith(lead)) return h("div", { class: "ai-bubble" }, text);
-    return h("div", { class: "ai-bubble" }, h("span", { class: "ai-cmd" }, lead), text.slice(lead.length));
+    let body = text;
+    let hasLead = false;
+    if (lead && body.toLowerCase().startsWith(lead.toLowerCase())) {
+      hasLead = true;
+      body = body.slice(lead.length).replace(/^\s+/, "");
+    }
+    // Parse structured "Context:\n- ..." lines inserted by @ mentions into sleek pills.
+    const ctxChips: Array<{ kind: "folder" | "file" | "agent"; label: string }> = [];
+    const ctxIdx = body.lastIndexOf("\n\nContext:\n");
+    if (ctxIdx !== -1) {
+      const tail = body.slice(ctxIdx + "\n\nContext:\n".length).trim();
+      const lines = tail.split("\n").map((l) => l.trim()).filter(Boolean);
+      if (lines.length && lines.every((l) => l.startsWith("- "))) {
+        body = body.slice(0, ctxIdx).trimEnd();
+        for (const line of lines) {
+          const item = line.slice(2).trim();
+          const folderM = item.match(/^Folder:\s+(.+)$/);
+          const fileM = item.match(/^(?:Server file|File):\s+(.+)$/);
+          const agentM = item.match(/^Consult agent:\s+(.+)$/);
+          if (folderM) ctxChips.push({ kind: "folder", label: folderM[1]! });
+          else if (fileM) ctxChips.push({ kind: "file", label: fileM[1]! });
+          else if (agentM) ctxChips.push({ kind: "agent", label: agentM[1]! });
+        }
+      }
+    }
+    const pillsRow =
+      hasLead || ctxChips.length
+        ? h(
+            "div",
+            { class: "ai-bubble-pills" },
+            hasLead ? h("span", { class: "ai-cmd" }, lead) : null,
+            ...ctxChips.map((c) =>
+              h(
+                "span",
+                { class: `ai-bubble-mention is-${c.kind}`, title: c.label },
+                iconSvg(c.kind === "folder" ? "folder" : c.kind === "agent" ? "sparkle" : "file", 11),
+                h("span", {}, c.label.split("/").filter(Boolean).pop() || c.label),
+              ),
+            ),
+          )
+        : null;
+    return h("div", { class: "ai-bubble" }, pillsRow, body ? h("div", { class: "ai-bubble-text" }, body) : null);
   }
 
   /** What runs without asking for you in a chat: in a group's chat, your
@@ -2332,7 +3309,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
           if (current?.conversation.id !== chat) return;
           current.members = detail.members;
           current.space = detail.space;
-          renderThread();
+          renderThread(true);
           updateComposer();
         })
         .catch(() => undefined);
@@ -2356,7 +3333,35 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     );
   }
 
+  function compactEl(message: Message, block: CompactBlock): HTMLElement {
+    const label = block.count
+      ? `Compacted ${block.count} earlier message${block.count === 1 ? "" : "s"}`
+      : "Conversation compacted";
+    const body = h("div", { class: "ai-compact-body ai-md" });
+    renderMarkdown(body, block.summary, {
+      onCopy: (code) => void copyText(code).then((ok) => ok && ctx.toast.success("Code copied.")),
+    });
+    return h(
+      "div",
+      { class: "ai-msg ai-msg-compact", dataset: { id: String(message.id) } },
+      h(
+        "details",
+        { class: "ai-compact-divider" },
+        h(
+          "summary",
+          { class: "ai-compact-pill" },
+          iconSvg("layers", 12),
+          h("span", {}, label),
+          h("span", { class: "ai-compact-hint" }, "View summary"),
+        ),
+        body,
+      ),
+    );
+  }
+
   function messageEl(message: Message): HTMLElement {
+    const compacted = compactBlockOf(message);
+    if (compacted) return compactEl(message, compacted);
     const notice = noticeLines(message);
     if (notice) return noticeEl(message, notice);
     if (message.role === "user") {
@@ -2375,6 +3380,26 @@ function mountAgentApp(ctx: AppContext): AppInstance {
         h(
           "div",
           { class: text ? "ai-msg-tools" : "ai-msg-tools hidden" },
+          !current?.readOnly
+            ? h(
+                "button",
+                {
+                  class: "btn btn-ghost btn-icon btn-sm",
+                  type: "button",
+                  title: "Reuse in composer",
+                  ariaLabel: "Reuse in composer",
+                  onClick: () => {
+                    input.value = text;
+                    autoGrow();
+                    saveCurrentDraft();
+                    updateComposer();
+                    input.focus();
+                    input.setSelectionRange(text.length, text.length);
+                  },
+                },
+                iconSvg("compose", 13),
+              )
+            : null,
           h(
             "button",
             {
@@ -2382,7 +3407,14 @@ function mountAgentApp(ctx: AppContext): AppInstance {
               type: "button",
               title: "Copy",
               ariaLabel: "Copy",
-              onClick: () => void copyText(text).then((ok) => ok && ctx.toast.success("Copied.")),
+              onClick: (ev) => {
+                const btn = ev.currentTarget as HTMLButtonElement;
+                void copyText(text).then((ok) => {
+                  if (!ok) return;
+                  flashCopied(btn);
+                  ctx.toast.success("Copied.");
+                });
+              },
             },
             iconSvg("copy", 13),
           ),
@@ -2515,7 +3547,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
         );
       }
       const same = group.list.children.length === run.length && run.every((step, n) => group.list.children[n] === step);
-      if (!same) group.list.replaceChildren(...run);
+      if (!same) reconcileChildren(group.list, run);
       now.set(first, group);
       out.push(group.el);
     }
@@ -2524,6 +3556,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   }
 
   function fillReply(body: HTMLElement, message: Message): void {
+    const innerScrolls = captureInnerScrolls(body);
     const text = messageText(message);
     const streaming = message.status === "streaming";
     const before = shownParts.get(body) ?? new Map<number, { sig: string; el: HTMLElement }>();
@@ -2544,25 +3577,38 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     const last = blocks.length - 1;
     blocks.forEach((block, index) => {
       const live = streaming && index === last;
-      const sig = `${live}|${message.status}|${current?.readOnly ?? false}|${JSON.stringify(block)}`;
+      // Only include message.status in the signature when the block is live or
+      // awaiting approval; settled earlier blocks keep identical signatures so
+      // their DOM nodes and inner <pre> scroll positions stay untouched.
+      const statusKey = live || (block.type === "tool" && block.status === "pending") ? message.status : "settled";
+      const sig = `${live}|${statusKey}|${current?.readOnly ?? false}|${JSON.stringify(block)}`;
       if (block.type === "reasoning") {
         if (!block.text) return;
         const key = `reasoning:${index}`;
         parts.push(
           reuse(index, sig, () => {
-            const details = h("details", { class: "ai-thinking", dataset: { key } });
-            details.open = opened.get(key) ?? live;
+            const details = h("details", { class: "ai-thinking", dataset: { key } }) as HTMLDetailsElement;
+            const prevEl = body.querySelector<HTMLDetailsElement>(`details[data-key="${key}"]`);
+            const manual = prevEl?.dataset.manual === "1";
+            if (manual) details.dataset.manual = "1";
+            // Live thinking starts open; auto-collapses once answer text follows
+            // unless the reader explicitly toggled it.
+            details.open = manual ? Boolean(opened.get(key)) : live;
             details.classList.toggle("is-live", live);
             details.append(
               h(
                 "summary",
                 {},
-                iconSvg("sparkle", 13),
+                iconSvg("sparkle", 12),
                 h("span", { class: "ai-thinking-label" }, live ? "Thinking…" : "Thought it through"),
                 live ? elapsedSince(message.createdAt) : null,
+                h("span", { class: "ai-thinking-chev", ariaHidden: true }, iconSvg("chevronRight", 11)),
               ),
               h("div", { class: "ai-thinking-text" }, block.text),
             );
+            details.addEventListener("click", (ev) => {
+              if ((ev.target as Element).closest("summary")) details.dataset.manual = "1";
+            });
             return details;
           }),
         );
@@ -2592,7 +3638,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
             return askCard(block, {
               canAnswer: waiting && mine,
               waitingFor: waiting && !mine ? waitingFor() : null,
-              onAnswer: (answers) => void decide(block, "answer", false, answers),
+              onFocusDock: () => dock.focusAsk(),
               onSkip: () => void decide(block, "deny"),
             });
           }),
@@ -2653,7 +3699,14 @@ function mountAgentApp(ctx: AppContext): AppInstance {
                     type: "button",
                     title: "Copy",
                     ariaLabel: "Copy",
-                    onClick: () => void copyText(text).then((ok) => ok && ctx.toast.success("Copied.")),
+                    onClick: (ev) => {
+                      const btn = ev.currentTarget as HTMLButtonElement;
+                      void copyText(text).then((ok) => {
+                        if (!ok) return;
+                        flashCopied(btn);
+                        ctx.toast.success("Copied.");
+                      });
+                    },
                   },
                   iconSvg("copy", 13),
                 )
@@ -2669,9 +3722,10 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     if (next.length) parts.push(reuse(-5, `next|${next.join("\n")}`, () => nextEl(next)));
     shownParts.set(body, now);
     const shown = foldSteps(body, parts, opened);
-    // Only what changed is put in again.
+    // Reconcile in place so unchanged nodes (and their <pre> scroll offsets) stay mounted.
     const same = shown.length === body.children.length && shown.every((part, i) => body.children[i] === part);
-    if (!same) body.replaceChildren(...shown);
+    if (!same) reconcileChildren(body, shown);
+    restoreInnerScrolls(body, innerScrolls);
   }
 
   /** Suggested prompts: a click sends one (or, with a draft in the box,
@@ -2832,10 +3886,43 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     return waiting || block.status === "pending" ? waitingCard(message, block, opened) : toolStep(block, opened);
   }
 
+  function parseSubagentOutput(raw: string): Record<string, unknown> | null {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{")) return null;
+    try {
+      const obj = JSON.parse(trimmed);
+      return obj && typeof obj === "object" && !Array.isArray(obj) ? (obj as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveSubagentLabel(block: ToolBlock, parsed: Record<string, unknown> | null, fallback: string): { display: string; title: string } {
+    const input = (typeof block.input === "object" && block.input ? block.input : {}) as Record<string, unknown>;
+    const rawId = [input.id, input.subagentId, input.conversationId, parsed?.id].find((v) => typeof v === "string" && v.trim()) as string | undefined;
+    const match = rawId ? current?.subagents?.find((s) => s.id === rawId) : undefined;
+    const fromParsed = typeof parsed?.name === "string" && parsed.name.trim() ? parsed.name.trim() : "";
+    const fromInput = typeof input.name === "string" && input.name.trim() ? input.name.trim() : "";
+    const name = match?.name || fromParsed || fromInput;
+    if (name) {
+      return { display: name, title: rawId ? `${name} (${rawId})` : name };
+    }
+    return { display: fallback, title: fallback };
+  }
+
   function toolStep(block: ToolBlock, opened: Map<string, boolean>): HTMLElement {
     const info = TOOL_INFO[block.name];
-    const arg = toolArgument(block, appName);
+    const baseArg = toolArgument(block, appName);
     const input = (typeof block.input === "object" && block.input ? block.input : {}) as Record<string, unknown>;
+    const isSubagentCall =
+      block.name === "message_agent" ||
+      block.name === "message_subagent" ||
+      block.name === "spawn_agent" ||
+      block.name === "stop_agent" ||
+      block.name === "stop_subagent";
+    const parsedSub = isSubagentCall && block.output ? parseSubagentOutput(block.output) : null;
+    const subLabel = isSubagentCall ? resolveSubagentLabel(block, parsedSub, baseArg) : { display: baseArg, title: baseArg };
+    const arg = subLabel.display;
     const state: Record<string, [string, string]> = {
       allowed: ["refresh", "Running"],
       running: ["refresh", "Running"],
@@ -2847,7 +3934,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     const [icon, label] = state[block.status] ?? ["info", block.status];
 
     // What opens under the line: the command and its output as a terminal
-    // shows them, a written file's content, the result, a picture.
+    // shows them, a written file's content, subagent instructions cleanly
+    // separated from status metadata, the result, a picture.
     const inside: HTMLElement[] = [];
     const command = typeof input.command === "string" ? input.command : "";
     if ((block.name === "run_command" || block.name === "start_background") && command) {
@@ -2855,6 +3943,35 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       // The line shows a short command whole: only what it printed opens.
       if (out || command.length > 60 || command.includes("\n")) {
         inside.push(h("pre", { class: "ai-tool-code ai-step-term" }, h("span", { class: "ai-step-prompt" }, `$ ${command}`), out));
+      }
+    } else if (isSubagentCall && (typeof input.message === "string" || typeof input.task === "string" || parsedSub)) {
+      const promptText =
+        (typeof input.message === "string" && input.message.trim()) ||
+        (typeof input.task === "string" && input.task.trim()) ||
+        (typeof parsedSub?.task === "string" && parsedSub.task.trim()) ||
+        "";
+      const metaBits: string[] = [];
+      if (typeof parsedSub?.status === "string" && parsedSub.status) metaBits.push(`status: ${parsedSub.status}`);
+      if (typeof parsedSub?.toolCount === "number") metaBits.push(`${parsedSub.toolCount} tool${parsedSub.toolCount === 1 ? "" : "s"}`);
+      if (parsedSub?.waiting === true) metaBits.push("waiting for approval");
+      if (metaBits.length) {
+        inside.push(h("div", { class: "ai-step-caption small faint" }, metaBits.join(" · ")));
+      }
+      if (promptText) {
+        inside.push(h("pre", { class: "ai-tool-code ai-step-msg" }, promptText));
+      }
+      const replyText =
+        (typeof parsedSub?.reply === "string" && parsedSub.reply.trim()) ||
+        (typeof parsedSub?.result === "string" && parsedSub.result.trim()) ||
+        (typeof parsedSub?.preview === "string" && parsedSub.preview.trim()) ||
+        "";
+      if (replyText && replyText !== promptText) {
+        inside.push(
+          h("div", { class: "ai-step-caption small faint" }, "Response"),
+          h("pre", { class: "ai-tool-code" }, replyText),
+        );
+      } else if (!promptText && block.status === "done" && block.output) {
+        inside.push(h("pre", { class: "ai-tool-code" }, block.output));
       }
     } else {
       if (block.name === "write_file" && typeof input.content === "string") {
@@ -2885,7 +4002,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       { class: inside.length ? "ai-step-head" : "ai-step-head is-plain", title: block.status === "error" && block.error ? block.error : undefined },
       h("span", { class: "ai-step-icon" }, iconSvg(info?.icon ?? "apps", 13)),
       h("span", { class: "ai-step-label" }, info?.label ?? block.name),
-      h("span", { class: "ai-step-arg", title: arg }, arg),
+      h("span", { class: "ai-step-arg", title: subLabel.title }, arg),
       ...toolActions(block),
       h("span", { class: "ai-step-state", title: label || "Done" }, iconSvg(icon, 12), label ? h("span", {}, label) : null),
       inside.length ? h("span", { class: "ai-step-chev", ariaHidden: true }, iconSvg("chevronRight", 12)) : null,
@@ -2913,7 +4030,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     const waiting = message.status === "waiting" && block.status === "pending";
     const canAnswer = waiting && !current?.readOnly && current !== null && askerOf(current) === me;
     const state: Record<ToolBlock["status"], [string, string]> = {
-      pending: ["clock", "Asks first"],
+      pending: ["shield", "Approval required"],
       allowed: ["clock", "Allowed"],
       running: ["refresh", "Running"],
       done: ["check", "Done"],
@@ -2937,8 +4054,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     );
     const input = typeof block.input === "object" && block.input ? block.input : {};
     // What exactly would run or be written.
-    if (block.name === "run_command" && (waiting || arg.length > 60 || arg.includes("\n"))) {
-      card.appendChild(h("pre", { class: "ai-tool-code" }, arg));
+    if ((block.name === "run_command" || block.name === "start_background") && (waiting || arg.length > 60 || arg.includes("\n"))) {
+      card.appendChild(h("pre", { class: "ai-tool-code ai-step-term" }, h("span", { class: "ai-step-prompt" }, "$ "), arg));
     }
     if (block.name === "write_file" && typeof input.content === "string") {
       const key = `content:${block.id}`;
@@ -3134,7 +4251,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   function refreshMessage(message: Message): void {
     const entry = bodies.get(message.id);
     if (!entry) {
-      renderThread();
+      renderThread(true);
       return;
     }
     if (entry.frame) return;
@@ -3146,14 +4263,22 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   }
 
   // Following the latest: while the reader is at the end, the chat stays
-  // there as replies grow (and as the window or the composer resizes). A
-  // scroll the reader makes upwards stops it; the button, or scrolling back
-  // down to the end, starts it again.
+  // there as replies grow (and as the window or the composer resizes). Any
+  // upward scroll stops auto-following immediately; reaching the end (or
+  // pressing the jump button) starts it again.
   let following = true;
   let readerAt = 0;
+  let lastScrollTop = 0;
+  let autoScrolling = false;
   const farFromEnd = (): number => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
   function toEnd(): void {
+    autoScrolling = true;
     scroller.scrollTop = scroller.scrollHeight;
+    lastScrollTop = scroller.scrollTop;
+    window.requestAnimationFrame(() => {
+      autoScrolling = false;
+      lastScrollTop = scroller.scrollTop;
+    });
   }
   function followLatest(): void {
     following = true;
@@ -3164,6 +4289,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     const away = !following && farFromEnd() > 48;
     jumpButton.classList.toggle("is-shown", away);
     if (!away) jumpButton.classList.remove("has-new");
+    syncDock();
   }
   for (const type of ["wheel", "touchmove", "pointerdown", "keydown"]) {
     scroller.addEventListener(type, () => (readerAt = performance.now()), { passive: true });
@@ -3171,26 +4297,41 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   scroller.addEventListener(
     "scroll",
     () => {
-      // Only the reader's own scrolling decides (not the chat growing or a
-      // re-render); reaching the end always follows again.
+      const top = scroller.scrollTop;
       const far = farFromEnd();
-      if (far <= 4) following = true;
-      else if (performance.now() - readerAt < 1000) following = far <= 48;
+      if (!autoScrolling && !preservingScroll) {
+        if (far <= 6) {
+          following = true;
+        } else if (top < lastScrollTop - 2) {
+          // Any upward scroll (wheel, trackpad momentum, scrollbar drag, touch)
+          // immediately disengages auto-follow so incoming messages never snap back.
+          following = false;
+        } else if (performance.now() - readerAt < 1000 && far > 48) {
+          following = false;
+        }
+      }
+      lastScrollTop = top;
       updateJump();
     },
     { passive: true },
   );
   jumpButton.addEventListener("click", () => {
     following = true;
+    autoScrolling = true;
     scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+    window.setTimeout(() => {
+      autoScrolling = false;
+      lastScrollTop = scroller.scrollTop;
+    }, 350);
     updateJump();
   });
   let threadHeight = 0;
   const followObserver = new ResizeObserver(() => {
     const grew = thread.offsetHeight > threadHeight;
     threadHeight = thread.offsetHeight;
+    if (preservingScroll) return;
     if (following) toEnd();
-    else if (grew && current?.conversation.running) jumpButton.classList.add("has-new");
+    else if (grew && (current?.conversation.running || farFromEnd() > 48)) jumpButton.classList.add("has-new");
     updateJump();
   });
   followObserver.observe(thread);
@@ -3286,12 +4427,23 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       else if (typeof event.seq === "number" && event.message.status === "streaming") current.seq = event.seq;
       if (event.message.role === "assistant") current.conversation.waiting = event.message.status === "waiting";
       if (known) refreshMessage(message);
-      else renderThread();
+      else renderThread(true);
       noticeArtifacts();
       noticeOpens();
       updateComposer();
       trajectoryView.update(current, isAdmin);
       statisticsView.update(current, isAdmin);
+      // Auto-dispatch the next queued follow-up when a reply finishes or stops on demand.
+      if (!event.running && event.message.role === "assistant") {
+        const shouldDrain =
+          event.message.status === "done" ||
+          (event.message.status === "stopped" && Boolean(interruptAndSendId));
+        if (shouldDrain && messageQueue.list(event.conversationId).length > 0) {
+          void drainQueue(event.conversationId);
+        } else if (event.message.status !== "done") {
+          interruptAndSendId = null;
+        }
+      }
     }),
     realtime.on<ConversationEvent>("ai.conversation", (event) => {
       if (event.deleted) {
@@ -3432,6 +4584,9 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     trajectoryView.dispose();
     statisticsView.dispose();
     usage.dispose();
+    pastePopover?.close();
+    mentions.close();
+    slash.close();
     modelMenu.close();
     workspaces.close();
     updater.destroy();
@@ -3449,7 +4604,11 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     if (start.ask) askWith(start.ask);
     else if (start.settings) openSettings();
     else if (start.conversationId) await openConversation(start.conversationId, { quiet: true, place: start });
-    else renderThread();
+    else {
+      restoreDraftFor("__new__", false);
+      renderThread();
+      updateComposer();
+    }
   })();
   return {};
 }

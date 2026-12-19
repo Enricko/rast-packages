@@ -45,13 +45,25 @@ export interface NextBlock {
   items: string[];
 }
 
+/** A `/compact` checkpoint stored in the message stream. */
+export interface CompactBlock {
+  type: "compact";
+  summary: string;
+  count?: number;
+  beforeChars?: number;
+  afterChars?: number;
+  focus?: string;
+}
+
 /** A command the chat box offers after `/`. */
 export interface CommandInfo {
   name: string;
   description: string;
   icon: string;
-  /** `action`: the window's own (`/new`); `builtin` or `skill`: sent. */
+  /** `action`: the window's own (`/new`, `/compact`, `/model`…); `builtin` or `skill`: sent. */
   kind: "action" | "builtin" | "skill";
+  /** Optional shortcut hint rendered right-aligned in the command palette. */
+  shortcut?: string;
 }
 
 /** A file sent with a message (see src/ai/files.rs). */
@@ -69,7 +81,16 @@ export interface FileBlock {
   path?: string;
 }
 
-export type ContentBlock = WordsBlock | ToolBlock | FileBlock | CommandBlock | NextBlock;
+export type ContentBlock = WordsBlock | ToolBlock | FileBlock | CommandBlock | NextBlock | CompactBlock;
+
+/** Extract a `/compact` checkpoint block when a message is a compaction divider. */
+export function compactBlockOf(message: Pick<Message, "content">): CompactBlock | null {
+  const first = message.content[0];
+  if (first && first.type === "compact" && message.content.every((b) => b.type === "compact")) {
+    return first;
+  }
+  return null;
+}
 
 /** The largest file the model reads itself, and how many files go with
  * one message. Larger files and every other kind go to the person's RAST
@@ -249,6 +270,10 @@ export interface Conversation {
   promotedAgentId?: string | null;
   /** The group whose space it is in: every member's chat (null: one account's). */
   groupId?: number | null;
+  /** Server-enforced read-only Plan mode. */
+  planMode?: boolean;
+  /** Latest compacted checkpoint message id (0: none). */
+  compactedUpTo?: number;
   /** Live counts & nested summaries for parent chats. */
   subagentCount?: number;
   activeSubagents?: number;
@@ -1416,8 +1441,8 @@ export interface PermissionMode {
   tools: readonly string[];
 }
 
-const READ_TOOLS = ["list_files", "read_file", "search_files", "list_server_files", "read_server_file"] as const;
-const EDIT_TOOLS = [...READ_TOOLS, "write_file", "create_folder"] as const;
+export const READ_TOOLS = ["list_files", "read_file", "search_files", "list_server_files", "read_server_file"] as const;
+export const EDIT_TOOLS = [...READ_TOOLS, "write_file", "create_folder"] as const;
 
 export const PERMISSION_MODES: readonly PermissionMode[] = [
   { id: "ask", label: "Ask every time", short: "Asks first", hint: "Every step on your files or the web waits for you", tools: [] },
@@ -1467,7 +1492,7 @@ export function savedItem(block: Pick<ToolBlock, "name" | "status" | "output">):
 /** The suggestions under a reply. */
 export function nextPrompts(message: Pick<Message, "content">): string[] {
   const block = message.content.find((b): b is NextBlock => b.type === "next");
-  return block ? block.items.filter((item) => typeof item === "string" && item.trim()).slice(0, 3) : [];
+  return block && Array.isArray(block.items) ? block.items.filter((item) => typeof item === "string" && item.trim()).slice(0, 3) : [];
 }
 
 export interface WrittenFilesSummary {

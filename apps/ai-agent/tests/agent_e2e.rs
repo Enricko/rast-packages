@@ -89,6 +89,10 @@ impl TestServer {
                 .execute(&state.db)
                 .await
                 .expect("agent.db's tools of each member");
+            sqlx::raw_sql(include_str!("../migrations/0013_plan_and_compact.sql"))
+                .execute(&state.db)
+                .await
+                .expect("agent.db's plan mode and compaction");
             state.db.clone()
         } else {
             db::connect_with(
@@ -3047,6 +3051,7 @@ async fn ai_chat_commands_questions_and_files_of_any_kind() {
         names,
         [
             "new",
+            "compact",
             "goal",
             "plan",
             "interview",
@@ -3056,7 +3061,8 @@ async fn ai_chat_commands_questions_and_files_of_any_kind() {
         ]
     );
     assert_eq!(options["commands"][0]["kind"], "action");
-    assert!(options["commands"][2].get("instructions").is_none());
+    assert_eq!(options["commands"][1]["kind"], "action");
+    assert!(options["commands"][3].get("instructions").is_none());
 
     // Administrators set the largest file.
     let limit = |bytes: u64| json!({ "maxBytes": bytes });
@@ -6886,4 +6892,168 @@ async fn rast_ai_makes_skills_and_agents_and_goes_on_when_background_work_ends()
         .await;
     assert_eq!(status, StatusCode::OK, "{auto_spawned}");
     assert_eq!(auto_spawned["subagent"]["model"], "tiny-flash");
+}
+
+#[tokio::test]
+async fn ai_plan_mode_and_compact_work_end_to_end() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    install_ai_agent_app(&server, &admin, None).await;
+    suggestions_off(&server, &admin).await;
+
+    let (addr, log) = fake_provider();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/ai/providers",
+            Some(json!({
+                "kind": "custom",
+                "name": "Local",
+                "baseUrl": format!("http://{addr}/v1"),
+                "apiKey": "sk-test-secret-1234",
+                "models": ["tools"],
+            })),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let provider_id = body["provider"]["id"].as_str().unwrap().to_string();
+
+    // 1. Create a conversation directly in server-enforced read-only Plan mode.
+    let (status, _, created) = server
+        .request(
+            "POST",
+            "/api/ai/conversations",
+            Some(json!({
+                "providerId": provider_id,
+                "model": "tools",
+                "planMode": true,
+            })),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["conversation"]["planMode"], true);
+    let chat_id = created["conversation"]["id"].as_str().unwrap().to_string();
+
+    // Compacting an empty chat is refused.
+    let (status, _, _) = server
+        .request(
+            "POST",
+            &format!("/api/ai/conversations/{chat_id}/compact"),
+            Some(json!({})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Send a message while in Plan mode: verify mutating tools are stripped
+    // and the Plan mode system prompt section is injected.
+    let reply = ai_say(&server, &admin, &chat_id, "Inspect the layout first").await;
+    assert_eq!(reply["status"], "done", "{reply}");
+    {
+        let requests = log.lock().unwrap();
+        let (_, _, sent) = requests
+            .iter()
+            .rev()
+            .find(|(_, _, req)| req.get("tools").is_some())
+            .expect("chat request with tools");
+        let system = sent["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(
+            system.contains("# Plan mode (read-only)"),
+            "expected Plan mode section in system prompt"
+        );
+        let tool_names: Vec<&str> = sent["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(tool_names.contains(&"read_file"), "{tool_names:?}");
+        assert!(tool_names.contains(&"ask"), "{tool_names:?}");
+        assert!(!tool_names.contains(&"write_file"), "{tool_names:?}");
+        assert!(!tool_names.contains(&"create_folder"), "{tool_names:?}");
+        assert!(!tool_names.contains(&"run_command"), "{tool_names:?}");
+        assert!(!tool_names.contains(&"spawn_agent"), "{tool_names:?}");
+    }
+
+    // 2. Exit Plan mode via PATCH and verify mutating tools return.
+    let (status, _, patched) = server
+        .request(
+            "PATCH",
+            &format!("/api/ai/conversations/{chat_id}"),
+            Some(json!({ "planMode": false })),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["conversation"]["planMode"], false);
+
+    let reply = ai_say(&server, &admin, &chat_id, "Now we can make edits").await;
+    assert_eq!(reply["status"], "done", "{reply}");
+    {
+        let requests = log.lock().unwrap();
+        let (_, _, sent) = requests
+            .iter()
+            .rev()
+            .find(|(_, _, req)| req.get("tools").is_some())
+            .expect("post-plan chat request");
+        let system = sent["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(!system.contains("# Plan mode (read-only)"));
+        let tool_names: Vec<&str> = sent["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(tool_names.contains(&"write_file"), "{tool_names:?}");
+        assert!(tool_names.contains(&"create_folder"), "{tool_names:?}");
+    }
+
+    // 3. Compact the conversation with focus instructions.
+    let (status, _, compacted) = server
+        .request(
+            "POST",
+            &format!("/api/ai/conversations/{chat_id}/compact"),
+            Some(json!({ "instructions": "keep layout details" })),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{compacted}");
+    assert!(compacted["count"].as_u64().unwrap_or(0) >= 2);
+    assert_eq!(compacted["message"]["content"][0]["type"], "compact");
+    let up_to = compacted["conversation"]["compactedUpTo"]
+        .as_i64()
+        .unwrap_or(0);
+    assert!(up_to > 0);
+
+    // 4. Subsequent turn sends the compacted summary instead of pre-compaction messages.
+    let reply = ai_say(&server, &admin, &chat_id, "Continue from summary").await;
+    assert_eq!(reply["status"], "done", "{reply}");
+    {
+        let requests = log.lock().unwrap();
+        let (_, _, sent) = requests
+            .iter()
+            .rev()
+            .find(|(_, _, req)| req.get("tools").is_some())
+            .expect("post-compact chat request");
+        let msgs = sent["messages"].as_array().unwrap();
+        let joined = msgs
+            .iter()
+            .filter_map(|m| m["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("[Summary of earlier conversation before /compact"),
+            "expected compacted handoff summary in subsequent turn: {joined}"
+        );
+        assert!(
+            !joined.contains("Inspect the layout first"),
+            "pre-compaction message should not be resent verbatim: {joined}"
+        );
+        assert!(joined.contains("Continue from summary"));
+    }
 }

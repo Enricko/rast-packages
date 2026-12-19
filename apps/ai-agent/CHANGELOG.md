@@ -7,6 +7,34 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.23.0-preview.4] - 2026-12-19
+
+Needs RAST 0.13.2 or later.
+
+### Added
+- **Agents page as a workbench** (`ui/agents-page.ts`, `ui/agent-defs.ts`): the agents on the left (search, All / Built-in / Custom / Off), the one picked on the right, with templates (Code Reviewer, Architect, Debugger, Implementer, Researcher), tool presets (All, Read-only, Code & Files, Research & Web, Custom), Try in chat, Clone, an On switch and a bar for unsaved changes (Ctrl+S saves). What is written stays while the list updates live behind it. Accounts that are not administrators get the same page for the agents RAST AI made for them, and read the others.
+- **Agents as Markdown**: the same definition as a file with YAML frontmatter, edited both ways. Claude Code's agent files (`.claude/agents/*.md`) can be pasted as they are: their tool names, `haiku`/`sonnet`/`opus`, lists and block text are understood, and anything RAST AI has no match for is named.
+- **Skills**: search, All / Automatic / `/command` / Off, an On switch on every row, and badges for the skill's command and whether RAST AI picks it by itself.
+
+### Fixed
+- Statistics, Trajectory, the Activity and subagent panels, opened tool output, the chat and the sidebar stay where they are scrolled while replies, ticks and events arrive; scrolling up stops following at once.
+- Settings pages keep their scroll, open sections and the field being typed in when something changes behind them; Prices keeps its search and its built-in list open.
+- A subagent step shows the subagent's name, what it was sent and its answer in place of an id and raw JSON.
+- Limits and Usage open when the server sends no groups or accounts.
+
+## [1.23.0-preview.3] - 2026-12-19
+
+Needs RAST 0.13.2 or later.
+
+### Added
+- **Claude Code + Codex workbench chat revamp**: centered new-chat hero that docks cleanly to the bottom once a conversation begins, elevated composer card with removable command/mention/paste pills, split direct Model picker, 1-click 4-bar Thinking Effort selector, and two-sided workbench status rail with context ring and telemetry popover.
+- **Interactive Ask-Question Stepper & Q&A receipts** (`ui/ask.ts`, `ui/dock.ts`): clarifying questions render as an interactive multi-question stepper sheet docked directly above the composer (`1–9` shortcuts, `Recommended` badges, custom radio/checkbox cards, `Other…` inline input, `←/→` question tabs) with compact clickable thread previews while waiting and pill-based Q&A receipt cards once answered.
+- **Revamped conversation display & streamlined sidebar** (`ui/index.ts`, `ui/agent.css`): single compact header with inline segmented `Chat | Trajectory | Statistics` control, slim non-redundant subagent breadcrumb bar, neutral elevated user cards parsing `/command` & `@mention` pills, crisp borderless inline code & editorial markdown tables/lists, refined tool timeline & Claude Code approval cards, scroll-aware deduplicated approval dock, and a cleaner sidebar merging Workspace + Chats/Artifacts into one row with sentence-case date groups and live Active counts.
+- **Refreshed Settings experience** (`ui/settings.ts`, `ui/agent.css`): unified workbench styling across all Settings pages, live 4-card Overview KPI summary strip, live count badges in Settings navigation, collapsed-sidebar and narrow-drawer menu toggle + auto-close fixes, `Esc` / `×` close controls, and a **New chat defaults** card (default Thinking Effort & Permission Mode via `/api/ai/chat-defaults`) under `Tools → Chats`.
+- **Server-enforced Plan mode** (`migrations/0013_plan_and_compact.sql`, `tools::PLAN_SAFE`, `Shift+Tab` mode cycling): restricts the model to read-only tools and injects a planning prompt guard; `Shift+Tab` cycles `Ask → Plan → Edits freely → Acts freely → Ask` and never auto-enters `Runs freely`.
+- **`/compact` conversation summarization** (`POST /api/ai/conversations/{id}/compact`, `src/compact.rs`): summarizes earlier turns into a compacted divider card and replaces older model history on subsequent turns; reachable from `/compact` and the context ring popover.
+- **`@` mention autocomplete & power-user composer ergonomics** (`ui/mentions.ts`, `ui/composer-state.ts`): workspace file/folder/agent mentions, follow-up message queue during streaming, large paste collapsing into inspectable chips, `↑`/`↓` prompt history with draft preservation, per-chat draft persistence, and grouped `/` palette.
+
 ## [1.22.1] - 2026-12-15
 
 Needs RAST 0.13.2 or later.

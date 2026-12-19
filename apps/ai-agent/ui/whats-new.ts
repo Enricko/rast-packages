@@ -11,6 +11,25 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.23.0-preview.4",
+    date: "2026-12-19",
+    items: [
+      "A new Agents page: your agents on the left, the one you pick on the right. Start from a template, choose what it may use, edit it as a form or as a Claude Code-style Markdown file, and try it in a chat.",
+      "Skills have search, filters and an On/Off switch on every row.",
+      "Lists, tables and tool output stay where you scrolled them while RAST AI works.",
+    ],
+  },
+  {
+    version: "1.23.0-preview.3",
+    date: "2026-12-19",
+    items: [
+      "Redesigned chat workbench: centered new-chat composer, split direct Model picker, 1-click Thinking Effort bar, two-sided status rail, single compact header with inline Chat/Trajectory/Statistics switch, slim subagent breadcrumb, and crisper inline code and follow-ups.",
+      "Interactive Questions before continuing: clarifying questions open in a Claude Code-style stepper sheet above the composer with 1–9 keyboard shortcuts, Recommended badges, multi-question progress tabs, seamless Other input, and clean Q&A receipt cards once answered.",
+      "Streamlined sidebar and refreshed Settings: unified workbench styling across all Settings pages, live Overview summary cards, live sidebar count badges, mobile/collapsed-sidebar drawer fixes, Esc/close controls, and New chat defaults (Effort and Permissions) under Tools.",
+      "Press Shift+Tab to cycle Ask, Plan mode (server-enforced read-only), Edits freely, and Acts freely; use @ mentions, /compact, follow-up message queueing, and collapsible paste chips.",
+    ],
+  },
+  {
     version: "1.22.1",
     date: "2026-12-15",
     items: [

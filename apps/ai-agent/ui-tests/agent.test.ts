@@ -2,7 +2,38 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { agentHues } from "../src/apps/agent/marks";
+import { askQuestions, parseAskOption } from "../src/apps/agent/ask";
 import { inPlace, stationPath, workspaceFolder } from "../src/apps/agent/workspaces";
+import { activeMentionToken } from "../src/apps/agent/mentions";
+import {
+  AGENT_TEMPLATES,
+  applyToolSandbox,
+  detectToolSandbox,
+  draftProblem,
+  draftsEqual,
+  estimatePromptTokens,
+  formatAgentMarkdown,
+  newAgentDraft,
+  parseAgentMarkdown,
+  setMarkdownEnabled,
+  toolSandboxSummary,
+} from "../src/apps/agent/agent-defs";
+import {
+  DraftStore,
+  MessageQueue,
+  PromptHistory,
+  SHIFT_TAB_CYCLE,
+  assembleOutgoing,
+  caretOnFirstLine,
+  caretOnLastLine,
+  makePasteChip,
+  modePatch,
+  nextCycleMode,
+  resolveChatMode,
+  shouldCollapsePaste,
+  summarizeDraft,
+  type StorageLike,
+} from "../src/apps/agent/composer-state";
 import { parseInline, parseMarkdown, safeHref } from "../src/apps/agent/markdown";
 import { compareVersions, whatsNewSince, WHATS_NEW } from "../src/apps/agent/whats-new";
 import {
@@ -30,6 +61,7 @@ import {
   noticeLines,
   savedItem,
   chatStats,
+  compactBlockOf,
   contextWindow,
   pickWrittenFiles,
   shownAccount,
@@ -942,4 +974,248 @@ test("a workspace's folder is chosen in its own place", () => {
   assert.equal(inPlace("files", "/server/srv"), false);
   assert.equal(inPlace("files", "/serverless"), true);
   assert.equal(inPlace("server", "/projects"), false);
+});
+
+function memoryStorage(): StorageLike {
+  const data = new Map<string, string>();
+  return {
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => {
+      data.set(key, value);
+    },
+  };
+}
+
+test("Shift+Tab cycles safe modes and never auto-enters Runs freely", () => {
+  assert.deepEqual(SHIFT_TAB_CYCLE, ["ask", "plan", "edit", "act"]);
+  assert.equal(nextCycleMode("ask"), "plan");
+  assert.equal(nextCycleMode("plan"), "edit");
+  assert.equal(nextCycleMode("edit"), "act");
+  assert.equal(nextCycleMode("act"), "ask");
+  assert.equal(nextCycleMode("read"), "edit");
+  assert.equal(nextCycleMode("all"), "ask");
+  assert.equal(nextCycleMode("custom"), "ask");
+
+  // Plan mode enables server planMode while granting read-only tools.
+  const plan = modePatch("plan");
+  assert.equal(plan.planMode, true);
+  assert.ok(plan.allowedTools.includes("read_file"));
+  assert.ok(!plan.allowedTools.includes("write_file"));
+  assert.ok(!plan.allowedTools.includes("run_command"));
+
+  assert.equal(resolveChatMode(true, []), "plan");
+  assert.equal(resolveChatMode(true, ["run_command"]), "plan");
+  assert.equal(resolveChatMode(false, []), "ask");
+  assert.equal(resolveChatMode(false, ["read_file"]), "custom");
+});
+
+test("large pastes collapse into paste chips and assemble cleanly on send", () => {
+  assert.equal(shouldCollapsePaste("short note"), false);
+  assert.equal(shouldCollapsePaste("a\nb\nc\nd\ne"), false);
+  assert.equal(shouldCollapsePaste("1\n2\n3\n4\n5\n6"), true);
+  assert.equal(shouldCollapsePaste("x".repeat(500)), true);
+
+  const paste = makePasteChip("line1\r\nline2\r\nline3\r\nline4\r\nline5\r\nline6", 1, "p1");
+  assert.equal(paste.lines, 6);
+  assert.equal(paste.index, 1);
+
+  const out = assembleOutgoing(
+    {
+      text: "Review these files",
+      command: { name: "plan", icon: "list", description: "Plan", kind: "builtin" },
+      mentions: [
+        { id: "files:/src/a.ts", kind: "file", label: "a.ts", path: "/src/a.ts", place: "files" },
+        { id: "files:/src/dup.ts", kind: "file", label: "dup.ts", path: "/src/dup.ts", place: "files" },
+        { id: "files:/docs", kind: "folder", label: "docs/", path: "/docs", place: "files" },
+        { id: "server:/etc/hosts", kind: "file", label: "hosts", path: "/etc/hosts", place: "server" },
+        { id: "agent:a1", kind: "agent", label: "Reviewer", agentId: "a1" },
+      ],
+      pastes: [paste],
+    },
+    1,
+    ["/src/dup.ts"],
+  );
+  assert.deepEqual(out.extraPaths, ["/src/a.ts"]);
+  assert.deepEqual(out.mentionedAgents, ["a1"]);
+  assert.ok(out.text.startsWith("/plan "));
+  assert.ok(out.text.includes("[Folder: /docs]"));
+  assert.ok(out.text.includes("[Server file: /etc/hosts]"));
+  assert.ok(out.text.includes("[@Reviewer]"));
+  assert.ok(out.text.includes("Review these files"));
+  assert.ok(out.text.includes("line1\nline2"));
+});
+
+test("per-chat drafts, prompt history, and follow-up message queue preserve state", () => {
+  const storage = memoryStorage();
+  const drafts = new DraftStore(storage);
+  drafts.set("c1", { text: "Draft for chat 1", command: null, mentions: [], pastes: [] });
+  drafts.set("c2", { text: "Draft for chat 2", command: { name: "goal", icon: "clock", description: "", kind: "builtin" }, mentions: [], pastes: [] });
+  assert.equal(drafts.get("c1").text, "Draft for chat 1");
+  assert.equal(drafts.get("c2").command?.name, "goal");
+  // Reloading from storage keeps drafts intact.
+  const reloaded = new DraftStore(storage);
+  assert.equal(reloaded.get("c2").text, "Draft for chat 2");
+
+  const history = new PromptHistory(memoryStorage());
+  history.push("first prompt");
+  history.push("second prompt");
+  history.push("second prompt"); // adjacent duplicate ignored
+  assert.equal(history.all().length, 2);
+  assert.equal(history.stepUp("wip draft"), "second prompt");
+  assert.equal(history.stepUp("second prompt"), "first prompt");
+  assert.equal(history.stepUp("first prompt"), null);
+  assert.equal(history.stepDown(), "second prompt");
+  assert.equal(history.stepDown(), "wip draft");
+  assert.equal(history.browsing(), false);
+
+  assert.equal(caretOnFirstLine("abc\ndef", 2), true);
+  assert.equal(caretOnFirstLine("abc\ndef", 5), false);
+  assert.equal(caretOnLastLine("abc\ndef", 5), true);
+  assert.equal(caretOnLastLine("abc\ndef", 2), false);
+
+  const queue = new MessageQueue();
+  const q1 = queue.enqueue("c1", { text: "Next step", command: null, mentions: [], pastes: [] }, []);
+  const q2 = queue.enqueue("c1", { text: "Then test", command: null, mentions: [], pastes: [] }, []);
+  assert.equal(queue.list("c1").length, 2);
+  assert.equal(summarizeDraft(q1.draft), "Next step");
+  assert.equal(queue.remove("c1", q1.id)?.id, q1.id);
+  assert.equal(queue.shift("c1")?.id, q2.id);
+  assert.equal(queue.list("c1").length, 0);
+});
+
+test("@ mention token detection and compact block helper", () => {
+  assert.deepEqual(activeMentionToken("@src/api", 8), { start: 0, end: 8, query: "src/api" });
+  assert.deepEqual(activeMentionToken("check @read", 11), { start: 6, end: 11, query: "read" });
+  assert.deepEqual(activeMentionToken("hello @", 7), { start: 6, end: 7, query: "" });
+  assert.equal(activeMentionToken("mail user@example.com", 21), null);
+  assert.equal(activeMentionToken("plain text", 10), null);
+
+  const compactMsg = { content: [{ type: "compact" as const, summary: "Done", count: 4 }] };
+  assert.equal(compactBlockOf(compactMsg)?.count, 4);
+  assert.equal(compactBlockOf({ content: [{ type: "text" as const, text: "hi" }] }), null);
+});
+
+test("ask option parser extracts Recommended badges and validates questions", () => {
+  assert.deepEqual(parseAskOption("(Recommended) Deploy directly to /app/site"), {
+    label: "Deploy directly to /app/site",
+    recommended: true,
+  });
+  assert.deepEqual(parseAskOption("Claude Code workbench (Recommended)"), {
+    label: "Claude Code workbench",
+    recommended: true,
+  });
+  assert.deepEqual(parseAskOption("Keep existing style — Recommended"), {
+    label: "Keep existing style",
+    recommended: true,
+  });
+  assert.deepEqual(parseAskOption("Minimal layout"), {
+    label: "Minimal layout",
+    recommended: false,
+  });
+
+  const qs = askQuestions({
+    questions: [
+      { question: "Which layout?", kind: "single", options: ["Workbench (Recommended)", "Minimal"] },
+      { question: "Features?", kind: "multi", options: ["Plan mode", "@ Mentions"] },
+      { question: "Domain name?", kind: "text", placeholder: "myname.dev" },
+    ],
+  });
+  assert.equal(qs.length, 3);
+  assert.equal(qs[0]?.kind, "single");
+  assert.equal(qs[1]?.kind, "multi");
+  assert.equal(qs[2]?.placeholder, "myname.dev");
+});
+
+const AGENT_TOOLS = ["list_files", "read_file", "search_files", "write_file", "create_folder", "run_command", "start_background", "web_search", "fetch_url", "browser", "github", "artifact"];
+const AGENT_SKILLS = [{ id: "s1", name: "code-review" }, { id: "s2", name: "Release notes, short" }];
+const AGENT_PROVIDERS = [
+  { id: "p1", name: "Claude Max", models: ["claude-opus-5-5"] },
+  { id: "p2", name: "Codex: team", models: ["gpt-x"] },
+];
+
+test("an agent survives the trip to Markdown and back", () => {
+  const draft = {
+    ...newAgentDraft(null, AGENT_TOOLS),
+    name: "Writer: \"notes\" #1",
+    description: "Writes notes, in two lines\nand a half",
+    systemPrompt: "You write.\n\n---\nname: not frontmatter\n",
+    providerId: "p2",
+    model: "gpt-x",
+    skills: ["s2", "s1"],
+    tools: ["read_file", "write_file"],
+    temperature: 0.4,
+    maxOutputTokens: 4000,
+    enabled: false,
+  };
+  const markdown = formatAgentMarkdown(draft, AGENT_SKILLS, AGENT_PROVIDERS);
+  const read = parseAgentMarkdown(markdown, { base: newAgentDraft(null, AGENT_TOOLS), availableTools: AGENT_TOOLS, availableSkills: AGENT_SKILLS, providers: AGENT_PROVIDERS });
+  assert.deepEqual(read.warnings, []);
+  assert.deepEqual(read.draft, draft);
+  for (const template of AGENT_TEMPLATES) {
+    const start = newAgentDraft(template, AGENT_TOOLS);
+    const back = parseAgentMarkdown(formatAgentMarkdown(start), { base: newAgentDraft(null, AGENT_TOOLS), availableTools: AGENT_TOOLS });
+    assert.ok(draftsEqual(back.draft, start), template.name);
+    assert.deepEqual(back.warnings, []);
+  }
+});
+
+test("a Claude Code agent file reads as it is", () => {
+  const base = { ...newAgentDraft(null, AGENT_TOOLS), skills: ["hidden"] };
+  const read = (markdown: string) => parseAgentMarkdown(markdown, { base, availableTools: AGENT_TOOLS, availableSkills: AGENT_SKILLS, providers: AGENT_PROVIDERS });
+  const file = read("---\r\nname: code-reviewer\r\ndescription: >\r\n  Reviews code\r\n  for mistakes\r\ntools: Read, Grep, Bash, NotebookEdit\r\nmodel: opus\r\n---\r\n\r\nYou review code.");
+  assert.equal(file.draft.name, "code-reviewer");
+  assert.equal(file.draft.description, "Reviews code for mistakes");
+  assert.deepEqual(file.draft.tools, ["read_file", "search_files", "run_command", "start_background"]);
+  assert.equal(file.draft.model, "strong");
+  assert.equal(file.draft.providerId, null);
+  assert.equal(file.draft.systemPrompt, "You review code.");
+  assert.equal(file.warnings.length, 1);
+  assert.match(file.warnings[0]!, /NotebookEdit/);
+  // Lists line by line; a skill this account does not see stays.
+  const lists = read("---\nname: a\ntools:\n  - read_file\n  - web_search\nskills:\n  - Code-Review\n  - hidden\n  - gone\nmodel: sonnet\n---\nHi");
+  assert.deepEqual(lists.draft.tools, ["read_file", "web_search"]);
+  assert.deepEqual(lists.draft.skills, ["s1", "hidden"]);
+  assert.equal(lists.draft.model, "inherit");
+  assert.equal(lists.warnings.length, 1);
+  // A model by name finds its provider; one nobody has says so.
+  assert.equal(read("---\nmodel: claude-opus-5-5\n---\n").draft.providerId, "p1");
+  assert.match(read("---\nmodel: other-1\n---\n").warnings[0]!, /other-1/);
+  // What is left out stays; text alone is the instructions.
+  assert.deepEqual(read("---\nname: b\n---\nHi").draft.skills, ["hidden"]);
+  assert.equal(read("Just do it.").draft.systemPrompt, "Just do it.");
+});
+
+test("an agent's tools: presets, what they match and how they read", () => {
+  assert.equal(applyToolSandbox("all", AGENT_TOOLS), null);
+  for (const id of ["readonly", "files", "research"] as const) {
+    const tools = applyToolSandbox(id, AGENT_TOOLS);
+    assert.ok(tools?.length && tools.every((t) => AGENT_TOOLS.includes(t)), id);
+    assert.equal(detectToolSandbox([...tools].reverse(), AGENT_TOOLS), id);
+  }
+  assert.ok(!applyToolSandbox("readonly", AGENT_TOOLS)?.some((t) => /write|create|run_|start_/.test(t)));
+  assert.equal(detectToolSandbox(null, AGENT_TOOLS), "all");
+  assert.equal(detectToolSandbox([...AGENT_TOOLS], AGENT_TOOLS), "all");
+  assert.equal(detectToolSandbox(["read_file"], AGENT_TOOLS), "custom");
+  assert.equal(toolSandboxSummary(["read_file"], AGENT_TOOLS), `1/${AGENT_TOOLS.length} tools`);
+  assert.equal(toolSandboxSummary([], AGENT_TOOLS), "No tools");
+});
+
+test("an agent's draft: what counts as a change, and what keeps it from saving", () => {
+  const draft = { ...newAgentDraft(null, AGENT_TOOLS), name: "A", tools: ["read_file", "write_file"], skills: ["s1", "s2"] };
+  assert.ok(draftsEqual(draft, { ...draft, name: " A ", model: "", tools: ["write_file", "read_file"], skills: ["s2", "s1"] }));
+  assert.ok(!draftsEqual(draft, { ...draft, tools: null }));
+  assert.ok(!draftsEqual(draft, { ...draft, enabled: false }));
+  assert.ok(!draftsEqual(draft, { ...draft, temperature: Number.NaN }));
+  assert.equal(draftProblem(draft), "");
+  assert.match(draftProblem({ ...draft, name: " " }), /name/);
+  assert.match(draftProblem({ ...draft, temperature: Number.NaN }), /Temperature/);
+  assert.match(draftProblem({ ...draft, temperature: 3 }), /Temperature/);
+  assert.match(draftProblem({ ...draft, maxOutputTokens: 0 }), /tokens/);
+  assert.match(draftProblem({ ...draft, providerId: "p1", model: "" }), /model/);
+  assert.equal(estimatePromptTokens(""), 0);
+  assert.equal(estimatePromptTokens("12345"), 2);
+  // The On switch changes the frontmatter's line, never the instructions.
+  assert.equal(setMarkdownEnabled("---\nname: a\nenabled: true\n---\nenabled: true", false), "---\nname: a\nenabled: false\n---\nenabled: true");
+  assert.equal(setMarkdownEnabled("---\nname: a\n---\nHi", false), "---\nname: a\nenabled: false\n---\nHi");
+  assert.equal(setMarkdownEnabled("Hi", false), "Hi");
 });

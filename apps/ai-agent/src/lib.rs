@@ -37,6 +37,7 @@ pub mod app_window;
 pub mod ask;
 pub mod browser;
 pub mod commands;
+pub mod compact;
 pub mod context;
 pub mod convert;
 pub mod desk;
@@ -1640,6 +1641,12 @@ pub struct Conversation {
     pub promoted_agent_id: Option<String>,
     /// The group whose space it is in (see [`spaces`]): every member's.
     pub group_id: Option<i64>,
+    /// Server-enforced read-only Plan mode (strips write/shell/mutating tools).
+    pub plan_mode: bool,
+    /// Latest `/compact` summary of messages up to `compacted_up_to`.
+    pub compacted_summary: String,
+    /// Message id through which prior messages were compacted into `compacted_summary`.
+    pub compacted_up_to: i64,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1694,6 +1701,8 @@ impl Conversation {
             "subagentPrompt": self.subagent_prompt,
             "promotedAgentId": self.promoted_agent_id,
             "groupId": self.group_id,
+            "planMode": self.plan_mode,
+            "compactedUpTo": self.compacted_up_to,
             "createdAt": self.created_at,
             "updatedAt": self.updated_at,
             "running": running,
@@ -1752,6 +1761,11 @@ pub fn conversation_from_row(row: &sqlx::sqlite::SqliteRow) -> Conversation {
             .ok()
             .flatten(),
         group_id: row.try_get::<Option<i64>, _>("group_id").ok().flatten(),
+        plan_mode: row.try_get::<i64, _>("plan_mode").unwrap_or(0) != 0,
+        compacted_summary: row
+            .try_get::<String, _>("compacted_summary")
+            .unwrap_or_default(),
+        compacted_up_to: row.try_get::<i64, _>("compacted_up_to").unwrap_or(0),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     }
@@ -2162,6 +2176,41 @@ pub fn history(messages: &[Message]) -> Vec<provider::Turn> {
     }
     picked.reverse();
     picked.into_iter().flatten().collect()
+}
+
+/// Earlier messages after applying any `/compact` summary checkpoint:
+/// prepends the compacted summary as a synthetic handoff turn pair, then
+/// appends only messages after `compacted_up_to`.
+pub fn history_compacted(
+    messages: &[Message],
+    compacted_up_to: i64,
+    compacted_summary: &str,
+) -> Vec<provider::Turn> {
+    let summary = compacted_summary.trim();
+    if compacted_up_to <= 0 || summary.is_empty() {
+        return history(messages);
+    }
+    let after: Vec<Message> = messages
+        .iter()
+        .filter(|m| m.id > compacted_up_to)
+        .cloned()
+        .collect();
+    let mut turns = vec![
+        provider::Turn::User(provider::UserTurn {
+            text: format!(
+                "[Summary of earlier conversation before /compact — continue from this context:]\n\n{summary}"
+            ),
+            files: Vec::new(),
+        }),
+        provider::Turn::Assistant {
+            reasoning: String::new(),
+            text: "Understood. I have the compacted conversation context and will continue from here."
+                .to_string(),
+            calls: Vec::new(),
+        },
+    ];
+    turns.extend(history(&after));
+    turns
 }
 
 /// The skills and agents a chat may use, as lists for its system prompt
