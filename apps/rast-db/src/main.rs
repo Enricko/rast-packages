@@ -18,6 +18,7 @@ mod import;
 mod meta;
 mod model;
 mod pool;
+mod restore;
 mod sql;
 mod tunnel;
 

@@ -291,6 +291,22 @@ pub async fn create_database(conn: &Connection, name: &str) -> Result<(), String
     }
 }
 
+/// A MySQL database's character set and collation.
+pub async fn mysql_charset(conn: &Connection, name: &str) -> Result<(String, String), String> {
+    let pool = mysql_pool(conn, None).await?;
+    let row = sqlx::query(
+        "SELECT CAST(default_character_set_name AS CHAR), CAST(default_collation_name AS CHAR) \
+         FROM information_schema.schemata WHERE schema_name = ?",
+    )
+    .bind(name)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| format!("{name} is not there"))?;
+    let read = |i: usize| row.try_get::<String, _>(i).map_err(|e| e.to_string());
+    Ok((read(0)?, read(1)?))
+}
+
 pub async fn drop_database(conn: &Connection, name: &str) -> Result<(), String> {
     let clean = validate_db_name(name)?;
     if is_protected_db(conn.engine, &clean) {

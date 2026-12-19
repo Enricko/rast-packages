@@ -60,6 +60,7 @@ interface Tab extends TabSpec {
   editor: SqlEditor | null;
   tableView: TableView | null;
   backUp: (() => void) | null;
+  refreshRestores?: () => Promise<void>;
   destroy: (() => void) | null;
 }
 
@@ -847,6 +848,8 @@ export function mountDb(ctx: AppContext): AppInstance {
           for (const t of tabs.filter((x) => mine(x) && x.kind === "users" && x.connId === id)) void t.refresh?.();
         } else if (kind === "backups") {
           for (const t of tabs.filter((x) => mine(x) && x.kind === "backups")) void t.refresh?.();
+        } else if (kind === "restores") {
+          for (const t of tabs.filter((x) => mine(x) && x.kind === "backups")) void t.refreshRestores?.();
         } else if (kind === "history") {
           for (const t of tabs.filter((x) => mine(x) && x.kind === "history")) void t.refresh?.();
         }
@@ -1889,6 +1892,7 @@ export function mountDb(ctx: AppContext): AppInstance {
         });
         t.el = view.el;
         t.refresh = view.refresh;
+        t.refreshRestores = view.refreshRestores;
         t.backUp = view.backUp;
         break;
       }
