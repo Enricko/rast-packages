@@ -7,6 +7,20 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.24.0-preview.1] - 2026-12-19
+
+Needs RAST 0.13.2 or later.
+
+### Added
+- **Search in a workspace's documents** (`src/documents/`, tool `search_documents`, migration 0014): a chat in a workspace of the person's files, or in a group's space, searches inside PDF, Word, Excel, PowerPoint, OpenDocument, HTML, CSV and text files there, and links each passage to its file and place (page, slide, sheet, heading or line). It asks first like reading a file, and runs without asking where reading files does; Plan mode and Explorer have it.
+- What was read is kept per account and folder in `agent.db` (SQLite's full-text search, no embedding model needed). A new or changed file is read at the next search. Every search lists the folder as the person asking first, so a file that was deleted, or is no longer shared with them, never comes up.
+- PDFs and Office files are read in a process of their own (`rast-ai-agent --read-document`), with limited memory and time.
+- A workspace's dialog shows how many of its documents are ready to search, and which were left out and why (`GET /api/ai/workspaces/{id}/documents`).
+- Links to a PDF with a page (`/reports/q3.pdf#page=2`) open the viewer at that page.
+
+### Limits
+- Pictures of pages (scans), password-protected files and the old `.doc`, `.xls` and `.ppt` formats are not searched. At most 2,000 documents in a workspace, 500 entries in one folder, 32 MB a document, 2 MB a text file, and 100 million characters of text for one account.
+
 ## [1.23.0-preview.4] - 2026-12-19
 
 Needs RAST 0.13.2 or later.

@@ -31,6 +31,23 @@ export interface Workspaces {
   close(): void;
 }
 
+/** What a chat in the workspace can search (GET …/documents). */
+export interface Documents {
+  path: string;
+  ready: number;
+  waiting: number;
+  problems: Array<{ path: string; problem: string }>;
+  more: boolean;
+}
+
+/** "12 documents ready to search", "Reading documents: 5 to go". */
+export function documentsLine(found: Documents): string {
+  const count = (n: number) => `${n.toLocaleString()} document${n === 1 ? "" : "s"}`;
+  if (found.waiting) return `Reading documents: ${found.waiting.toLocaleString()} to go, ${found.ready.toLocaleString()} ready`;
+  if (!found.ready && !found.problems.length) return "Add PDF, Word, Excel, PowerPoint or text files to the folder, and its chats can search them.";
+  return `${count(found.ready)} ready to search${found.more ? " (the folder holds more: a smaller one covers the rest)" : ""}`;
+}
+
 interface MenuOptions {
   current: string | null;
   /** The label of the choice without a workspace. */
@@ -43,7 +60,7 @@ interface MenuOptions {
   onPickSpace?(groupId: number): void;
 }
 
-export function createWorkspaces(ctx: AppContext, options: { root: HTMLElement; isAdmin: boolean; onChange(): void }): Workspaces {
+export function createWorkspaces(ctx: AppContext, options: { root: HTMLElement; isAdmin: boolean; onChange(): void; onDocuments(heard: (path: string) => void): () => void }): Workspaces {
   let items: Workspace[] = [];
   let popover: Popover | null = null;
 
@@ -158,14 +175,16 @@ export function createWorkspaces(ctx: AppContext, options: { root: HTMLElement; 
       });
       const placeRow = h("div", { class: "ai-ws-places", role: "group", ariaLabel: "Where the folder is" }, ...placeButtons);
       const hint = h("p", { class: "small muted ai-ws-hint" });
+      const documents = h("div", { class: "small ai-ws-documents", role: "status" });
       function setPlace(next: Workspace["place"]): void {
         const changed = next !== place;
         place = next;
         placeButtons.forEach((b, i) => b.classList.toggle("is-picked", (i === 0 ? "files" : "server") === place));
         path.placeholder = place === "files" ? "/projects/site" : "/srv/app";
+        documents.classList.toggle("hidden", !workspace || workspace.place !== "files" || place !== "files");
         hint.textContent =
           place === "files"
-            ? "A folder of your RAST files. The chat's file tools stay inside it, and commands start in it."
+            ? "A folder of your RAST files. Chats search its documents, their file tools stay inside it, and commands start in it."
             : "A folder on the server. Commands start in it, and server paths in the chat are read from it.";
         if (changed) path.value = place === "files" ? "/" : "";
       }
@@ -176,8 +195,35 @@ export function createWorkspaces(ctx: AppContext, options: { root: HTMLElement; 
         options.isAdmin ? placeRow : null,
         h("label", { class: "field" }, h("span", { class: "label" }, "Folder"), h("div", { class: "row ai-ws-folder" }, path, browse)),
         hint,
+        documents,
         error,
       );
+      let closed = false;
+      async function showDocuments(read: boolean): Promise<void> {
+        if (!workspace || workspace.place !== "files") return;
+        try {
+          const found = await ctx.api.get<Documents>(`/api/ai/workspaces/${encodeURIComponent(workspace.id)}/documents${read ? "?read=true" : ""}`);
+          if (closed) return;
+          const open = documents.querySelector("details")?.open ?? false;
+          documents.replaceChildren(h("span", {}, documentsLine(found)));
+          if (found.problems.length) {
+            const left = h(
+              "details",
+              { class: "ai-ws-left" },
+              h("summary", {}, `${found.problems.length.toLocaleString()} left out`),
+              h("ul", {}, ...found.problems.slice(0, 100).map((p) => h("li", {}, `${p.path}: ${p.problem}`))),
+            ) as HTMLDetailsElement;
+            left.open = open;
+            documents.append(left);
+          }
+        } catch (e) {
+          if (!closed) documents.textContent = errorMessage(e);
+        }
+      }
+      void showDocuments(true);
+      const unhear = options.onDocuments((path) => {
+        if (path === workspace?.path) void showDocuments(false);
+      });
       const actions: Parameters<typeof modal>[0]["actions"] = [];
       if (workspace) {
         actions.push({
@@ -219,7 +265,11 @@ export function createWorkspaces(ctx: AppContext, options: { root: HTMLElement; 
         title: workspace ? "Change workspace" : "New workspace",
         body,
         actions,
-        onClose: () => resolve(saved),
+        onClose: () => {
+          closed = true;
+          unhear();
+          resolve(saved);
+        },
       });
       setPlace(place);
       if (workspace) path.value = workspace.path;

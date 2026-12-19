@@ -483,6 +483,9 @@ fn fake_tool_reply(body: &Value) -> String {
                 json!({"path": "plan.md", "content": "Step one"}),
             ));
         }
+        if text.contains("look up") {
+            calls.push(("search_documents", json!({"query": "refund period"})));
+        }
         if text.contains("escape") {
             calls.push(("read_file", json!({"path": "/outside.txt"})));
         }
@@ -7056,4 +7059,231 @@ async fn ai_plan_mode_and_compact_work_end_to_end() {
         );
         assert!(joined.contains("Continue from summary"));
     }
+}
+
+/// A PDF with a page for each text.
+fn pdf_of(pages: &[&str]) -> Vec<u8> {
+    let kids: Vec<String> = (0..pages.len())
+        .map(|n| format!("{} 0 R", 4 + n * 2))
+        .collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            pages.len()
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    for (n, text) in pages.iter().enumerate() {
+        let show = format!("BT /F1 12 Tf 72 700 Td ({text}) Tj ET");
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {} 0 R \
+             /Resources << /Font << /F1 3 0 R >> >> >>",
+            5 + n * 2
+        ));
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{show}\nendstream",
+            show.len()
+        ));
+    }
+    let mut out = String::from("%PDF-1.4\n");
+    let mut places = Vec::new();
+    for (n, object) in objects.iter().enumerate() {
+        places.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{object}\nendobj\n", n + 1));
+    }
+    let start = out.len();
+    out.push_str(&format!(
+        "xref\n0 {}\n0000000000 65535 f \n",
+        objects.len() + 1
+    ));
+    for place in places {
+        out.push_str(&format!("{place:010} 00000 n \n"));
+    }
+    out.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF",
+        objects.len() + 1
+    ));
+    out.into_bytes()
+}
+
+/// A chat in a workspace searches inside its documents: a PDF is read by the
+/// real program in a process of its own, passages come with their page, and
+/// only files that are there now, in the workspace, are given.
+#[tokio::test]
+async fn ai_searches_the_documents_of_a_workspace() {
+    rast_ai_agent::documents::set_reader(env!("CARGO_BIN_EXE_rast-ai-agent").into());
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    server.create_user("bob", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let bob = server.login("bob", USER_PASSWORD).await;
+    for name in ["alice", "bob"] {
+        let id = server.user_id(name).await;
+        let (status, _, body) = server
+            .request(
+                "PUT",
+                &format!("/api/users/{id}/access-rules"),
+                Some(json!({"folderRules": [], "appRules": [
+                    {"appId": "agent", "rule": "allow"},
+                    {"appId": "files", "rule": "allow"}
+                ]})),
+                admin.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/packages/apps/agent/install",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (addr, log) = fake_provider();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/ai/providers",
+            Some(json!({
+                "kind": "custom",
+                "name": "Local",
+                "baseUrl": format!("http://{addr}/v1"),
+                "apiKey": "sk-test-secret-1234",
+                "models": ["tools"],
+            })),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let provider_id = body["provider"]["id"].as_str().unwrap().to_string();
+
+    let home = server.state.storage.home_dir("alice");
+    let site = home.join("shop/papers");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::create_dir_all(home.join("shop/node_modules")).unwrap();
+    let policy = site.join("policy.pdf");
+    std::fs::write(
+        &policy,
+        pdf_of(&[
+            "Delivery takes five days.",
+            "The refund period is thirty days.",
+        ]),
+    )
+    .unwrap();
+    std::fs::write(
+        site.join("notes.md"),
+        "# Notes\n\nAsk Rina about refunds.\n",
+    )
+    .unwrap();
+    std::fs::write(site.join("broken.pdf"), "%PDF-1.4 but not really").unwrap();
+    std::fs::write(home.join("private.txt"), "A private refund period").unwrap();
+    std::fs::write(home.join("shop/node_modules/a.txt"), "module refund").unwrap();
+
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/ai/workspaces",
+            Some(json!({"path": "/shop"})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let workspace = body["workspace"]["id"].as_str().unwrap().to_string();
+    let new_chat = |workspace: Value, allowed: Value| {
+        let body = json!({
+            "providerId": provider_id,
+            "model": "tools",
+            "workspaceId": workspace,
+            "allowedTools": allowed,
+        });
+        let (server, alice) = (&server, &alice);
+        async move {
+            let (status, _, body) = server
+                .request(
+                    "POST",
+                    "/api/ai/conversations",
+                    Some(body),
+                    alice.headers_with_csrf(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["conversation"]["id"].as_str().unwrap().to_string()
+        }
+    };
+
+    // It asks first, like reading a file; with reading allowed it does not.
+    let asks = new_chat(json!(workspace), json!([])).await;
+    let reply = ai_say(&server, &alice, &asks, "look up the refunds").await;
+    assert_eq!(reply["status"], "waiting", "{reply}");
+    let chat = new_chat(json!(workspace), json!(["read_file"])).await;
+    let reply = ai_say(&server, &alice, &chat, "look up the refunds").await;
+    let call = ai_tools(&reply)[0].clone();
+    assert_eq!(call["status"], "done", "{reply}");
+    let found = call["output"].as_str().unwrap();
+    assert!(
+        found.contains(
+            "[policy.pdf, page 2](</shop/papers/policy.pdf#page=2>)\nThe refund period is thirty days."
+        ),
+        "{found}"
+    );
+    assert!(
+        found.contains("[notes.md, line 1](</shop/papers/notes.md>)"),
+        "{found}"
+    );
+    assert!(
+        found.contains("/shop/papers/broken.pdf: it is damaged"),
+        "{found}"
+    );
+    assert!(
+        !found.contains("private") && !found.contains("module"),
+        "{found}"
+    );
+    let sent = log.lock().unwrap().last().unwrap().2.clone();
+    let system = sent["messages"][0]["content"].as_str().unwrap_or("");
+    assert!(system.contains("search_documents finds"), "{system}");
+
+    // The window's numbers, for their owner only.
+    let documents = format!("/api/ai/workspaces/{workspace}/documents");
+    let (status, _, body) = server
+        .request("GET", &documents, None, alice.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((&body["ready"], &body["waiting"]), (&json!(2), &json!(0)));
+    assert_eq!(body["problems"][0]["path"], "/shop/papers/broken.pdf");
+    let (status, _, _) = server.request("GET", &documents, None, bob.headers()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A changed file is read again; a deleted one is never given.
+    std::fs::write(&policy, pdf_of(&["The refund period is now sixty days."])).unwrap();
+    std::fs::remove_file(site.join("notes.md")).unwrap();
+    let reply = ai_say(&server, &alice, &chat, "look up the refunds").await;
+    let found = ai_tools(&reply)[0]["output"].as_str().unwrap().to_string();
+    assert!(found.contains("now sixty days"), "{found}");
+    assert!(
+        !found.contains("thirty") && !found.contains("Rina"),
+        "{found}"
+    );
+
+    // Without a workspace there is no such tool, and removing the workspace
+    // forgets what was read.
+    let plain = new_chat(Value::Null, json!(["read_file"])).await;
+    let reply = ai_say(&server, &alice, &plain, "look up the refunds").await;
+    assert_eq!(ai_tools(&reply)[0]["status"], "error", "{reply}");
+    let (status, _, body) = server
+        .request(
+            "DELETE",
+            &format!("/api/ai/workspaces/{workspace}"),
+            None,
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

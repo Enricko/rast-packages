@@ -41,6 +41,7 @@ pub mod compact;
 pub mod context;
 pub mod convert;
 pub mod desk;
+pub mod documents;
 pub mod files;
 pub mod github;
 pub mod guard;

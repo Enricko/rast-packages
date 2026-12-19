@@ -59,6 +59,10 @@ pub fn routes() -> Router<Agent> {
             "/api/ai/workspaces/{id}",
             axum::routing::patch(update_workspace).delete(delete_workspace),
         )
+        .route(
+            "/api/ai/workspaces/{id}/documents",
+            get(workspace_documents),
+        )
         .route("/api/ai/conversations/{id}/messages", post(send_message))
         .route("/api/ai/files", post(upload_file))
         .route("/api/ai/files/{id}", get(get_file).delete(delete_file))
@@ -1251,6 +1255,15 @@ async fn create_workspace(
     .execute(&state.db)
     .await?;
     workspaces_changed(&state, user.id);
+    if workspace.place == ai::workspace::Place::Files {
+        // Its documents are ready by the first question.
+        let (state, path) = (state.clone(), workspace.path.clone());
+        tokio::spawn(async move {
+            if let Err(error) = ai::documents::overview(&state, &user, &path, true).await {
+                tracing::debug!(%error, "a new workspace's documents were not read yet");
+            }
+        });
+    }
     Ok(Json(json!({ "workspace": workspace.json() })))
 }
 
@@ -1262,6 +1275,7 @@ async fn update_workspace(
     Json(body): Json<WorkspaceBody>,
 ) -> AppResult<Json<Value>> {
     let mut workspace = own_workspace(&state, &user, &id).await?;
+    let before = workspace.path.clone();
     if let Some(place) = body.place.as_deref() {
         workspace.place = ai::workspace::Place::parse(place).map_err(AppError::bad_request)?;
     }
@@ -1283,8 +1297,36 @@ async fn update_workspace(
     .bind(&workspace.id)
     .execute(&state.db)
     .await?;
+    ai::documents::forget(&state.db, user.id, &before).await?;
     workspaces_changed(&state, user.id);
     Ok(Json(json!({ "workspace": workspace.json() })))
+}
+
+#[derive(Debug, Deserialize)]
+struct DocumentsQuery {
+    #[serde(default)]
+    read: bool,
+}
+
+/// GET /api/ai/workspaces/{id}/documents: how many of its documents can be
+/// searched, are still to be read (`?read=true`: that starts), or have a
+/// problem.
+async fn workspace_documents(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Query(query): Query<DocumentsQuery>,
+) -> AppResult<Json<Value>> {
+    let workspace = own_workspace(&state, &user, &id).await?;
+    if workspace.place != ai::workspace::Place::Files {
+        return Err(AppError::bad_request(
+            "documents are searched in workspaces of your files",
+        ));
+    }
+    ai::documents::overview(&state, &user, &workspace.path, query.read)
+        .await
+        .map(Json)
+        .map_err(AppError::bad_request)
 }
 
 /// DELETE /api/ai/workspaces/{id} — its chats stay, outside any workspace;
@@ -1303,6 +1345,7 @@ async fn delete_workspace(
         .bind(&workspace.id)
         .execute(&state.db)
         .await?;
+    ai::documents::forget(&state.db, user.id, &workspace.path).await?;
     workspaces_changed(&state, user.id);
     Ok(Json(json!({ "deleted": workspace.id })))
 }

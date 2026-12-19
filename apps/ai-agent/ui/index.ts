@@ -57,7 +57,8 @@ import { createMentionMenu, type MentionScope } from "./mentions";
 import { openPopover, type Popover } from "./popover";
 import { createSlashMenu } from "./slash";
 import { createSidePanel, type TabSpec } from "./panel";
-import { badgeOf, folderOf, isWebUrl, kindLabel, looksLikePath, viewOfChatFile, viewOfLink, viewOfPath, viewOfUrl, type ViewTarget } from "./view";
+import { badgeOf, folderOf, isWebUrl, kindLabel, looksLikePath, viewOfChatFile, viewOfLink, viewOfPath, viewKey, viewOfUrl, type ViewTarget } from "./view";
+import { sourceList } from "./sources";
 import { createFileView } from "./viewer";
 import { createModelMenu } from "./modelmenu";
 import { createUsageBar } from "./usagebar";
@@ -367,6 +368,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       drawWorkspace();
       renderList();
     },
+    onDocuments: (heard) => realtime.on<{ path: string }>("ai.documents", (event) => heard(event.path)),
   });
   const wsSwitchLabel = h("span", { class: "ai-ws-switch-name" });
   const wsSwitchIcon = h("span", { class: "ai-ws-switch-icon" });
@@ -1294,6 +1296,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
 
   /** A file, picture, document or web page in a tab of the panel. */
   function openView(target: ViewTarget): void {
+    // A source in a PDF that is open already: to its page.
+    if (target.page) panel.get(viewKey(target))?.go?.(target.page);
     panel.open(createFileView(ctx, target));
   }
 
@@ -3460,6 +3464,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     list_files: ["Listed", "a folder", "folders"],
     list_server_files: ["Listed", "a server folder", "server folders"],
     search_files: ["Searched", "files", "files"],
+    search_documents: ["Searched", "documents", "documents"],
     web_search: ["Searched", "the web", "the web"],
     fetch_url: ["Opened", "a page", "pages"],
     browser: ["Took", "a browser step", "browser steps"],
@@ -3978,7 +3983,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
         const size = new TextEncoder().encode(input.content).length;
         inside.push(h("div", { class: "ai-step-caption small faint" }, `${size.toLocaleString()} bytes written`), h("pre", { class: "ai-tool-code" }, input.content));
       } else if (block.status === "done" && block.output) {
-        inside.push(h("pre", { class: "ai-tool-code" }, block.output));
+        inside.push((block.name === "search_documents" && sourceList(block.output)) || h("pre", { class: "ai-tool-code" }, block.output));
       }
     }
     if (block.status === "error" && block.error) inside.push(h("p", { class: "ai-tool-error small" }, block.error));
@@ -4103,7 +4108,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       const key = `output:${block.id}`;
       const details = h("details", { class: "ai-tool-more", dataset: { key } });
       details.open = opened.get(key) ?? false;
-      details.append(h("summary", {}, "Result"), h("pre", { class: "ai-tool-code" }, block.output));
+      details.append(h("summary", {}, "Result"), (block.name === "search_documents" && sourceList(block.output)) || h("pre", { class: "ai-tool-code" }, block.output));
       if (block.outputCut) details.append(h("p", { class: "ai-tool-note small muted" }, "Shortened while the reply runs: open the chat again for all of it."));
       card.appendChild(details);
     }
@@ -4351,7 +4356,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
         : viewOfChatFile({ id: data.viewFile ?? "", name: data.viewName ?? "", kind: (data.viewKind ?? "text") as "image" | "pdf" | "text" });
     if (!target) return;
     event.preventDefault();
-    openView(target);
+    openView(data.viewPage ? { ...target, page: Number(data.viewPage) } : target);
   });
 
   // ---------------------------------------------------------- realtime
