@@ -263,6 +263,9 @@ async fn open_with(
     } else {
         None
     };
+    if tunnel.is_none() {
+        answers(conn).await?;
+    }
     // A socket's path is no name for TLS to check: the server is this computer.
     let host = if conn.socket().is_some() {
         "localhost"
@@ -380,6 +383,36 @@ async fn open_with(
     }
 }
 
+/// Whether a server on a socket of this computer runs. The driver asks a
+/// stopped one again until its time is up, and then says only that.
+async fn answers(conn: &Connection) -> Result<(), String> {
+    let Some(socket) = conn.socket() else {
+        return Ok(());
+    };
+    let socket = match conn.engine {
+        Engine::Postgres => {
+            PathBuf::from(socket).join(format!(".s.PGSQL.{}", conn.port_or_default()))
+        }
+        _ => PathBuf::from(socket),
+    };
+    match tokio::net::UnixStream::connect(&socket).await {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Err(format!(
+                "{} is not running: nothing answers at {}",
+                conn.name,
+                socket.display()
+            ))
+        }
+        // Any other trouble is the driver's to tell.
+        _ => Ok(()),
+    }
+}
+
 /// Driver errors in words a person can act on.
 fn friendly(engine: &str, err: &str) -> String {
     let low = err.to_lowercase();
@@ -444,6 +477,37 @@ pub async fn sqlite_pool(conn: &Connection) -> Result<SqlitePool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stopped_server_says_so_at_once() {
+        let dir = std::env::temp_dir().join(format!("rast-db-off-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pg = dir.join(".s.PGSQL.5432");
+        // What a server that was killed leaves: a socket nobody listens on.
+        drop(std::os::unix::net::UnixListener::bind(&pg).unwrap());
+        for (engine, host, at) in [
+            (Engine::Postgres, dir.clone(), pg.clone()),
+            (Engine::Mysql, dir.join("none.sock"), dir.join("none.sock")),
+        ] {
+            let mut conn = Connection::new("off".into(), engine, 0);
+            conn.name = "Mine".into();
+            conn.host = host.display().to_string();
+            let started = Instant::now();
+            let said = probe(&conn).await.err().unwrap();
+            assert_eq!(
+                said,
+                format!("Mine is not running: nothing answers at {}", at.display())
+            );
+            assert!(started.elapsed() < CONNECT_TIMEOUT / 2);
+        }
+        // One that runs is let through to the driver.
+        std::fs::remove_file(&pg).unwrap();
+        let _there = tokio::net::UnixListener::bind(&pg).unwrap();
+        let mut conn = Connection::new("on".into(), Engine::Postgres, 0);
+        conn.host = dir.display().to_string();
+        assert_eq!(answers(&conn).await, Ok(()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[tokio::test]
     async fn pools_are_kept_and_closed_when_idle_or_forgotten() {
