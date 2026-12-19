@@ -36,7 +36,9 @@ use crate::{
         make_id, read_store, write_store, Connection, ConnectionInput, Engine, QueryHistoryEntry,
         SharedDbGrant, StoreData, MAX_CONNECTIONS, MAX_HISTORY,
     },
-    pool, sql,
+    pool,
+    restore::{self, Restore},
+    sql,
 };
 
 /// Request bodies: an import batch of 5000 wide rows fits.
@@ -54,6 +56,7 @@ impl AppState {
     pub fn new(data_dir: PathBuf, token: String, host: HostClient) -> Self {
         let store = read_store(&data_dir);
         backup::settle_after_restart(&data_dir);
+        restore::settle_after_restart(&data_dir);
         Self {
             data_dir,
             token: token.into(),
@@ -225,6 +228,10 @@ fn routes() -> Router<AppState> {
         .route(&format!("{c}/users/grants"), get(user_grants))
         .route(&format!("{c}/users/access"), post(set_access))
         .route(&format!("{c}/backups"), post(start_backup))
+        .route("/busy", get(busy))
+        .route("/restores", get(list_restores))
+        .route("/restores/{rid}", delete(forget_restore))
+        .route("/restores/{rid}/cancel", post(cancel_restore))
         .route("/backups", get(list_backups))
         .route("/backups/import", post(import_backup))
         .route("/backups/{bid}", delete(delete_backup))
@@ -1988,6 +1995,12 @@ async fn set_access(
 
 // --- Backups ----------------------------------------------------------------
 
+/// Whether a backup, a restore or an import is under way: RAST lets an
+/// account's program finish it after its window was closed.
+async fn busy() -> Json<Value> {
+    Json(json!({ "busy": backup::busy() }))
+}
+
 async fn list_backups(State(state): State<AppState>) -> Answer {
     Ok(Json(json!({ "items": backup::list(&state.data_dir) })).into_response())
 }
@@ -2040,6 +2053,12 @@ async fn cancel_backup(State(state): State<AppState>, Path(bid): Path<String>) -
 }
 
 async fn delete_backup(State(state): State<AppState>, Path(bid): Path<String>) -> Answer {
+    if restore::reads(&bid) {
+        return Err(bad(
+            "in_use",
+            "A restore is using this backup: stop it first",
+        ));
+    }
     backup::delete(&state.data_dir, &bid).map_err(|e| bad("delete_failed", e))?;
     state.host.changed("backups").await;
     Ok(Json(json!({ "ok": true })).into_response())
@@ -2049,13 +2068,48 @@ async fn delete_backup(State(state): State<AppState>, Path(bid): Path<String>) -
 #[serde(rename_all = "camelCase")]
 struct RestoreInput {
     connection_id: String,
+    /// Made when it is not there yet.
     #[serde(default)]
     database: String,
-    /// Make this database first.
+    /// Remove everything in the database first.
     #[serde(default)]
-    create: bool,
+    replace: bool,
+    /// Back up what is in the database before it changes.
+    #[serde(default)]
+    save_first: bool,
 }
 
+/// A restore's news: its windows' live events, and RAST's audit log.
+#[derive(Clone)]
+struct RestoreNews {
+    host: HostClient,
+    uid: i64,
+}
+
+impl restore::Tell for RestoreNews {
+    async fn changed(&self, what: &str) {
+        self.host.changed(what).await;
+    }
+
+    async fn finished(&self, restore: &Restore) {
+        let (result, detail) = match restore.status.as_str() {
+            "done" => (
+                "ok",
+                format!(
+                    "{} into {} / {}",
+                    restore.backup_id, restore.connection_name, restore.database
+                ),
+            ),
+            other => (other, restore.error.clone()),
+        };
+        self.host
+            .audit("db.restore", self.uid, &restore.database, result, &detail)
+            .await;
+    }
+}
+
+/// Start a restore. It goes on by itself ([`restore`]); `GET /restores` and
+/// the live event `restores` say how far it is.
 async fn restore_backup(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2068,43 +2122,47 @@ async fn restore_backup(
     }
     let conn = state.find_conn(&input.connection_id)?;
     writable(&conn)?;
-    let db = db_or_default(&conn, input.database);
-    if conn.engine != Engine::Sqlite && db.trim().is_empty() {
+    let database = db_or_default(&conn, input.database);
+    if conn.engine != Engine::Sqlite && database.trim().is_empty() {
         return Err(bad("bad_database", "Choose the database to restore into"));
     }
-    if input.create && conn.engine != Engine::Sqlite {
-        engine::create_database(&conn, &db)
-            .await
-            .map_err(|e| bad("create_db_failed", e))?;
-        state.host.changed(&format!("databases:{}", conn.id)).await;
+    let now = unix_now();
+    let order = restore::Order {
+        backup: found,
+        conn,
+        database,
+        replace: input.replace,
+        save_first: input.save_first,
+        id: make_id("r", now),
+        user: state.who(&headers),
+        now,
+    };
+    let news = RestoreNews {
+        host: state.host.clone(),
+        uid: user_id(&headers),
+    };
+    let started =
+        restore::start(&state.data_dir, order, news).map_err(|e| bad("restore_failed", e))?;
+    state.host.changed("restores").await;
+    Ok(Json(json!({ "restore": started })).into_response())
+}
+
+async fn list_restores(State(state): State<AppState>) -> Answer {
+    Ok(Json(json!({ "items": restore::list(&state.data_dir) })).into_response())
+}
+
+async fn cancel_restore(State(state): State<AppState>, Path(rid): Path<String>) -> Answer {
+    if !restore::cancel(&rid) {
+        return Err(not_found("This restore is over".into()));
     }
-    let job = make_id("r", unix_now());
-    let result = backup::restore(&state.data_dir, &conn, &found, &db, &job).await;
-    let uid = user_id(&headers);
-    let target = format!("{} / {db}", conn.name);
-    match result {
-        Ok(notices) => {
-            state
-                .host
-                .audit(
-                    "db.restore",
-                    uid,
-                    &db,
-                    "ok",
-                    &format!("{} into {target}", found.id),
-                )
-                .await;
-            state
-                .host
-                .changed(&format!("tables:{}:{db}", conn.id))
-                .await;
-            Ok(Json(json!({ "ok": true, "notices": notices })).into_response())
-        }
-        Err(e) => {
-            state.host.audit("db.restore", uid, &db, "failed", &e).await;
-            Err(bad("restore_failed", e))
-        }
-    }
+    state.host.changed("restores").await;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+async fn forget_restore(State(state): State<AppState>, Path(rid): Path<String>) -> Answer {
+    restore::forget(&state.data_dir, &rid).map_err(|e| bad("delete_failed", e))?;
+    state.host.changed("restores").await;
+    Ok(Json(json!({ "ok": true })).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -2248,75 +2306,110 @@ async fn import_backup(
     let mut made = backup::new_backup(&conn, &db, "all", &state.who(&headers), unix_now());
     made.imported = true;
     made.tool = input.path.rsplit('/').next().unwrap_or("").to_string();
-    let out = backup::file_path(&state.data_dir, &made);
     crate::model::ensure_private_dir(&backup::dir(&state.data_dir))
         .map_err(|e| bad("import_failed", e))?;
-    let copied = async {
-        let (first, size) = state
-            .host
-            .read_range(uid, &input.path, 0, READ_CHUNK)
-            .await?;
-        let gz = backup::is_gzip(&first);
-        if conn.engine == Engine::Sqlite && !gz && !first.starts_with(b"SQLite format 3\0") {
-            return Err("This file is not a SQLite database".to_string());
-        }
-        let target = out.clone();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
-        let writer = tokio::task::spawn_blocking(move || -> Result<(), String> {
-            use std::io::Write as _;
-            let file = std::fs::File::create(&target).map_err(|e| e.to_string())?;
-            if gz {
-                let mut w = std::io::BufWriter::new(file);
-                while let Some(chunk) = rx.blocking_recv() {
-                    w.write_all(&chunk).map_err(|e| e.to_string())?;
-                }
-                w.flush().map_err(|e| e.to_string())
-            } else {
-                let mut w = flate2::write::GzEncoder::new(
-                    std::io::BufWriter::new(file),
-                    flate2::Compression::new(6),
-                );
-                while let Some(chunk) = rx.blocking_recv() {
-                    w.write_all(&chunk).map_err(|e| e.to_string())?;
-                }
-                w.finish()
-                    .map_err(|e| e.to_string())?
-                    .flush()
-                    .map_err(|e| e.to_string())
-            }
-        });
-        let mut offset = first.len() as u64;
-        tx.send(first).await.map_err(|e| e.to_string())?;
-        while offset < size {
-            let (chunk, _) = state
-                .host
-                .read_range(uid, &input.path, offset, READ_CHUNK)
-                .await?;
-            if chunk.is_empty() {
-                break;
-            }
-            offset += chunk.len() as u64;
-            tx.send(chunk).await.map_err(|e| e.to_string())?;
-        }
-        drop(tx);
-        writer.await.map_err(|e| e.to_string())??;
-        Ok(())
+    let (first, size) = state
+        .host
+        .read_range(uid, &input.path, 0, READ_CHUNK)
+        .await
+        .map_err(|e| bad("import_failed", e))?;
+    if let Some(engine) = backup::dump_engine(&first).filter(|found| *found != conn.engine) {
+        return Err(bad(
+            "other_engine",
+            format!(
+                "This is a {} dump; {} is {}. Choose a {} connection for it",
+                engine.label(),
+                conn.name,
+                conn.engine.label(),
+                engine.label()
+            ),
+        ));
     }
-    .await;
-    match copied {
-        Ok(()) => {
-            made.status = "done".into();
-            made.size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-            made.finished_at = unix_now();
-            backup::save_meta(&state.data_dir, &made).map_err(|e| bad("import_failed", e))?;
-            state.host.changed("backups").await;
-            Ok(Json(json!({ "backup": made })).into_response())
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&out);
-            Err(bad("import_failed", e))
-        }
+    if conn.engine == Engine::Sqlite
+        && !backup::is_gzip(&first)
+        && !first.starts_with(b"SQLite format 3\0")
+    {
+        return Err(bad("import_failed", "This file is not a SQLite database"));
     }
+    backup::save_meta(&state.data_dir, &made).map_err(|e| bad("import_failed", e))?;
+    // A big file takes longer than a request may.
+    let working = backup::Working::start();
+    let (task_state, mut done) = (state.clone(), made.clone());
+    tokio::spawn(async move {
+        let out = backup::file_path(&task_state.data_dir, &done);
+        match copy_dump(&task_state, uid, &input.path, first, size, &out, &done.id).await {
+            Ok(()) => {
+                done.status = "done".into();
+                done.size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+            }
+            Err(e) => {
+                let stopped = was_cancelled(&task_state, &done.id);
+                done.status = if stopped { "cancelled" } else { "failed" }.into();
+                done.error = if stopped { String::new() } else { e };
+                let _ = std::fs::remove_file(&out);
+            }
+        }
+        done.finished_at = unix_now();
+        let _ = backup::save_meta(&task_state.data_dir, &done);
+        task_state.host.changed("backups").await;
+        drop(working);
+    });
+    state.host.changed("backups").await;
+    Ok(Json(json!({ "backup": made })).into_response())
+}
+
+fn was_cancelled(state: &AppState, id: &str) -> bool {
+    backup::find(&state.data_dir, id).is_ok_and(|b| b.status == "cancelled")
+}
+
+/// Copy a dump from the person's files, gzipped on the way unless it is.
+async fn copy_dump(
+    state: &AppState,
+    uid: i64,
+    path: &str,
+    first: Vec<u8>,
+    size: u64,
+    out: &std::path::Path,
+    id: &str,
+) -> Result<(), String> {
+    let gz = backup::is_gzip(&first);
+    let target = out.to_path_buf();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+    let writer = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write as _;
+        let file = std::fs::File::create(&target)?;
+        let mut file = std::io::BufWriter::new(file);
+        if gz {
+            while let Some(chunk) = rx.blocking_recv() {
+                file.write_all(&chunk)?;
+            }
+            return file.flush();
+        }
+        let mut w = flate2::write::GzEncoder::new(file, flate2::Compression::new(6));
+        while let Some(chunk) = rx.blocking_recv() {
+            w.write_all(&chunk)?;
+        }
+        w.finish()?.flush()
+    });
+    let mut offset = first.len() as u64;
+    let mut sent = tx.send(first).await.is_ok();
+    while sent && offset < size {
+        if was_cancelled(state, id) {
+            return Err("Stopped".into());
+        }
+        let (chunk, _) = state.host.read_range(uid, path, offset, READ_CHUNK).await?;
+        if chunk.is_empty() {
+            break;
+        }
+        offset += chunk.len() as u64;
+        // The writer stopped (a full disk): its own error says why.
+        sent = tx.send(chunk).await.is_ok();
+    }
+    drop(tx);
+    writer
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("cannot write the backup: {e}"))
 }
 
 // --- Admin-shared server databases ------------------------------------------

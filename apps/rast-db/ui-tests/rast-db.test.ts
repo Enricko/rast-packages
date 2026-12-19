@@ -7,6 +7,7 @@ import { analyzeSqlDump, detectImportFormat, parseJsonImport, stripTransactionWr
 import { jumpMatches, jumpScore, type JumpEntry } from "../src/apps/rast-db/jump";
 import { buildSelectSql, emptyBuilderState, suggestJoins } from "../src/apps/rast-db/query-builder";
 import { diffSchemas, generateMigrationSql } from "../src/apps/rast-db/schema-diff";
+import { keepText, restoreState, targetState, targetText, tookText } from "../src/apps/rast-db/restore-plan";
 import {
   formatFilterLabel,
   generateDeleteSql,
@@ -537,4 +538,32 @@ test("schema diff detects added/changed/removed tables and generates migration S
   const dropSql = generateMigrationSql(diff, "postgres", { includeDrops: true });
   assert.match(dropSql, /DROP TABLE "old_temp";/);
   assert.match(dropSql, /DROP COLUMN "legacy_col";/);
+});
+
+test("a restore says what the database it goes into has", () => {
+  const there = ["shop", "empty"];
+  assert.equal(targetState("shop", there, 71), "full");
+  assert.equal(targetState("empty", there, 0), "empty");
+  assert.equal(targetState("other", there, null), "new");
+  // Nothing is replaced on a guess.
+  assert.equal(targetState("shop", there, null), "unknown");
+  assert.equal(targetState("shop", null, null), "unknown");
+  assert.equal(targetState(" ", there, null), "unknown");
+  assert.equal(targetText("shop", "full", 71), "shop has 71 tables now.");
+  assert.equal(targetText("shop", "full", 1), "shop has 1 table now.");
+  assert.equal(targetText(" other ", "new", null), "other is new: it is made first.");
+  assert.notEqual(keepText("postgres"), keepText("mysql"));
+});
+
+test("a restore under way says how far it is", () => {
+  const at = { status: "running", step: "restoring", percent: 34, database: "shop" } as const;
+  assert.equal(restoreState(at), "Restoring, 34%");
+  assert.equal(restoreState({ ...at, step: "starting", percent: 0 }), "Starting");
+  assert.equal(restoreState({ ...at, step: "saving" }), "Backing up what shop has now");
+  assert.equal(restoreState({ ...at, step: "finishing", percent: 100 }), "Finishing");
+  assert.equal(restoreState({ ...at, status: "done", step: "" }), "Restored");
+  assert.equal(tookText(40), "40 s");
+  assert.equal(tookText(750), "13 min");
+  assert.equal(tookText(7500), "2 h 5 min");
+  assert.equal(tookText(7200), "2 h");
 });

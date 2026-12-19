@@ -36,6 +36,21 @@
   Cancel / Terminate actions.
 - **Visual Foreign Key Editor**: create foreign keys with `ON DELETE` /
   `ON UPDATE` rules directly in the Structure tab.
+- **Restores run by themselves**: a restore starts at once and goes on in the
+  server, however long it takes (a request of more than about 100 seconds
+  ended with "Request failed (524)" behind Cloudflare while the restore went
+  on unseen). The Backups page has a **Restores** list: how far each one is,
+  live, with Stop, and the database's own message when one fails. Adding a
+  dump from Files works the same way.
+- **Restore into a database that has tables**: the dialog says what is there
+  and asks. **Replace everything in it** empties the database first, so
+  tables made by another version of an app are out of the way (MySQL stopped
+  at "Failed to add the foreign key constraint"), and **Back up what is there
+  first** keeps the old content as a backup. With PostgreSQL the whole
+  restore, emptying included, is one transaction. A database that is not
+  there yet is made.
+- Restores into the account's own MySQL leave the binary log out, and a dump
+  of another engine is recognised when it is added.
 - **Per-Account PostgreSQL & Admin-Shared Server Databases**: 1-click private
   per-account PostgreSQL (Unix socket in the user's home folder when
   `postgresql` is installed from App Center), plus admin **Share with
