@@ -15,6 +15,9 @@
   first** keeps the old content as a backup. With PostgreSQL the whole
   restore, emptying included, is one transaction. A database that is not
   there yet is made.
+- An error says why: a database's own message reaches the window behind
+  Cloudflare, where it read "Request failed (502)", and a server of this
+  computer that is stopped is named at once, not after eight seconds.
 - Restores into the account's own MySQL leave the binary log out, and a dump
   of another engine is recognised when it is added.
 

@@ -196,6 +196,10 @@ fn routes() -> Router<AppState> {
         .route("/history", get(list_history).delete(clear_history))
 }
 
+/// A database, or RAST, refused what it was asked. Not 502: Cloudflare puts a
+/// page of its own in the place of a 502 or 504, and with it goes the reason.
+const REFUSED_THERE: StatusCode = StatusCode::FAILED_DEPENDENCY;
+
 fn refuse(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
     (
         status,
@@ -401,7 +405,7 @@ fn writable(conn: &Connection) -> Result<(), Response> {
 }
 
 fn upstream(e: String) -> Response {
-    refuse(StatusCode::BAD_GATEWAY, "db_error", e)
+    refuse(REFUSED_THERE, "db_error", e)
 }
 
 // --- Connections ------------------------------------------------------------
@@ -420,7 +424,7 @@ async fn autoconnect(State(state): State<AppState>, headers: HeaderMap) -> Answe
         .host
         .post_json("/v1/db/local", &json!({ "userId": user_id(&headers) }))
         .await
-        .map_err(|e| refuse(StatusCode::BAD_GATEWAY, "autoconnect_failed", e))?;
+        .map_err(|e| refuse(REFUSED_THERE, "autoconnect_failed", e))?;
 
     let servers = ans["servers"].as_array().cloned().unwrap_or_default();
     let errors = ans["errors"].clone();
@@ -577,7 +581,7 @@ async fn test_connection(State(state): State<AppState>, Path(id): Path<String>) 
     let conn = state.find_conn(&id)?;
     let res = engine::test_connection(&state.data_dir, &conn)
         .await
-        .map_err(|e| refuse(StatusCode::BAD_GATEWAY, "connect_failed", e))?;
+        .map_err(|e| refuse(REFUSED_THERE, "connect_failed", e))?;
     if let Some(key) = res.learned_key.as_deref() {
         state.learn_host_key(&id, key);
         state.host.changed("connections").await;
@@ -619,11 +623,11 @@ async fn test_draft(State(state): State<AppState>, Json(draft): Json<DraftInput>
     let started = std::time::Instant::now();
     let (pool, tunnel, host_key) = pool::probe(&conn)
         .await
-        .map_err(|e| refuse(StatusCode::BAD_GATEWAY, "connect_failed", e))?;
+        .map_err(|e| refuse(REFUSED_THERE, "connect_failed", e))?;
     let version = engine::server_version(&pool).await;
     pool::close_probe(pool).await;
     drop(tunnel);
-    let version = version.map_err(|e| refuse(StatusCode::BAD_GATEWAY, "connect_failed", e))?;
+    let version = version.map_err(|e| refuse(REFUSED_THERE, "connect_failed", e))?;
     Ok(Json(json!({
         "ok": true,
         "version": version,
@@ -2000,6 +2004,12 @@ async fn copy_dump(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_databases_own_words_reach_the_window() {
+        let answer = super::upstream("You have an error in your SQL syntax".into());
+        assert!(answer.status().is_client_error(), "{}", answer.status());
+    }
+
     #[test]
     fn a_script_that_writes_is_told_apart() {
         assert!(super::may_write("insert into t values (1)"));
