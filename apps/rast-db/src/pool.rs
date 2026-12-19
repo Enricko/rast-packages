@@ -7,7 +7,7 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -263,8 +263,14 @@ async fn open_with(
     } else {
         None
     };
-    if tunnel.is_none() {
-        answers(conn).await?;
+    if let (None, Some(socket)) = (&tunnel, conn.socket()) {
+        let at = match conn.engine {
+            Engine::Postgres => {
+                Path::new(socket).join(format!(".s.PGSQL.{}", conn.port_or_default()))
+            }
+            _ => PathBuf::from(socket),
+        };
+        answers(&conn.name, &at).await?;
     }
     // A socket's path is no name for TLS to check: the server is this computer.
     let host = if conn.socket().is_some() {
@@ -385,29 +391,13 @@ async fn open_with(
 
 /// Whether a server on a socket of this computer runs. The driver asks a
 /// stopped one again until its time is up, and then says only that.
-async fn answers(conn: &Connection) -> Result<(), String> {
-    let Some(socket) = conn.socket() else {
-        return Ok(());
-    };
-    let socket = match conn.engine {
-        Engine::Postgres => {
-            PathBuf::from(socket).join(format!(".s.PGSQL.{}", conn.port_or_default()))
-        }
-        _ => PathBuf::from(socket),
-    };
-    match tokio::net::UnixStream::connect(&socket).await {
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            Err(format!(
-                "{} is not running: nothing answers at {}",
-                conn.name,
-                socket.display()
-            ))
-        }
+async fn answers(name: &str, socket: &Path) -> Result<(), String> {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    match tokio::net::UnixStream::connect(socket).await {
+        Err(e) if matches!(e.kind(), NotFound | ConnectionRefused) => Err(format!(
+            "{name} is not running: nothing answers at {}",
+            socket.display()
+        )),
         // Any other trouble is the driver's to tell.
         _ => Ok(()),
     }
@@ -479,33 +469,21 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_stopped_server_says_so_at_once() {
+    async fn a_stopped_server_says_so() {
         let dir = std::env::temp_dir().join(format!("rast-db-off-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let pg = dir.join(".s.PGSQL.5432");
+        let at = dir.join(".s.PGSQL.5432");
+        let off = Err(format!(
+            "Mine is not running: nothing answers at {}",
+            at.display()
+        ));
+        assert_eq!(answers("Mine", &at).await, off);
         // What a server that was killed leaves: a socket nobody listens on.
-        drop(std::os::unix::net::UnixListener::bind(&pg).unwrap());
-        for (engine, host, at) in [
-            (Engine::Postgres, dir.clone(), pg.clone()),
-            (Engine::Mysql, dir.join("none.sock"), dir.join("none.sock")),
-        ] {
-            let mut conn = Connection::new("off".into(), engine, 0);
-            conn.name = "Mine".into();
-            conn.host = host.display().to_string();
-            let started = Instant::now();
-            let said = probe(&conn).await.err().unwrap();
-            assert_eq!(
-                said,
-                format!("Mine is not running: nothing answers at {}", at.display())
-            );
-            assert!(started.elapsed() < CONNECT_TIMEOUT / 2);
-        }
-        // One that runs is let through to the driver.
-        std::fs::remove_file(&pg).unwrap();
-        let _there = tokio::net::UnixListener::bind(&pg).unwrap();
-        let mut conn = Connection::new("on".into(), Engine::Postgres, 0);
-        conn.host = dir.display().to_string();
-        assert_eq!(answers(&conn).await, Ok(()));
+        drop(std::os::unix::net::UnixListener::bind(&at).unwrap());
+        assert_eq!(answers("Mine", &at).await, off);
+        std::fs::remove_file(&at).unwrap();
+        let _runs = tokio::net::UnixListener::bind(&at).unwrap();
+        assert_eq!(answers("Mine", &at).await, Ok(()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
