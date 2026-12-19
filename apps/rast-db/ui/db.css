@@ -1184,6 +1184,18 @@ input.rdb-search { width: 220px; }
 
 /* --- Backups and history */
 .rdb-backups td { vertical-align: middle; }
+.rdb-restore-list { flex: 0 0 auto; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface-2); }
+.rdb-restore { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; }
+.rdb-restore + .rdb-restore { border-top: 1px solid var(--border-subtle); }
+.rdb-restore-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.rdb-restore-what { overflow-wrap: anywhere; }
+.rdb-restore p { margin: 0; }
+.rdb-restore summary { cursor: pointer; }
+.rdb-options { display: flex; flex-direction: column; gap: 8px; }
+.rdb-option { display: flex; align-items: flex-start; gap: 8px; }
+.rdb-option > input { flex: 0 0 auto; margin: 3px 0 0; }
+.rdb-option > span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.rdb-form > p { margin: 0; }
 .rdb-backup-error td { white-space: normal; }
 .rdb-history { display: flex; flex: 0 0 auto; flex-direction: column; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface-2); }
 .rdb-history:has(> .rdb-empty-note) { border: 0; background: none; }

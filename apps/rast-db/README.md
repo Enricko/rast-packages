@@ -59,6 +59,11 @@ sandbox that shows `/usr`. RAST DB Studio picks the PostgreSQL tools of the
 server's major version, or the nearest newer one (Ubuntu and Debian:
 `apt install postgresql-client-18`, `apt install mysql-client`).
 
+A restore is a job of its own (`src/restore.rs`): `POST
+/backups/<id>/restore` answers at once, `GET /restores` and the live event
+`restores` say how far it is, and `GET /busy` tells RAST that the account's
+program has work to finish before it stops.
+
 ## Release
 
 Bump `version` in `Cargo.toml`, add notes to `CHANGELOG.md`, push the tag
