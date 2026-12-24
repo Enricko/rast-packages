@@ -1,0 +1,6 @@
+/target/
+/ui-build/
+/site-build/
+/site-open/
+/dist/
+node_modules/

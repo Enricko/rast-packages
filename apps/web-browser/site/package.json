@@ -1,0 +1,22 @@
+{
+  "name": "rast-web-browser-site",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "RAST Browser's pages: what runs at its own web addresses, in the person's browser",
+  "dependencies": {
+    "@mercuryworkshop/proxy-transports": "1.0.2",
+    "@mercuryworkshop/scramjet": "2.1.0",
+    "libcurl.js": "0.7.5",
+    "tldts": "7.0.19"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "check": "tsc -p . && tsc -p tsconfig.sw.json",
+    "test": "node tests/run.mjs"
+  }
+}
