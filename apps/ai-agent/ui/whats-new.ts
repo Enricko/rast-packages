@@ -11,6 +11,14 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.24.0-preview.1",
+    date: "2026-12-19",
+    items: [
+      "Chats in a workspace answer from its documents: PDF, Word, Excel, PowerPoint, OpenDocument, web pages and text files in the folder. Each source is a link that opens the file, a PDF at its page.",
+      "A workspace shows how many documents are ready to search, and which ones were left out and why.",
+    ],
+  },
+  {
     version: "1.23.0-preview.4",
     date: "2026-12-19",
     items: [

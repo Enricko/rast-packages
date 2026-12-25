@@ -89,6 +89,10 @@ export function createFileView(ctx: AppContext, start: ViewTarget): TabView {
       loaded = true;
       void load();
     },
+    go(page) {
+      target = { ...target, page };
+      if (body.querySelector("iframe.ai-view-frame") && target.kind === "pdf") body.replaceChildren(pdfFrame(target.src));
+    },
     dispose() {
       generation += 1;
       // Stops a video or page and lets go of what was loaded.
@@ -275,7 +279,7 @@ export function createFileView(ctx: AppContext, start: ViewTarget): TabView {
     // RAST AI's viewer and converter), so nothing in it runs as this page.
     // A `sandbox` attribute here would stop Chrome from showing it at all.
     frame.setAttribute("referrerpolicy", "no-referrer");
-    frame.src = src;
+    frame.src = target.page ? `${src}#page=${target.page}` : src;
     return frame;
   }
 

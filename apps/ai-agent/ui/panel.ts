@@ -35,6 +35,8 @@ export interface TabView {
   /** Shown for the first time, or again. */
   shown?(): void;
   refresh?(): void;
+  /** Show a page of it (a PDF that is open already). */
+  go?(page: number): void;
   dispose(): void;
   /** Set by the panel: call when title, badge, where or label change. */
   changed?: () => void;

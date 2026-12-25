@@ -41,7 +41,7 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// RAST AI's own version: its App Center package (`ai-agent`), released by
 /// tagging `ai-agent-v<VERSION>` (.github/workflows/ai-agent.yml checks it).
-pub const VERSION: &str = "1.23.0-preview.4";
+pub const VERSION: &str = "1.24.0-preview.1";
 
 /// Set once the RAST AI data RAST kept was taken (Unix ms, or `none`).
 const TAKEN_OVER: &str = "agent.takenOverAt";
@@ -107,6 +107,10 @@ pub fn main() -> ExitCode {
         println!("rast-ai-agent {VERSION} (RAST {})", crate::VERSION);
         return ExitCode::SUCCESS;
     }
+    if std::env::args().nth(1).as_deref() == Some(super::documents::ARGUMENT) {
+        let extension = std::env::args().nth(2).unwrap_or_default();
+        return super::documents::read_main(&extension);
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -166,6 +170,7 @@ async fn run() -> Result<(), String> {
         loop {
             forget_removed_accounts(&tidy).await;
             super::convert::sweep(tidy.data_dir());
+            super::documents::sweep(&tidy.db).await;
             tokio::time::sleep(TIDY_EVERY).await;
         }
     });
@@ -486,6 +491,7 @@ pub async fn forget_all_but(
          UNION SELECT user_id FROM ai_usage WHERE user_id NOT IN (SELECT value FROM json_each(?1))
          UNION SELECT user_id FROM ai_files WHERE user_id NOT IN (SELECT value FROM json_each(?1))
          UNION SELECT user_id FROM ai_workspaces WHERE user_id NOT IN (SELECT value FROM json_each(?1))
+         UNION SELECT user_id FROM ai_document_folders WHERE user_id NOT IN (SELECT value FROM json_each(?1))
          UNION SELECT user_id FROM ai_memories WHERE user_id > 0 AND user_id NOT IN (SELECT value FROM json_each(?1))
          UNION SELECT user_id FROM ai_memory_prefs WHERE user_id > 0 AND user_id NOT IN (SELECT value FROM json_each(?1))
          UNION SELECT user_id FROM ai_github WHERE user_id NOT IN (SELECT value FROM json_each(?1))
@@ -506,6 +512,7 @@ pub async fn forget_all_but(
         "DELETE FROM ai_conversations WHERE group_id IS NULL AND user_id IN (SELECT value FROM json_each(?))",
         "DELETE FROM ai_usage WHERE user_id IN (SELECT value FROM json_each(?))",
         "DELETE FROM ai_workspaces WHERE user_id IN (SELECT value FROM json_each(?))",
+        "DELETE FROM ai_document_folders WHERE user_id IN (SELECT value FROM json_each(?))",
         "DELETE FROM ai_memories WHERE user_id IN (SELECT value FROM json_each(?))",
         "DELETE FROM ai_memory_prefs WHERE user_id IN (SELECT value FROM json_each(?))",
         "DELETE FROM ai_github WHERE user_id IN (SELECT value FROM json_each(?))",

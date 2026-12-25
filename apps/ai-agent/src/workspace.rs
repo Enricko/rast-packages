@@ -258,6 +258,11 @@ pub async fn context(
         }
         _ => {}
     }
+    if available.has(tools::SEARCH_DOCUMENTS) {
+        text.push_str(
+            " search_documents finds what its documents say: when a question may be answered by them, search first, answer from the passages, and put each passage's link after what it supports. Say so when the documents do not have the answer.",
+        );
+    }
     if scope.start.is_some() && available.has(tools::RUN_COMMAND) {
         text.push_str(" Commands start in this folder.");
     }

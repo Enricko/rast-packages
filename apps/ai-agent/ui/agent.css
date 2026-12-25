@@ -10943,3 +10943,36 @@ button.ai-artifact-card:hover {
     justify-content: flex-start;
   }
 }
+
+/* What search_documents found: each passage under the link to its place. */
+.ai-sources-list {
+  margin: 0;
+  padding: 0 0 0 1.5rem;
+  display: grid;
+  gap: 0.5rem;
+  max-height: 22rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.ai-sources-text {
+  margin: 0.125rem 0 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.ai-sources .ai-tool-note {
+  margin: 0.625rem 0 0;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.ai-ws-documents:empty {
+  display: none;
+}
+.ai-ws-left ul {
+  margin: 0.25rem 0 0;
+  padding-left: 1.125rem;
+  max-height: 9rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}

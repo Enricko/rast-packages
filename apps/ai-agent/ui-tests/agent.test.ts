@@ -3,7 +3,8 @@ import test from "node:test";
 
 import { agentHues } from "../src/apps/agent/marks";
 import { askQuestions, parseAskOption } from "../src/apps/agent/ask";
-import { inPlace, stationPath, workspaceFolder } from "../src/apps/agent/workspaces";
+import { foundIn } from "../src/apps/agent/sources";
+import { documentsLine, inPlace, stationPath, workspaceFolder } from "../src/apps/agent/workspaces";
 import { activeMentionToken } from "../src/apps/agent/mentions";
 import {
   AGENT_TEMPLATES,
@@ -37,6 +38,7 @@ import {
 import { parseInline, parseMarkdown, safeHref } from "../src/apps/agent/markdown";
 import { compareVersions, whatsNewSince, WHATS_NEW } from "../src/apps/agent/whats-new";
 import {
+  fileLink,
   badgeOf,
   extensionOf,
   folderOf,
@@ -1218,4 +1220,35 @@ test("an agent's draft: what counts as a change, and what keeps it from saving",
   assert.equal(setMarkdownEnabled("---\nname: a\nenabled: true\n---\nenabled: true", false), "---\nname: a\nenabled: false\n---\nenabled: true");
   assert.equal(setMarkdownEnabled("---\nname: a\n---\nHi", false), "---\nname: a\nenabled: false\n---\nHi");
   assert.equal(setMarkdownEnabled("Hi", false), "Hi");
+});
+
+test("sources from documents open their file at its page", () => {
+  assert.deepEqual(parseInline("Thirty days [policy (1).pdf, page 2](</My shop/100%25/policy (1).pdf#page=2>)."), [
+    { t: "text", v: "Thirty days " },
+    { t: "file", path: "/My shop/100%/policy (1).pdf", page: 2, c: [{ t: "text", v: "policy (1).pdf, page 2" }] },
+    { t: "text", v: "." },
+  ]);
+  assert.deepEqual(fileLink("/a.pdf"), { path: "/a.pdf" });
+  assert.equal(fileLink("https://x.y/a.pdf#page=2"), null);
+  const output = [
+    '2 passages for "refund", best first, from the 3 documents in /shop.',
+    "1. [policy.pdf, page 2](</shop/policy.pdf#page=2>)\nThirty days.\n\n7. [not](</one>)",
+    "2. [notes.md, line 4](</shop/notes.md>)\nAsk Rina.",
+    "Not searched:\n- /shop/scan.pdf: it has no text",
+  ].join("\n\n");
+  assert.deepEqual(foundIn(output), {
+    sources: [
+      { label: "policy.pdf, page 2", path: "/shop/policy.pdf", page: 2, text: "Thirty days.\n\n7. [not](</one>)" },
+      { label: "notes.md, line 4", path: "/shop/notes.md", text: "Ask Rina." },
+    ],
+    note: "Not searched:\n- /shop/scan.pdf: it has no text",
+  });
+  assert.deepEqual(foundIn('Nothing in the 3 documents in /shop fits "x".').sources, []);
+});
+
+test("a workspace says what its chats can search", () => {
+  const found = { path: "/shop", ready: 1, waiting: 0, problems: [], more: false };
+  assert.equal(documentsLine(found), "1 document ready to search");
+  assert.equal(documentsLine({ ...found, ready: 1200, waiting: 3 }), "Reading documents: 3 to go, 1,200 ready");
+  assert.match(documentsLine({ ...found, ready: 0 }), /^Add PDF/);
 });

@@ -57,6 +57,9 @@ pub const BROWSER: &str = "browser";
 pub const ARTIFACT: &str = "artifact";
 pub const OPEN_APP: &str = "open_app";
 pub const USE_APP: &str = "use_app";
+/// What the workspace's documents say ([`super::documents`]): only in a chat
+/// with a workspace in the person's files, or a group's.
+pub const SEARCH_DOCUMENTS: &str = "search_documents";
 pub const START_BACKGROUND: &str = "start_background";
 pub const JOB_LIST: &str = "job_list";
 pub const JOB_OUTPUT: &str = "job_output";
@@ -96,10 +99,11 @@ const ALWAYS_KEPT: [&str; 5] = [ASK, MEMORY, SEARCH_CHATS, READ_CHAT, SKILL];
 /// artifacts, skills, and read-only job/subagent views. All file writes,
 /// shell commands, browser automation, app mutations, GitHub mutations,
 /// and spawning/saving tools are stripped.
-pub const PLAN_SAFE: [&str; 18] = [
+pub const PLAN_SAFE: [&str; 19] = [
     LIST_FILES,
     READ_FILE,
     SEARCH_FILES,
+    SEARCH_DOCUMENTS,
     LIST_SERVER_FILES,
     READ_SERVER_FILE,
     WEB_SEARCH,
@@ -118,10 +122,11 @@ pub const PLAN_SAFE: [&str; 18] = [
 ];
 
 /// Every tool, in the order agents' settings list them.
-pub const ALL: [&str; 29] = [
+pub const ALL: [&str; 30] = [
     LIST_FILES,
     READ_FILE,
     SEARCH_FILES,
+    SEARCH_DOCUMENTS,
     WRITE_FILE,
     CREATE_FOLDER,
     LIST_SERVER_FILES,
@@ -182,6 +187,7 @@ pub fn label(name: &str) -> &'static str {
         LIST_FILES => "List a folder",
         READ_FILE => "Read a file",
         SEARCH_FILES => "Find files",
+        SEARCH_DOCUMENTS => "Search documents",
         WRITE_FILE => "Write a file",
         CREATE_FOLDER => "Create a folder",
         LIST_SERVER_FILES => "List a server folder",
@@ -250,6 +256,7 @@ pub fn is_parallel_safe(name: &str) -> bool {
         LIST_FILES
             | READ_FILE
             | SEARCH_FILES
+            | SEARCH_DOCUMENTS
             | LIST_SERVER_FILES
             | READ_SERVER_FILE
             | WEB_SEARCH
@@ -292,7 +299,7 @@ pub fn allowed_in(name: &str, allowed: &[String]) -> bool {
     has(name)
         || match name {
             START_BACKGROUND | JOB_KILL | GITHUB_CHANGE | GITHUB_COMMIT => has(RUN_COMMAND),
-            GITHUB => has(READ_FILE),
+            GITHUB | SEARCH_DOCUMENTS => has(READ_FILE),
             GITHUB_CLONE => has(WRITE_FILE),
             _ => false,
         }
@@ -380,6 +387,10 @@ impl Available {
 
     /// Focus on a workspace (see [`super::workspace`]).
     pub fn in_workspace(mut self, workspace: Option<super::workspace::Scope>) -> Self {
+        // Documents are searched in a workspace's folder, not in everything.
+        if !matches!(&workspace, Some(w) if w.place == super::workspace::Place::Files) {
+            self.names.retain(|name| *name != SEARCH_DOCUMENTS);
+        }
         self.workspace = workspace.map(|w| w.with_shell(self.shell, self.home_on_disk.as_deref()));
         self
     }
@@ -446,6 +457,7 @@ pub async fn available(state: &Agent, user: &AuthUser) -> Available {
     let files = state.host.may_use_app(user, "files").await;
     if files {
         out.names.extend(FILE_TOOLS);
+        out.names.push(SEARCH_DOCUMENTS);
     }
     out.guarded = !user.is_admin();
     let server = user.is_admin() || server_access(&state.db).await;
@@ -621,6 +633,10 @@ pub fn spec(name: &str, shell: Option<Shell>, guarded: bool) -> Option<ToolSpec>
                 json!({"query": {"type": "string"}, "path": {"type": "string", "description": "Folder to search (default '/')"}}),
                 &["query"],
             ),
+        ),
+        SEARCH_DOCUMENTS => (
+            super::documents::DESCRIPTION.to_string(),
+            super::documents::parameters(),
         ),
         WRITE_FILE => (
             "Create a text file in the person's RAST files, or replace one, with the content given. Its folder must exist (create_folder makes one). Only change files the person asked you to.".to_string(),
@@ -1051,7 +1067,7 @@ pub fn summary(name: &str, input: &Value) -> String {
         JOB_OUTPUT | JOB_KILL => "job_id",
         SPAWN_AGENT | SKILL | MANAGE_SKILL | MANAGE_AGENT => "name",
         MESSAGE_AGENT | STOP_AGENT => "id",
-        WEB_SEARCH | SEARCH_FILES | SEARCH_CHATS => "query",
+        WEB_SEARCH | SEARCH_FILES | SEARCH_DOCUMENTS | SEARCH_CHATS => "query",
         MEMORY => "content",
         READ_CHAT => "id",
         FETCH_URL => "url",
@@ -1250,6 +1266,9 @@ async fn run_tool(
                 content.push_str("\n[… the rest of the file was not read (128 KB limit)]");
             }
             Ok(content)
+        }
+        SEARCH_DOCUMENTS => {
+            super::documents::search(state, user, available.workspace.as_ref(), input).await
         }
         SEARCH_FILES => {
             let query = text_arg(input, "query")?;

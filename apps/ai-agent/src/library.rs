@@ -41,6 +41,7 @@ const EXPLORER_TOOLS: &[&str] = &[
     tools::LIST_FILES,
     tools::READ_FILE,
     tools::SEARCH_FILES,
+    tools::SEARCH_DOCUMENTS,
     tools::LIST_SERVER_FILES,
     tools::READ_SERVER_FILE,
     tools::WEB_SEARCH,

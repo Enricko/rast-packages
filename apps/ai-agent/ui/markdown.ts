@@ -8,7 +8,7 @@
 // bare http(s) links. Pictures, videos and PDFs (links, `![…](…)`, paths in
 // the person's files) are marked for the viewer beside the chat (view.ts).
 
-import { looksLikePath, viewKindOf } from "./view";
+import { fileLink, looksLikePath, viewKindOf } from "./view";
 
 export type Inline =
   | { t: "text"; v: string }
@@ -18,7 +18,7 @@ export type Inline =
   | { t: "del"; c: Inline[] }
   | { t: "link"; href: string; c: Inline[] }
   /** A link to a path in the person's files. */
-  | { t: "file"; path: string; c: Inline[] }
+  | { t: "file"; path: string; page?: number; c: Inline[] }
   | { t: "br" };
 
 export interface ListItem {
@@ -270,16 +270,19 @@ export function parseInline(text: string): Inline[] {
     if (ch === "[") {
       const close = findClosing(text, i + 1, "[", "]");
       if (close > i && text[close + 1] === "(") {
-        const end = findClosing(text, close + 2, "(", ")");
+        // `(<a path with spaces>)`, as search_documents gives its sources.
+        const angled = /^<([^<>\n]+)>\)/.exec(text.slice(close + 2));
+        const end = angled ? close + 1 + angled[0].length : findClosing(text, close + 2, "(", ")");
         if (end > close) {
-          const target = text.slice(close + 2, end).trim().split(/\s+/)[0] ?? "";
+          const target = angled ? angled[1]!.replace(/%3C/g, "<").replace(/%3E/g, ">").replace(/%25/g, "%") : (text.slice(close + 2, end).trim().split(/\s+/)[0] ?? "");
           const href = safeHref(target);
+          const file = fileLink(target);
           // A picture (`![alt](…)`) shows as its link: the viewer opens it.
           if (buffer.endsWith("!")) buffer = buffer.slice(0, -1);
           const label = text.slice(i + 1, close) || (target.split(/[?#]/)[0] ?? "").split("/").pop() || target;
           flush();
           if (href) out.push({ t: "link", href, c: parseInline(label) });
-          else if (looksLikePath(target)) out.push({ t: "file", path: target, c: parseInline(label) });
+          else if (file) out.push({ t: "file", ...file, c: parseInline(label) });
           else out.push(...parseInline(label));
           i = end + 1;
           continue;
@@ -410,7 +413,7 @@ function inlineNodes(items: Inline[], parent: Node): void {
       case "file": {
         const label = document.createElement("span");
         inlineNodes(item.c, label);
-        parent.appendChild(looksLikePath(item.path) ? viewLink({ viewPath: item.path }, label) : label);
+        parent.appendChild(looksLikePath(item.path) ? viewLink({ viewPath: item.path, viewPage: item.page }, label) : label);
         break;
       }
     }
@@ -418,13 +421,14 @@ function inlineNodes(items: Inline[], parent: Node): void {
 }
 
 /** A link the chat opens in the panel beside it (`data-view-path`/`-url`). */
-function viewLink(data: { viewPath?: string; viewUrl?: string }, ...children: Node[]): HTMLAnchorElement {
+export function viewLink(data: { viewPath?: string; viewPage?: number; viewUrl?: string }, ...children: Node[]): HTMLAnchorElement {
   const el = document.createElement("a");
   el.href = "#";
   el.className = "ai-view-link";
   if (data.viewPath) {
     el.dataset.viewPath = data.viewPath;
     el.title = `Open ${data.viewPath}`;
+    if (data.viewPage) el.dataset.viewPage = String(data.viewPage);
   }
   if (data.viewUrl) el.dataset.viewUrl = data.viewUrl;
   el.append(...children);

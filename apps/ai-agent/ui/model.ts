@@ -1139,6 +1139,7 @@ export const TOOL_INFO: Record<string, { label: string; doing: string; arg: stri
   list_files: { label: "List a folder", doing: "Listing", arg: "path", icon: "folder" },
   read_file: { label: "Read a file", doing: "Reading", arg: "path", icon: "file" },
   search_files: { label: "Find files", doing: "Finding", arg: "query", icon: "search" },
+  search_documents: { label: "Search documents", doing: "Searching documents", arg: "query", icon: "search" },
   write_file: { label: "Write a file", doing: "Writing", arg: "path", icon: "edit" },
   create_folder: { label: "Create a folder", doing: "Creating", arg: "path", icon: "folder" },
   list_server_files: { label: "List a server folder", doing: "Listing", arg: "path", icon: "monitor" },

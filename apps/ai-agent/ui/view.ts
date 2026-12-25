@@ -69,6 +69,8 @@ export interface ViewTarget {
   path?: string;
   /** A file sent in the chat. */
   file?: string;
+  /** The page a PDF opens at. */
+  page?: number;
 }
 
 /** The extension of a name, path or address, lower case ("" for none). */
@@ -103,6 +105,14 @@ function lastSegment(path: string): string {
 /** A path in the person's files: `/` is their home, `/shared/<name>` a shared folder. */
 export function looksLikePath(text: string): boolean {
   return /^\/(?!\/)[^\0\n<>"|]*[^\s/]$/.test(text) && !text.startsWith("/api/");
+}
+
+/** A link to a file, with the page of a PDF: `/reports/q3.pdf#page=2`. */
+export function fileLink(target: string): { path: string; page?: number } | null {
+  const paged = /^(.+\.pdf)#page=([1-9]\d{0,5})$/i.exec(target);
+  const path = paged?.[1] ?? target;
+  if (!looksLikePath(path)) return null;
+  return paged ? { path, page: Number(paged[2]) } : { path };
 }
 
 /** A web address (http or https, with a host). */
