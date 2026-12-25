@@ -683,6 +683,173 @@ test("a tab goes back and forward through its own history", async () => {
   await close(tab);
 });
 
+const attribute = (url) => url.replaceAll("&", "&amp;");
+/** An address that answers with another one to go on to; the script in its text must never run. */
+const moved = (program, host, to, told = {}) =>
+  program.says(host, { status: 302, body: "<title>raw</title><script>document.title = /ran/.source</script>", ...told, headers: { location: to, ...told.headers } }, "/moved");
+
+test("an address that moved leads the tab on", async () => {
+  // The end stays out of frames, and is an error page: a tab shows both.
+  const end = b.says("b", { ...titled("the end"), status: 429, headers: { "x-frame-options": "DENY" } }, "/end");
+  const way = moved(a, "a", moved(b, "x", end, { status: 301 }), { status: 307 });
+  const first = a.says("a", titled("first", `<a href="${attribute(way)}#part" ${place(0)}>on</a><a href="${attribute(way)}" target="_blank" ${place(60)}>new</a>
+    <button id=b ${place(120)}>open</button><script>b.onclick = () => { const made = window.open(${json(way)}); document.title = made ? "opened" : "none"; }</script>`), "/first");
+  const tab = await open(first);
+  await wait(tab, "first");
+  await click(20, 20);
+  let now = await wait(tab, "the end");
+  assert.deepEqual([now.url, now.back, now.forward, now.loading], [`${end}#part`, true, false, false]);
+  await window.evaluate(`tell("local", { do: "back", tab: ${json(tab)} })`);
+  now = await wait(tab, "first");
+  assert.deepEqual([now.url, now.back, now.forward], [first, false, true]);
+  for (const [y, left] of [[80, "first"], [140, "opened"]]) {
+    const before = await window.evaluate("said.length");
+    await click(20, y);
+    const made = await until(() => window.evaluate(`said.slice(${before}).find(({ is }) => is === "opened")?.tab`), "a new tab", 4000);
+    now = await wait(made, "the end");
+    assert.equal(now.url, end);
+    await wait(tab, left);
+    await close(made);
+    await window.evaluate(`show("local", ${json(tab)})`);
+  }
+  await close(tab);
+  // As it is when the person types it.
+  const typed = await open(way);
+  now = await wait(typed, "the end");
+  assert.deepEqual([now.url, now.back], [end, false]);
+  await close(typed);
+  const long = await open(`http://a.localhost:${a.port}/steps/16`);
+  await wait(long, "arrived");
+  await close(long);
+});
+
+test("a form signs somebody in and leads on", async () => {
+  const home = a.page("m", "return { cookies: document.cookie, at: location.pathname };");
+  const there = new URL(home.url).pathname;
+  const kept = b.says("b", {}, "/kept");
+  const tab = await open(a.says("m", titled("sign in", `
+    <form method=post action="${attribute(moved(a, "m", there, { status: 303, headers: { "set-cookie": ["signed=in; Path=/", "hidden=1; Path=/; HttpOnly"] } }))}">
+      <input type=hidden name=user value="a b"><button ${place(0)}>sign in</button></form>`)));
+  await wait(tab, "sign in");
+  await click(20, 20);
+  assert.deepEqual(await result(home), { cookies: "signed=in", at: there });
+  const [sent] = a.asked.filter(({ path, method }) => path === "/moved" && method === "POST").slice(-1);
+  assert.equal(sent.body, "user=a+b");
+  const came = a.asked.findLast(({ path }) => path === there);
+  assert.deepEqual([came.method, came.headers.cookie.split("; ").sort()], ["GET", ["hidden=1", "signed=in"]]);
+  await close(tab);
+  // 307 asks for the same once more, form and all.
+  const again = await open(a.says("m", titled("send", `
+    <form method=post action="${attribute(moved(a, "m", kept, { status: 307 }))}"><input type=hidden name=user value="c d"><button ${place(0)}>send</button></form>`)));
+  await wait(again, "send");
+  await click(20, 20);
+  const got = await until(() => b.asked.findLast(({ path }) => path === "/kept"), "the form", 4000);
+  assert.deepEqual([got.method, got.body], ["POST", "user=c+d"]);
+  await close(again);
+});
+
+test("frames, workers and pictures follow an address that moved", async () => {
+  const speaks = b.says("b", titled("inner", `<script>parent.postMessage(["came", location.pathname], "*")</script>`), "/speaks");
+  const shut = b.says("b", { ...titled("inner", `<script>parent.postMessage(["came", location.pathname], "*")</script>`), headers: { "x-frame-options": "DENY" } }, "/shut");
+  const work = { headers: { "content-type": "text/javascript" }, body: `postMessage("works")` };
+  const image = { headers: { "content-type": "image/svg+xml" }, body: '<svg xmlns="http://www.w3.org/2000/svg" width="7" height="7"/>' };
+  const said = await run("a", `
+    const shown = async (url) => {
+      const frame = document.createElement("iframe");
+      const heard = message(1200);
+      frame.src = url;
+      document.body.append(frame);
+      return (await heard)?.data ?? null;
+    };
+    const works = (url) => new Promise((resolve) => {
+      try {
+        const worker = new Worker(url);
+        worker.onmessage = ({ data }) => resolve(data);
+        worker.onerror = () => resolve("refused");
+      } catch { resolve("refused"); }
+      setTimeout(() => resolve("silent"), 1500);
+    });
+    const picture = (url) => new Promise((resolve) => { const one = new Image(); one.onload = () => resolve(one.naturalWidth); one.onerror = () => resolve("refused"); one.src = url; });
+    return {
+      frame: await shown(${json(moved(a, "a", speaks))}),
+      shut: await shown(${json(moved(a, "a", shut))}),
+      worker: await works(${json(moved(a, "a", a.says("a", work)))}),
+      strange: await works(${json(moved(a, "a", b.says("b", work)))}),
+      picture: await picture(${json(moved(a, "a", b.says("b", image)))}),
+    };`);
+  assert.deepEqual(said, { frame: ["came", "/speaks"], shut: null, worker: "works", strange: "refused", picture: 7 });
+});
+
+test("a page put into another one in an old way is held like a frame", async () => {
+  // What runs in there says what it can reach: its own address as the site's, or ours.
+  const inner = (program, host) =>
+    program.says(host, titled("inner", `<script>
+      let up = "closed";
+      try { up = String(parent.parent.document.title); } catch {}
+      parent.postMessage({ at: location.href.split("?")[0], up }, "*");
+    </script>`), "/inner");
+  const near = inner(a, "a");
+  const far = inner(b, "b");
+  const say = `<script>const got = []; onmessage = ({ data }) => got.push(data); setTimeout(() => fetch("/report-old", { method: "POST", body: JSON.stringify(got) }), 1300)</script>`;
+  const ways = {
+    object: (url) => titled("outer", `${say}<object data="${attribute(url)}" type="text/html"></object>`),
+    embed: (url) => titled("outer", `${say}<embed src="${attribute(url)}" type="text/html">`),
+    frameset: (url) => ({ body: `<!doctype html><title>outer</title>${say}<frameset cols="*"><frame src="${attribute(url)}"></frameset>` }),
+  };
+  for (const [way, page] of Object.entries(ways)) {
+    for (const url of [near, far]) {
+      const before = a.asked.length;
+      const tab = await open(a.says("a", page(url), `/outer-${way}`));
+      const said = await until(() => a.asked.slice(before).find(({ path }) => path === "/report-old"), `${way} to say something`, 5000);
+      // Browsers show nothing of ours in the first two: their requests pass the service worker by.
+      const here = { at: url.split("?")[0], up: url === near ? "outer" : "closed" };
+      assert.deepEqual(JSON.parse(said.body), way === "frameset" ? [here] : [], `${way} ${url}`);
+      await close(tab);
+    }
+  }
+});
+
+test("an answer that leads nowhere runs no scripts, and says why", async () => {
+  const script = "<title>raw</title><script>document.title = 'ran'</script>";
+  const ways = [300, 302, 305].map((status) => a.says("a", { status, body: script }, `/status${status}`));
+  for (const nowhere of ["javascript:document.title='ran'", "data:text/html,<title>ran</title>", "mailto:somebody@example.com"]) {
+    ways.push(moved(a, "a", nowhere));
+  }
+  const said = `a.localhost:${a.port} leads out of the browser`;
+  for (const nowhere of ways) {
+    const tab = await open(nowhere);
+    await wait(tab, said);
+    await pause(100);
+    assert.equal((await state(tab)).title, said, nowhere);
+    await close(tab);
+  }
+  const broken = await open(moved(a, "a", "http://"));
+  await wait(broken, `a.localhost:${a.port} ended the connection`);
+  await close(broken);
+  const round = await open(`http://a.localhost:${a.port}/steps/round`);
+  await wait(round, `a.localhost:${a.port} leads round in circles`);
+  await close(round);
+});
+
+test("a page goes on after the time its Refresh header says", async () => {
+  const end = b.says("b", titled("the end"), "/end");
+  for (const said of [`0;url=${end}`, `0; URL='${end}'`]) {
+    const tab = await open(a.says("a", { ...titled("soon"), headers: { refresh: said } }, "/soon"));
+    const now = await wait(tab, "the end");
+    assert.equal(now.url, end);
+    await close(tab);
+  }
+  const before = a.asked.length;
+  const tab = await open(a.says("a", { ...titled("again"), headers: { refresh: "1" } }, "/again"));
+  await until(() => a.asked.slice(before).filter(({ path }) => path === "/again").length >= 2, "the page again", 5000);
+  await close(tab);
+  const never = await open(a.says("a", { ...titled("stays"), headers: { refresh: "0;url=javascript:document.title='ran'" } }, "/stays"));
+  await wait(never, "stays");
+  await pause(300);
+  assert.equal((await state(never)).title, "stays");
+  await close(never);
+});
+
 test("links and scripts open tabs of their own", async () => {
   const opened = async (act) => {
     const before = await window.evaluate("said.length");
@@ -757,6 +924,8 @@ chromeTest("a page saves files on this device", async () => {
     <a href="${file({ status: 404 }, "/x/gone")}" download="gone.zip" ${place(240)}>gone</a>
     <a id=late href="#" ${place(300)}>made on the way</a>
     <a href="${file({}, "/x/kept.zip")}" download onclick="event.preventDefault(); document.title = 'kept'" ${place(360)}>kept</a>
+    <a href="${attribute(moved(a, "a", b.says("b", { headers: { "content-type": "application/zip" }, body: "far" }, "/y/release-1.0.zip")))}" ${place(480)}>release</a>
+    <a href="${attribute(moved(a, "a", a.says("a", { body: "near" }, "/y/near")))}" download="near.txt" ${place(540)}>near</a>
     <a href="${b.says("b", titled("other site"), "/x/other").replaceAll("&", "&amp;")}" download ${place(420)}>of another site</a>
     <script>
       b.onclick = () => {
@@ -781,6 +950,8 @@ chromeTest("a page saves files on this device", async () => {
   await saved(140, "report.html", html.body);
   await saved(200, "table.csv", "a,b");
   await saved(320, "late.txt", "late");
+  await saved(500, "release-1.0.zip", "far");
+  await saved(560, "near.txt", "near");
   await click(20, 260);
   await until(() => window.evaluate(`said.some(({ is, name }) => is === "unsaved" && name === "gone.zip")`), "a word about the lost file", 4000);
   assert.equal((await state(tab)).title, "start");
@@ -788,7 +959,7 @@ chromeTest("a page saves files on this device", async () => {
   await wait(tab, "kept");
   await click(20, 440);
   await wait(tab, "other site");
-  assert.equal(begun.length, 5, json(begun));
+  assert.equal(begun.length, 7, json(begun));
   await close(tab);
 });
 
@@ -958,6 +1129,13 @@ test("an address of the other place goes to the window", async () => {
   assert.deepEqual(news, { place: "local", is: "elsewhere", tab, url: "https://example.com/x?y=1" });
   assert.equal((await state(tab)).title, "start");
   await close(tab);
+  // So does one that another address leads to.
+  const before = await window.evaluate("said.length");
+  const way = moved(a, "a", "https://example.com/z");
+  const led = await open(way);
+  const more = await until(() => window.evaluate(`said.slice(${before}).find(({ is }) => is === "elsewhere")`), "the word");
+  assert.deepEqual(more, { place: "local", is: "elsewhere", tab: led, url: "https://example.com/z", from: way });
+  await close(led);
 });
 
 test("a program that listens on ::1 alone opens, too", async () => {

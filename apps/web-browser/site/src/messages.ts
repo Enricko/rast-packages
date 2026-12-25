@@ -54,8 +54,8 @@ export type FromPage =
   | { is: "closed"; tab: string }
   /** A file that a page wanted to save did not come. */
   | { is: "unsaved"; name: string }
-  /** The tab goes to an address that belongs to the other place. */
-  | { is: "elsewhere"; tab: string; url: string }
+  /** The tab goes to an address that belongs to the other place; `from` led there with a redirect. */
+  | { is: "elsewhere"; tab: string; url: string; from?: string }
   /** A key for the window, pressed while a page has the keyboard. */
   | { is: "key"; key: "address" | "new" | "close" | "next" | "previous" }
   /** What websites kept is forgotten. */

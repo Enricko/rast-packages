@@ -26,9 +26,14 @@ export function notice(title: string, text: string, again?: string): string {
   return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${escape(title)}</title><style>${STYLE}</style><main><h1>${escape(title)}</h1><p>${escape(text)}</p>${button}</main></html>`;
 }
 
+/** Why there is no page: how the connection ended, or what the answer was like. */
+export type Why = End | "secure" | "other" | "round" | "nowhere";
+
 /** Why a website could not be reached, for the person who opened it. */
-export function reason(url: URL, end: End | "secure" | "other", local: boolean): [title: string, text: string] {
+export function reason(url: URL, end: Why, local: boolean): [title: string, text: string] {
   const host = url.host;
+  if (end === "round") return [`${host} leads round in circles`, "Each of its addresses leads to the next one, without an end."];
+  if (end === "nowhere") return [`${host} leads out of the browser`, "It names an address for another program, or none at all."];
   if (local) {
     switch (end) {
       case End.Refused:

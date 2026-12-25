@@ -270,7 +270,8 @@ export class Tabs {
         if (!tab || !step || !isWeb(message.url)) return;
         const to = placeOf(new URL(message.url));
         if (to === place) return;
-        if (to === "local" && !(await this.outlet.letLocal(step.state.url, message.url))) return;
+        const from = isWeb(message.from) && placeOf(new URL(message.from)) === place ? message.from : step.state.url;
+        if (to === "local" && !(await this.outlet.letLocal(from, message.url))) return;
         if (!this.list.includes(tab) || this.step(tab) !== step) return;
         // A tab a page opened for this alone has nothing to go back to.
         const empty = step.state.url === "" ? step : null;

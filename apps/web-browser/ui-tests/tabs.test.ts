@@ -73,6 +73,16 @@ describe("the window's tabs", () => {
     assert.equal(view().forward, false);
   });
 
+  it("name the address that led to localhost, when it is one of the page's place", async () => {
+    const { tabs, state, asked } = start(false);
+    tabs.restore({ url: WEB });
+    await state("web", "w1.2", { url: WEB });
+    for (const from of ["https://short.example/x", LOCAL, "javascript:alert(1)", 7]) {
+      await tabs.heard("web", { is: "elsewhere", tab: "w1.2", url: LOCAL, from: from as string });
+    }
+    assert.deepEqual(asked, [`https://short.example/x ${LOCAL}`, `${WEB} ${LOCAL}`, `${WEB} ${LOCAL}`, `${WEB} ${LOCAL}`]);
+  });
+
   it("ask before a website reaches localhost, and stay when the answer is no", async () => {
     const { tabs, news, state, view } = start(false);
     tabs.restore({ url: WEB });

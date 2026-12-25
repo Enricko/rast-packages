@@ -6,6 +6,7 @@ import type { ProxyTransport, TransferrableResponse } from "@mercuryworkshop/pro
 import { libcurl } from "libcurl.js";
 import type { RawHeaders } from "./cors";
 import { isLocalhost, type Place } from "./messages";
+import type { Why } from "./notices";
 import { Socket, type OpenedSocket, type Pipe, type PipeEvents, type SocketEvents } from "./sockets";
 import { End, Wire, type Line } from "./wire";
 
@@ -14,7 +15,7 @@ declare const OPEN: boolean;
 
 /** Why a website could not be reached. */
 export class Unreachable extends Error {
-  constructor(readonly end: End | "secure" | "other") {
+  constructor(readonly end: Why) {
     super("the website could not be reached");
   }
 }

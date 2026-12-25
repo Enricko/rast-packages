@@ -91,7 +91,8 @@ async function route(event: FetchEvent, url: URL): Promise<Response> {
     method: request.method,
     mode: request.mode,
     cache: request.cache,
-    destination: request.destination,
+    // A frame of a frameset is one like any other.
+    destination: request.destination === "frame" ? "iframe" : request.destination,
     referrer: request.referrer,
     headers: [...request.headers] as RawHeaders,
     body: body && body.byteLength > 0 ? body : null,

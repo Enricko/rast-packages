@@ -104,6 +104,13 @@ const loaded = (frame) => new Promise((resolve) => frame.addEventListener("load"
       response.end(Buffer.alloc(to - from + 1, 7));
       return;
     }
+    if (what === "steps") {
+      // An address that leads on `id` times; "round" never ends.
+      const left = Number(id);
+      if (left === 0) response.writeHead(200, { "content-type": "text/html" }).end("<!doctype html><title>arrived</title>");
+      else response.writeHead(302, { location: `/steps/${left ? left - 1 : id}` }).end();
+      return;
+    }
     if (what === "broken") {
       response.writeHead(200, { "content-length": 1000 });
       response.write("x".repeat(100));

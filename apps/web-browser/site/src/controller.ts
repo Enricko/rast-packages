@@ -29,6 +29,7 @@ import { SiteJar } from "./cookies";
 import { addedHeaders, asksFirst, header, mayAsk, mayRead, preflightAge, readable, type RawHeaders } from "./cors";
 import { mayFrame } from "./framing";
 import { isLocalhost, type FromPage, type Place, type TabState } from "./messages";
+import { refreshes } from "./moving";
 import { Unreachable, type Network } from "./network";
 import { notice, reason } from "./notices";
 import { FAILED, pour, type Asked, type Head } from "./pour";
@@ -83,6 +84,11 @@ const TOLD = new Set([
   "x-content-type-options",
 ]);
 
+/** Answers that name another address to go on to. */
+const MOVED = new Set([301, 302, 303, 307, 308]);
+/** So many of them in a row go round in circles. (Browsers give up after 20, and not all of them say so.) */
+const STEPS = 18;
+
 /** `Accept-Language` as browsers write it. */
 const LANGUAGES = navigator.languages
   .map((one, at) => (at === 0 ? one : `${one};q=${Math.max(0.1, 1 - at / 10).toFixed(1)}`))
@@ -93,6 +99,9 @@ const WAY = "x-rast-way";
 
 /** A request the rules between websites refuse; the page hears of a network error. */
 class Refused extends Error {}
+
+/** An address without the part of the page it names. */
+const plain = (address: string): string => address.split("#")[0];
 
 /** A page in a tab (or in a frame of it), while it is open. */
 export interface Page {
@@ -128,6 +137,9 @@ interface Coming {
   framed: boolean;
   /** Set for what is to be saved: the name to save it under (its own, when this one is empty). */
   save: string | null;
+  /** The address that answered with the way here, when one did, and how many there were. */
+  led?: string;
+  steps?: number;
 }
 
 /** One place in a tab's history. */
@@ -582,6 +594,17 @@ export class Tab {
     return rewriteUrl(url, this.handler.context, meta, framed ? { isIframe: "1" } : undefined);
   }
 
+  /** The website's address in one of this tab's, or null where it is no website's. */
+  private website(address: string): URL | null {
+    if (!address.startsWith(this.prefix.href)) return null;
+    try {
+      const url = new URL(decodeURIComponent(address.slice(this.prefix.href.length).split(/[?#]/)[0]));
+      return url.protocol === "https:" || url.protocol === "http:" ? url : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Go to an address; `from` is the page that leads there. */
   go(url: string, from?: URL): void {
     this.set({ loading: true });
@@ -600,12 +623,12 @@ export class Tab {
   /** The tab, or a frame in its page, is about to go to this address of ours. */
   expect(address: string, framed: boolean, save: string | null = null, from: URL | null = null): void {
     if (this.expected.size > 100) this.expected.clear();
-    this.expected.set(address.split("#")[0], { framed, save, from, at: Date.now() });
+    this.expected.set(plain(address), { framed, save, from, at: Date.now() });
   }
 
   /** The page in it, or a frame's, hears where it goes: who sent it there may have said more already. */
   hears(address: string, framed: boolean): void {
-    const known = this.expected.get(address.split("#")[0]);
+    const known = this.expected.get(plain(address));
     if (!known || Date.now() - known.at > 1000) this.expect(address, framed);
   }
 
@@ -756,7 +779,7 @@ export class Tab {
     }
     const url = new URL(asked.url);
     // A page we lead somewhere for another one says so, as the browser would.
-    const from = asked.opens ? this.expected.get(url.href)?.from : null;
+    const from = asked.opens ? this.expected.get(plain(url.href))?.from : null;
     try {
       const answer = await this.handler.handleFetch({
         rawUrl: url,
@@ -819,8 +842,8 @@ export class Tab {
     // It stays what it was through redirects.
     const known = this.coming.get(client);
     if (known) return known;
-    const said = this.expected.get(address);
-    this.expected.delete(address);
+    const said = this.expected.get(plain(address));
+    this.expected.delete(plain(address));
     const coming: Coming = { framed: isIframe, save: null };
     if (said && Date.now() - said.at < 10_000) {
       coming.framed ||= said.framed;
@@ -862,7 +885,8 @@ export class Tab {
       return;
     }
     // Websites and localhost have an address each: the window goes on there.
-    say({ is: "elsewhere", tab: this.id, url: parsed.url.href });
+    const { led } = this.comingOf(context);
+    say({ is: "elsewhere", tab: this.id, url: parsed.url.href, ...(led && { from: led }) });
     this.going = null;
     this.set({ loading: false });
     props.response = { status: 204, statusText: "", headers: new ScramjetHeaders(), body: null as unknown as string };
@@ -943,6 +967,11 @@ export class Tab {
       response.rawHeaders = response.rawHeaders.filter(([name]) => name.toLowerCase() !== "set-cookie");
     }
     if (!Tab.opens(parsed)) return;
+    if (response.status >= 300 && response.status < 400) {
+      // The page layer hands their texts on as they are: they are a way on, or nothing.
+      if (!MOVED.has(response.status) || header(response.rawHeaders, "location") === null) throw new Unreachable("nowhere");
+      return;
+    }
     const { framed, save } = this.comingOf(context);
     const type = header(response.rawHeaders, "content-type") ?? "";
     if (/html/i.test(type) && (save !== null || isAttached(header(response.rawHeaders, "content-disposition")))) {
@@ -983,6 +1012,20 @@ export class Tab {
     }
     const worker = parsed.destination === "worker" || parsed.destination === "sharedworker";
     if (!worker && !Tab.opens(parsed)) return;
+    if (MOVED.has(status) && headers.has("location")) {
+      // The browser follows it, and asks here again for the next page.
+      const next = this.website(headers.get("location")!);
+      if (worker && next?.origin !== parsed.url.origin) throw new Refused();
+      if (!next) throw new Unreachable("nowhere");
+      if (!worker) {
+        const coming = this.comingOf(context);
+        coming.led = parsed.url.href;
+        coming.steps = (coming.steps ?? 0) + 1;
+        if (coming.steps > STEPS) throw new Unreachable("round");
+      }
+      for (const [name] of headers.toRawHeaders()) if (!/^(location|referrer-policy)$/i.test(name)) headers.delete(name);
+      return;
+    }
     const type = this.whole.get(context.request);
     if (type) headers.set("content-type", type);
     this.dress(parsed.url, headers, status, worker ? null : this.comingOf(context));
@@ -997,6 +1040,9 @@ export class Tab {
     }
     const type = (headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
     headers.set("content-security-policy", type === "text/html" ? WALL : NO_SCRIPTS);
+    const later = headers.has("refresh") ? refreshes(headers.get("refresh")!, url) : null;
+    if (later?.url) headers.set("refresh", `${later.seconds};url=${this.addressOf(later.url.href, url, coming.framed)}`);
+    else if (!later) headers.delete("refresh");
     const { framed, save } = coming;
     const said = headers.get("content-disposition") ?? null;
     const came = status >= 200 && status < 300;

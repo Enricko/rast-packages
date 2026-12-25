@@ -20,7 +20,8 @@ cut, and pages open at most 60 tabs in a window.
 
 `place` is `web` or `local`. A tab belongs to one place; when it goes to an
 address of the other, the page says `elsewhere` and the window goes on there.
-From a website to localhost it asks the person first.
+From a website to localhost it asks the person first, naming who leads there:
+the tab's page, or the address (`from`) that answered with a redirect.
 
 `{do: "relay", place}` hands the page a port that carries the relay's frames as
 `ArrayBuffer`s. The page for websites gets the `web` relay alone; the page for
