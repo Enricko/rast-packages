@@ -19,6 +19,6 @@ exec systemd-run --quiet --pipe --wait --collect --unit="rast-browser-look-$$" \
     -p DynamicUser=yes -p PrivateTmp=yes -p PrivateDevices=yes -p ProtectHome=yes -p ProtectSystem=strict \
     -p MemoryMax=4G -p MemorySwapMax=0 -p Nice=5 -p RuntimeMaxSec="${MAX:-90}" \
     -p BindReadOnlyPaths="$here:/bt" -p BindPaths="$out:/out" -E HOME=/tmp -E SCREEN="$((100 + $$ % 900))" -E XDG_RUNTIME_DIR=/tmp/run \
-    -E HEAD="${HEAD:-}" -E LOGS="${LOGS:-}" -E STAY="${STAY:-}" -E KEEP="${KEEP:-}" \
+    -E HEAD="${HEAD:-}" -E DARK="${DARK:-}" -E LOGS="${LOGS:-}" -E STAY="${STAY:-}" -E KEEP="${KEEP:-}" \
     -E TRACE="${TRACE:-}" -E SITE="${SITE:-site-build}" -E PLAIN="${PLAIN:-}" -E EVAL="${EVAL:-}" \
     /bin/sh -c "$inner" look "$@"

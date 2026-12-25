@@ -16,6 +16,7 @@ import {
 import type { ProxyTransport } from "@mercuryworkshop/proxy-transports";
 import type { Page, Tab } from "./controller";
 import { TAB } from "./controller-names";
+import { completeLooks } from "./looks";
 import type { FromPage } from "./messages";
 import { giveSockets } from "./page-socket";
 import { pageInterface, type PageStart } from "./scripts";
@@ -159,6 +160,7 @@ function enter(own: AnyWindow, start: PageStart): ScramjetClient {
   });
   wallWindows(client, own, neighbours);
   wallStorage(client, own, kept);
+  completeLooks(client, own);
   steadyVideo(client, own);
   storageAccess(own);
   opensTabs(client, own, page, neighbours);

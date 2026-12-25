@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openPage, pause, startChrome, until } from "./chrome.mjs";
 import { openFirefoxPage, startFirefox } from "./firefox.mjs";
+import { looks, plainly } from "./looks.mjs";
 import { startProgram } from "./programs.mjs";
 import { startRelay, startSite, startWindow } from "./stand-in.mjs";
 
@@ -366,6 +367,47 @@ test("a site that stays out of frames is not shown in another site's", async () 
       await shown(${json(asks({ "content-security-policy": `frame-ancestors http://a.localhost:${a.port}` }))}),
     ];`);
   assert.deepEqual(said, ["shown", "kept out", "kept out", "kept out", "shown"]);
+});
+
+test("a page is laid out by the rules its doctype asks for", async () => {
+  // The site's script says so, too: whatever comes first, the page layer is there before it.
+  const says = `<script>fetch("/report-mode", { method: "POST", body: document.compatMode + " " + location.host.split(":")[0] })</script>`;
+  const strict = '"-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"';
+  const pages = [
+    [`<!doctype html><title>x</title>${says}`, "CSS1Compat"],
+    [`<!-- first --> \n<!DOCTYPE html><html><body>x</body></html>${says}<div>after its end</div>`, "CSS1Compat"],
+    [`<?xml version="1.0"?><!DOCTYPE html PUBLIC ${strict}><p>x${says}`, "CSS1Compat"],
+    [`<html><head>${says}</head></html>`, "BackCompat"],
+    [`${says}<!doctype html><p>too late`, "BackCompat"],
+    [`text<!doctype html>${says}`, "BackCompat"],
+  ];
+  for (const [body, mode] of pages) {
+    const before = a.asked.length;
+    const tab = await open(a.says("a", { body }, "/mode"));
+    const said = await until(() => a.asked.slice(before).find(({ path }) => path === "/report-mode"), "the page's mode", 5000);
+    assert.equal(said.body, `${mode} a.localhost`, body);
+    await close(tab);
+  }
+});
+
+chromeTest("a page looks and reads as it does in the browser itself", async () => {
+  const { html, script } = looks(a, b);
+  const files = (from) => [...a.asked.slice(from[0]), ...b.asked.slice(from[1])].map(({ path }) => path).filter((path) => /^\/(pic|css)\//.test(path));
+  const now = () => [a.asked.length, b.asked.length];
+  let before = now();
+  const there = a.page("a", script, { html });
+  const plain = await openPage(chrome, there.url);
+  const expected = await result(there);
+  const wanted = new Set(files(before));
+  await chrome.send("Target.closeTarget", { targetId: plain.targetId });
+  before = now();
+  const here = a.page("a", script, { html });
+  const tab = await open(here.url);
+  const said = await result(here);
+  assert.deepEqual([...new Set(files(before))].sort(), [...wanted].sort(), "the same files are asked for");
+  assert.deepEqual(plainly(said), plainly(expected));
+  assert.ok(wanted.size > 50 && Object.keys(expected.read).length > 60, "the page does what it is for");
+  await close(tab);
 });
 
 test("what a site stores is its own", async () => {

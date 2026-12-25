@@ -1,7 +1,7 @@
 // Open real websites in the browser's page and say how they went.
 //   node e2e/look.mjs <out folder> <seconds> <url> ...
-// Environment: HEAD=1 draws on a screen (with sound, for videos), LOGS=1
-// prints the pages' own messages.
+// Environment: HEAD=1 draws on a screen (with sound, for videos), DARK=1
+// prefers dark pages, LOGS=1 prints the pages' own messages.
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,7 +14,8 @@ const site = await startSite(join(root, process.env.SITE ?? "site-build"));
 const relay = await startRelay(join(root, "target/release/rast-web-browser"), [site]);
 const port = await startWindow(relay, site);
 const head = process.env.HEAD ? ["--autoplay-policy=no-user-gesture-required"] : ["--headless=new"];
-const chrome = await startChrome({ args: [...head, ...(process.env.GPU ?? "--disable-gpu").split(" ")] });
+const dark = process.env.DARK ? ["--blink-settings=preferredColorScheme=0"] : [];
+const chrome = await startChrome({ args: [...head, ...dark, ...(process.env.GPU ?? "--disable-gpu").split(" ")] });
 const page = await openPage(chrome, `http://localhost:${port}/`);
 await until(() => page.evaluate("typeof start === 'function'"), "the window");
 await page.evaluate('Promise.all([start("local", ["web", "local"]), start("web", ["web"])])');
