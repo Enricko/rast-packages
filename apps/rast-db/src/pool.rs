@@ -7,7 +7,7 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -263,6 +263,15 @@ async fn open_with(
     } else {
         None
     };
+    if let (None, Some(socket)) = (&tunnel, conn.socket()) {
+        let at = match conn.engine {
+            Engine::Postgres => {
+                Path::new(socket).join(format!(".s.PGSQL.{}", conn.port_or_default()))
+            }
+            _ => PathBuf::from(socket),
+        };
+        answers(&conn.name, &at).await?;
+    }
     // A socket's path is no name for TLS to check: the server is this computer.
     let host = if conn.socket().is_some() {
         "localhost"
@@ -380,6 +389,20 @@ async fn open_with(
     }
 }
 
+/// Whether a server on a socket of this computer runs. The driver asks a
+/// stopped one again until its time is up, and then says only that.
+async fn answers(name: &str, socket: &Path) -> Result<(), String> {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    match tokio::net::UnixStream::connect(socket).await {
+        Err(e) if matches!(e.kind(), NotFound | ConnectionRefused) => Err(format!(
+            "{name} is not running: nothing answers at {}",
+            socket.display()
+        )),
+        // Any other trouble is the driver's to tell.
+        _ => Ok(()),
+    }
+}
+
 /// Driver errors in words a person can act on.
 fn friendly(engine: &str, err: &str) -> String {
     let low = err.to_lowercase();
@@ -444,6 +467,25 @@ pub async fn sqlite_pool(conn: &Connection) -> Result<SqlitePool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stopped_server_says_so() {
+        let dir = std::env::temp_dir().join(format!("rast-db-off-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = dir.join(".s.PGSQL.5432");
+        let off = Err(format!(
+            "Mine is not running: nothing answers at {}",
+            at.display()
+        ));
+        assert_eq!(answers("Mine", &at).await, off);
+        // What a server that was killed leaves: a socket nobody listens on.
+        drop(std::os::unix::net::UnixListener::bind(&at).unwrap());
+        assert_eq!(answers("Mine", &at).await, off);
+        std::fs::remove_file(&at).unwrap();
+        let _runs = tokio::net::UnixListener::bind(&at).unwrap();
+        assert_eq!(answers("Mine", &at).await, Ok(()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[tokio::test]
     async fn pools_are_kept_and_closed_when_idle_or_forgotten() {

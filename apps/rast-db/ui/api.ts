@@ -169,6 +169,30 @@ export interface Backup {
   tool: string;
   imported: boolean;
   user: string;
+  /** Made of what a database had before a restore went into it. */
+  beforeRestore?: boolean;
+}
+
+/** A backup on its way into a database, or one that arrived. */
+export interface Restore {
+  id: string;
+  backupId: string;
+  backupDatabase: string;
+  connectionId: string;
+  connectionName: string;
+  engine: Engine;
+  database: string;
+  replace: boolean;
+  /** The backup made first of what was there. */
+  savedAs: string;
+  status: "running" | "done" | "failed" | "cancelled";
+  step: "" | "starting" | "saving" | "restoring" | "finishing";
+  percent: number;
+  error: string;
+  notices: string;
+  createdAt: number;
+  finishedAt: number;
+  user: string;
 }
 
 export interface HistoryEntry {
@@ -385,8 +409,12 @@ export function dbApi(api: ApiClient, base: string = API) {
       api.post<{ backup: Backup }>(`${c(id)}/backups`, { database, what }).then((r) => r.backup),
     cancelBackup: (bid: string) => api.post<{ ok: boolean }>(`${base}/backups/${encodeURIComponent(bid)}/cancel`, {}),
     deleteBackup: (bid: string) => api.del<{ ok: boolean }>(`${base}/backups/${encodeURIComponent(bid)}`),
-    restoreBackup: (bid: string, connectionId: string, database: string, create: boolean) =>
-      api.post<{ notices: string }>(`${base}/backups/${encodeURIComponent(bid)}/restore`, { connectionId, database, create }),
+    /** Starts it; `restores` says how far it is. */
+    restoreBackup: (bid: string, connectionId: string, database: string, how: { replace: boolean; saveFirst: boolean }) =>
+      api.post<{ restore: Restore }>(`${base}/backups/${encodeURIComponent(bid)}/restore`, { connectionId, database, ...how }).then((r) => r.restore),
+    restores: () => api.get<{ items: Restore[] }>(`${base}/restores`).then((r) => r.items),
+    cancelRestore: (rid: string) => api.post<{ ok: boolean }>(`${base}/restores/${encodeURIComponent(rid)}/cancel`, {}),
+    forgetRestore: (rid: string) => api.del<{ ok: boolean }>(`${base}/restores/${encodeURIComponent(rid)}`),
     saveBackup: (bid: string, dir: string) =>
       api.post<{ path: string }>(`${base}/backups/${encodeURIComponent(bid)}/save`, { dir }).then((r) => r.path),
     importBackup: (path: string, connectionId: string, database: string) =>

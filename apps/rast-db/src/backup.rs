@@ -14,7 +14,10 @@ use std::{
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, LazyLock, Mutex,
+    },
 };
 
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
@@ -24,6 +27,7 @@ use sqlx::Row as _;
 use crate::{
     model::{make_id, resolve_sqlite_path, Connection, Engine, SslMode},
     pool::{self, mysql_pool, pg_pool, sqlite_pool},
+    restore::Meter,
     tunnel::Tunnel,
 };
 
@@ -52,6 +56,9 @@ pub struct Backup {
     /// Added from the person's files rather than made here.
     #[serde(default)]
     pub imported: bool,
+    /// Made of what a database had before a restore went into it.
+    #[serde(default)]
+    pub before_restore: bool,
     #[serde(default)]
     pub user: String,
 }
@@ -95,6 +102,30 @@ impl Backup {
 /// Running jobs' processes, so Cancel can stop them.
 type ChildSlot = Arc<Mutex<Option<Child>>>;
 static RUNNING: LazyLock<Mutex<HashMap<String, ChildSlot>>> = LazyLock::new(Default::default);
+
+/// Backups, restores and imports under way. RAST asks (`/busy`) before it
+/// stops a program whose window was closed.
+static WORK: AtomicUsize = AtomicUsize::new(0);
+
+/// One of them, until it drops.
+pub struct Working(());
+
+impl Working {
+    pub fn start() -> Self {
+        WORK.fetch_add(1, Ordering::SeqCst);
+        Working(())
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        WORK.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub fn busy() -> bool {
+    WORK.load(Ordering::SeqCst) > 0
+}
 
 pub fn dir(data_dir: &Path) -> PathBuf {
     data_dir.join("backups")
@@ -155,8 +186,14 @@ pub fn delete(data_dir: &Path, id: &str) -> Result<(), String> {
     fs::remove_file(dir(data_dir).join(format!("{id}.json"))).map_err(|e| e.to_string())
 }
 
-/// Backups that were running when the app stopped did not finish.
+/// Backups that were running when the app stopped did not finish; what
+/// their tools were given (a defaults file has a password) goes.
 pub fn settle_after_restart(data_dir: &Path) {
+    for entry in fs::read_dir(dir(data_dir)).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(".job-") {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
     for mut backup in list(data_dir) {
         if backup.status == "running" {
             backup.status = "failed".into();
@@ -543,6 +580,24 @@ fn unregister(id: &str) {
     RUNNING.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
 }
 
+/// Wait for a registered tool. Cancel can stop it all the while: the slot is
+/// free between looks.
+fn wait_for(slot: &ChildSlot) -> bool {
+    loop {
+        let mut held = slot.lock().unwrap_or_else(|p| p.into_inner());
+        match held.as_mut().map(Child::try_wait) {
+            Some(Ok(None)) => {}
+            Some(Ok(Some(status))) => {
+                held.take();
+                return status.success();
+            }
+            Some(Err(_)) | None => return false,
+        }
+        drop(held);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn read_stderr(child: &mut Child) -> std::thread::JoinHandle<String> {
     let stderr = child.stderr.take();
     std::thread::spawn(move || {
@@ -584,14 +639,9 @@ fn dump_to(id: &str, mut command: Command, out: &Path) -> Result<(), String> {
         }
         gz.finish()?.flush()
     })();
-    let status = slot
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take()
-        .map(|mut c| c.wait());
+    let ok = wait_for(&slot);
     unregister(id);
     let errors = errors.join().unwrap_or_default();
-    let ok = matches!(status, Some(Ok(s)) if s.success());
     if !ok {
         let message = tail(&errors);
         return Err(if message.is_empty() {
@@ -603,8 +653,31 @@ fn dump_to(id: &str, mut command: Command, out: &Path) -> Result<(), String> {
     written.map_err(|e| format!("cannot write the backup: {e}"))
 }
 
-/// Run a restore program, feeding it `input` un-gzipped.
-fn restore_from(id: &str, mut command: Command, input: &Path) -> Result<String, String> {
+/// A backup's file, counting what is read of it.
+struct Counted<'a> {
+    file: fs::File,
+    meter: &'a Meter,
+}
+
+impl io::Read for Counted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.meter.stopped() {
+            return Err(io::Error::other("stopped"));
+        }
+        let n = self.file.read(buf)?;
+        self.meter.read.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// Run a restore program, feeding it `first`, then `input` un-gzipped.
+fn restore_from(
+    id: &str,
+    mut command: Command,
+    first: &str,
+    input: &Path,
+    meter: &Meter,
+) -> Result<String, String> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -620,20 +693,20 @@ fn restore_from(id: &str, mut command: Command, input: &Path) -> Result<String, 
     let slot = register(id, child);
     let fed = (|| -> io::Result<()> {
         let file = fs::File::open(input)?;
-        let mut gz = GzDecoder::new(io::BufReader::new(file));
+        let mut gz = GzDecoder::new(io::BufReader::new(Counted { file, meter }));
         if let Some(mut stdin) = stdin {
+            stdin.write_all(first.as_bytes())?;
             io::copy(&mut gz, &mut stdin)?;
         }
         Ok(())
     })();
-    let status = slot
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take()
-        .map(|mut c| c.wait());
+    if meter.stopped() {
+        // Stopped before the tool was known to `cancel`, or while it read.
+        cancel(id);
+    }
+    let ok = wait_for(&slot);
     unregister(id);
     let errors = errors.join().unwrap_or_default();
-    let ok = matches!(status, Some(Ok(s)) if s.success());
     if !ok {
         let message = tail(&errors);
         return Err(if message.is_empty() {
@@ -651,6 +724,7 @@ fn restore_from(id: &str, mut command: Command, input: &Path) -> Result<String, 
 /// Make a backup; the description is saved as it goes, so the window
 /// shows it running.
 pub async fn run_backup(data_dir: PathBuf, conn: Connection, mut backup: Backup) -> Backup {
+    let _working = Working::start();
     let result = make_backup(&data_dir, &conn, &mut backup).await;
     let path = file_path(&data_dir, &backup);
     match result {
@@ -659,7 +733,8 @@ pub async fn run_backup(data_dir: PathBuf, conn: Connection, mut backup: Backup)
             backup.size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         }
         Err(err) => {
-            let cancelled = backup.status == "cancelled";
+            // Cancel wrote that down; this is the job's own copy.
+            let cancelled = find(&data_dir, &backup.id).is_ok_and(|b| b.status == "cancelled");
             backup.status = if cancelled {
                 "cancelled".into()
             } else {
@@ -800,14 +875,77 @@ async fn make_backup(
     }
 }
 
-/// Restore `backup` into `database` (which exists). Answers the tool's
-/// notices.
+/// Remove what a PostgreSQL database has, before a backup goes in. psql runs
+/// it in the restore's own transaction, so a failure brings everything back.
+/// Schema public stays with its grants, extensions stay with their parts.
+pub const PG_EMPTY: &str = r#"SET LOCAL client_min_messages = warning;
+DO $rast$
+DECLARE r record;
+BEGIN
+  FOR r IN SELECT n.nspname FROM pg_namespace n
+    WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname NOT IN ('information_schema', 'public')
+      AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_namespace'::regclass AND d.objid = n.oid AND d.deptype = 'e')
+  LOOP
+    EXECUTE format('DROP SCHEMA IF EXISTS %I CASCADE', r.nspname);
+  END LOOP;
+  FOR r IN SELECT c.relname, CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END AS kind
+    FROM pg_class c
+    WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+      AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+    ORDER BY c.relkind = 'S'
+  LOOP
+    EXECUTE format('DROP %s IF EXISTS public.%I CASCADE', r.kind, r.relname);
+  END LOOP;
+  FOR r IN SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args FROM pg_proc p
+    WHERE p.pronamespace = 'public'::regnamespace
+      AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+  LOOP
+    EXECUTE format('DROP ROUTINE IF EXISTS public.%I(%s) CASCADE', r.proname, r.args);
+  END LOOP;
+  FOR r IN SELECT t.typname FROM pg_type t LEFT JOIN pg_class c ON c.oid = t.typrelid
+    WHERE t.typnamespace = 'public'::regnamespace AND (t.typtype IN ('e', 'd', 'r') OR c.relkind = 'c')
+      AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e')
+  LOOP
+    EXECUTE format('DROP TYPE IF EXISTS public.%I CASCADE', r.typname);
+  END LOOP;
+END
+$rast$;
+"#;
+
+/// What the mysql client runs before a backup: with `empty`, the database is
+/// made again (accounts keep their access to it: that goes by its name).
+pub fn mysql_first(
+    conn: &Connection,
+    database: &str,
+    empty: bool,
+    charset: &str,
+    collation: &str,
+) -> String {
+    let mut first = String::new();
+    if conn.id == crate::api::MY_MYSQL {
+        // The account's own server copies itself nowhere: its binary log
+        // would only write all of it twice.
+        first.push_str("SET SESSION sql_log_bin=0;\n");
+    }
+    if empty {
+        let name = crate::model::quote_mysql(database);
+        first.push_str(&format!(
+            "DROP DATABASE IF EXISTS {name};\nCREATE DATABASE {name} CHARACTER SET {charset} COLLATE {collation};\nUSE {name};\n"
+        ));
+    }
+    first
+}
+
+/// Restore `backup` into `database` (which exists), after the statements in
+/// `first`. Answers the tool's notices.
 pub async fn restore(
     data_dir: &Path,
     conn: &Connection,
     backup: &Backup,
     database: &str,
     job: &str,
+    first: String,
+    meter: Arc<Meter>,
 ) -> Result<String, String> {
     let input = file_path(data_dir, backup);
     if !input.is_file() {
@@ -828,9 +966,11 @@ pub async fn restore(
             tokio::task::spawn_blocking(move || -> Result<String, String> {
                 let tmp = target.with_extension("restoring");
                 {
-                    let mut gz = GzDecoder::new(io::BufReader::new(
-                        fs::File::open(&input).map_err(|e| e.to_string())?,
-                    ));
+                    let file = fs::File::open(&input).map_err(|e| e.to_string())?;
+                    let mut gz = GzDecoder::new(io::BufReader::new(Counted {
+                        file,
+                        meter: &meter,
+                    }));
                     let mut out = fs::File::create(&tmp).map_err(|e| e.to_string())?;
                     io::copy(&mut gz, &mut out)
                         .map_err(|e| format!("cannot read the backup: {e}"))?;
@@ -878,7 +1018,7 @@ pub async fn restore(
                     "-",
                 ]);
             tokio::task::spawn_blocking(move || {
-                let result = restore_from(&job, command, &input);
+                let result = restore_from(&job, command, &first, &input, &meter);
                 drop(scratch);
                 result
             })
@@ -898,7 +1038,7 @@ pub async fn restore(
                 .arg("--batch")
                 .arg(format!("--database={database}"));
             tokio::task::spawn_blocking(move || {
-                let result = restore_from(&job, command, &input);
+                let result = restore_from(&job, command, &first, &input, &meter);
                 drop(scratch);
                 result
             })
@@ -927,6 +1067,7 @@ pub fn new_backup(conn: &Connection, database: &str, what: &str, user: &str, now
         finished_at: 0,
         tool: String::new(),
         imported: false,
+        before_restore: false,
         user: user.to_string(),
     }
 }
@@ -936,9 +1077,73 @@ pub fn is_gzip(head: &[u8]) -> bool {
     head.starts_with(&[0x1f, 0x8b])
 }
 
+/// The engine a dump says it is of, from its first lines.
+pub fn dump_engine(head: &[u8]) -> Option<Engine> {
+    let mut text = [0u8; 512];
+    let mut filled = 0;
+    let mut gz;
+    let mut plain = head;
+    let from: &mut dyn io::Read = if is_gzip(head) {
+        gz = GzDecoder::new(head);
+        &mut gz
+    } else {
+        &mut plain
+    };
+    while filled < text.len() {
+        match from.read(&mut text[filled..]) {
+            Ok(n) if n > 0 => filled += n,
+            _ => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&text[..filled]);
+    if text.starts_with("SQLite format 3\0") {
+        Some(Engine::Sqlite)
+    } else if text.contains("-- PostgreSQL database dump") {
+        Some(Engine::Postgres)
+    } else if ["-- MySQL dump", "-- MariaDB dump", "-- mysqldump"]
+        .iter()
+        .any(|mark| text.contains(mark))
+    {
+        Some(Engine::Mysql)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dump_says_what_it_is_of() {
+        let mysql = b"-- MySQL dump 10.13  Distrib 8.4.13, for Linux (x86_64)\n--\n";
+        assert_eq!(dump_engine(mysql), Some(Engine::Mysql));
+        let mut gz = GzEncoder::new(Vec::new(), Compression::new(6));
+        gz.write_all(mysql).unwrap();
+        assert_eq!(dump_engine(&gz.finish().unwrap()), Some(Engine::Mysql));
+        assert_eq!(
+            dump_engine(b"--\n-- PostgreSQL database dump\n--\n"),
+            Some(Engine::Postgres)
+        );
+        assert_eq!(dump_engine(b"SQLite format 3\0..."), Some(Engine::Sqlite));
+        assert_eq!(dump_engine(b"CREATE TABLE t (x int);"), None);
+    }
+
+    #[test]
+    fn only_a_replace_makes_the_mysql_database_again() {
+        let mut conn = Connection::new("c".into(), Engine::Mysql, 0);
+        let (charset, collation) = ("utf8mb4", "utf8mb4_unicode_ci");
+        assert_eq!(mysql_first(&conn, "shop", false, charset, collation), "");
+        assert_eq!(
+            mysql_first(&conn, "a`b", true, charset, collation),
+            "DROP DATABASE IF EXISTS `a``b`;\nCREATE DATABASE `a``b` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\nUSE `a``b`;\n"
+        );
+        conn.id = crate::api::MY_MYSQL.into();
+        assert_eq!(
+            mysql_first(&conn, "shop", false, charset, collation),
+            "SET SESSION sql_log_bin=0;\n"
+        );
+    }
 
     #[test]
     fn tool_versions_are_read_from_their_banners() {
@@ -987,7 +1192,10 @@ mod tests {
         crate::sql::run_script(&conn, "main", "DELETE FROM t")
             .await
             .unwrap();
-        restore(&dir, &conn, &done, "main", "r1").await.unwrap();
+        let meter = Arc::new(Meter::default());
+        restore(&dir, &conn, &done, "main", "r1", String::new(), meter)
+            .await
+            .unwrap();
         let out = crate::sql::run_script(&conn, "main", "SELECT x FROM t")
             .await
             .unwrap();
