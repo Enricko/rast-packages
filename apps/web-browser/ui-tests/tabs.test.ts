@@ -47,6 +47,25 @@ describe("the window's tabs", () => {
     assert.deepEqual(news(), ["web back w1.2"]);
   });
 
+  it("take links from elsewhere in RAST", () => {
+    const { tabs, news, view, people } = start();
+    tabs.restore(undefined);
+    // The empty tab in front takes the first one, the next gets its own.
+    tabs.visit(WEB);
+    assert.deepEqual(news(), [`web open w1.2 ${WEB}`, "web show w1.2"]);
+    tabs.visit(LOCAL);
+    assert.deepEqual(news(), [`local open w3.4 ${LOCAL}`, "web show ", "local show w3.4"]);
+    assert.deepEqual(tabs.list.map(({ id }) => id), ["w1", "w3"]);
+    // Before the browser is ready the page waits in its tab.
+    people.here = false;
+    tabs.visit("https://example.org/");
+    assert.deepEqual(news(), ["local show "]);
+    assert.equal(view().url, "https://example.org/");
+    people.here = true;
+    tabs.wake();
+    assert.deepEqual(news(), ["web open w5.6 https://example.org/", "web show w5.6"]);
+  });
+
   it("go from a website to localhost and back", async () => {
     const { tabs, news, state, view, asked } = start();
     tabs.restore({ url: WEB });

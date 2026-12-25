@@ -112,6 +112,17 @@ export class Tabs {
     return tab;
   }
 
+  /** A link from elsewhere in RAST: in a tab of its own, or in the empty one in front. */
+  visit(url: string): void {
+    const { front } = this;
+    const empty = front && !front.asleep && front.trail.length === 0;
+    const tab: Tab = empty ? front : { id: `w${this.next++}`, trail: [], at: -1, asleep: null };
+    if (!empty) this.list.push(tab);
+    // It opens as soon as the browser can show it.
+    tab.asleep = { url, title: "" };
+    this.choose(tab.id);
+  }
+
   /** Lead a tab to an address, as typed or chosen by the person. */
   go(tab: Tab, url: string): void {
     tab.asleep = null;
@@ -357,7 +368,7 @@ function checked(said: TabState, place: Place): TabState | null {
   };
 }
 
-function isWeb(value: unknown): value is string {
+export function isWeb(value: unknown): value is string {
   if (typeof value !== "string") return false;
   try {
     return ["http:", "https:"].includes(new URL(value).protocol);

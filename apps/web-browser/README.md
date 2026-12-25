@@ -37,6 +37,14 @@ on the device.
 
 `PROTOCOL.md` says how the parts speak to each other.
 
+## Links
+
+Links to websites anywhere in RAST open here (`"opens": ["web", "localhost"]` in
+the manifest; [RAST's side](https://github.com/Enricko/rast/blob/main/docs/APP-PACKAGES.md#links)):
+in a tab of the window that is open, or in a new window. Links to localhost
+come here for administrators. *More → Open in your own browser* takes a page
+out again, for the ones that turn servers away and for sign-ins.
+
 ## Good to know
 
 - **Requests leave from this server.** Websites see its address and place.

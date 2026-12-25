@@ -32,7 +32,11 @@
       "minSize": {
         "w": 420,
         "h": 320
-      }
+      },
+      "opens": [
+        "web",
+        "localhost"
+      ]
     },
     "server": {
       "executable": "bin/rast-web-browser",

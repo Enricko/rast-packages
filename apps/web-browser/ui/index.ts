@@ -15,7 +15,7 @@ import { PlacePage } from "./place";
 import { Relay } from "./relay";
 import { chooseAddresses, lookAtAddresses } from "./setup";
 import { startPage } from "./start";
-import { Tabs, type Tab, type TabView } from "./tabs";
+import { isWeb, Tabs, type Tab, type TabView } from "./tabs";
 
 /** Programs on localhost are looked for this often while the start page shows. */
 const LOOK_AGAIN = 5000;
@@ -23,6 +23,9 @@ const LOOK_AGAIN = 5000;
 type PlaceState = "starting" | "ready" | "silent" | { unable: string };
 
 const SOURCE = "https://github.com/Enricko/rast-packages/tree/main/apps/web-browser";
+const OUTSIDE = "Open in your own browser";
+/** Whether the person's own browser can open an address, too: it does not see this server's localhost. */
+const goesOutside = (url: string): boolean => isWeb(url) && placeOf(new URL(url)) === "web";
 /** Whoever did something at this device is here for this long. */
 const STAYS = 10_000;
 
@@ -39,7 +42,7 @@ class Presence {
     for (const sign of Presence.SIGNS) window.addEventListener(sign, this.sign, { capture: true, passive: true });
   }
 
-  private readonly sign = (): void => {
+  readonly sign = (): void => {
     this.seen = Date.now();
     this.came();
   };
@@ -51,6 +54,14 @@ class Presence {
   end(): void {
     for (const sign of Presence.SIGNS) window.removeEventListener(sign, this.sign, true);
   }
+}
+
+/** Open a page in the person's own browser, which RAST is open in. The mark keeps the desktop from sending the link here. */
+function openOutside(url: string): void {
+  const link = h("a", { href: url, target: "_blank", rel: "noopener noreferrer", dataset: { browser: "own" } });
+  document.body.append(link);
+  link.click();
+  link.remove();
 }
 
 export function mountBrowser(ctx: AppContext): AppInstance {
@@ -306,16 +317,19 @@ export function mountBrowser(ctx: AppContext): AppInstance {
 
   /** What lies over the pages: the start page, or why there is none to see. */
   const drawCover = (one: TabView): void => {
-    const show = (key: string, make: () => HTMLElement | null): void => {
+    const show = (what: string, make: () => HTMLElement | null): void => {
+      const key = `${what} ${one.url}`;
       cover.hidden = false;
       if (cover.dataset.key === key) return;
       cover.dataset.key = key;
       cover.replaceChildren(make() ?? "");
     };
-    const notice = (title: string, text: string, ...actions: HTMLElement[]): HTMLElement =>
-      h("div", { class: "rwb-notice" }, h("h2", {}, title), h("p", {}, text), h("div", { class: "rwb-actions" }, ...actions));
     const button = (label: string, act: () => void, main = false): HTMLElement =>
       h("button", { class: `btn ${main ? "btn-primary" : "btn-subtle"}`, type: "button", onClick: act }, label);
+    // Whatever is wrong here, a page that waits opens in the person's own browser.
+    const outside = goesOutside(one.url) ? [button(OUTSIDE, () => openOutside(one.url))] : [];
+    const notice = (title: string, text: string, ...actions: HTMLElement[]): HTMLElement =>
+      h("div", { class: "rwb-notice" }, h("h2", {}, title), h("p", {}, text), h("div", { class: "rwb-actions" }, ...actions, ...outside));
 
     if (trouble) {
       show(`trouble ${trouble}`, () => notice("The browser is not ready", trouble!, button("Try again", () => void begin(), true)));
@@ -480,6 +494,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
       { label: "New tab", icon: "plus", onClick: newTab },
       { label: "Reload", icon: "refresh", disabled: !url, onClick: () => tabs.reload(tab) },
       { label: "Duplicate", icon: "copy", disabled: !url, onClick: () => tabs.open(url, tab) },
+      { label: OUTSIDE, icon: "external", disabled: !goesOutside(url), onClick: () => openOutside(url) },
       "separator",
       { label: "Close", icon: "close", onClick: () => tabs.close(id) },
       {
@@ -520,6 +535,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
           disabled: !url,
           onClick: () => void copyText(url).then((done) => done && ctx.toast.success("Address copied")),
         },
+        { label: OUTSIDE, icon: "external", disabled: !goesOutside(url), onClick: () => openOutside(url) },
         "separator",
         { label: "Settings", icon: "settings", onClick: showSettings },
       ],
@@ -647,6 +663,14 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     following = true; // what another device kept is not kept again
     tabs.follow(params);
     following = false;
+  });
+  // A link from elsewhere in RAST, while this window is open. (A new window
+  // has it in its parameters.)
+  ctx.onReopen((params) => {
+    const { url } = (params ?? {}) as { url?: unknown };
+    if (!isWeb(url)) return;
+    people.sign(); // whoever clicked it is here, also when that was in a frame
+    tabs.visit(url);
   });
   tabs.restore(ctx.params);
   void lookForPorts();

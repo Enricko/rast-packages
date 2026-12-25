@@ -1,6 +1,6 @@
 // The package as people meet it: sign in to RAST, open RAST Browser, give it
 // its addresses, and browse localhost (and real websites with REAL=1).
-// ONLY names the parts to run after the setup: tabs, devices, people, real.
+// ONLY names the parts to run after the setup: tabs, links, devices, people, real.
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
@@ -8,7 +8,7 @@ import { openPage, pause, startChrome, until } from "./chrome.mjs";
 import { startProgram } from "./programs.mjs";
 
 const { RAST_PORT, APPS_PORT, PASSWORD, HEAD, LOGS } = process.env;
-const parts = (process.env.ONLY || "tabs,devices,people").split(",");
+const parts = (process.env.ONLY || "tabs,links,devices,people").split(",");
 const RAST = `http://localhost:${RAST_PORT}`;
 const WEB = `http://browser.localhost:${APPS_PORT}`;
 const LOCAL = `http://browser-local.localhost:${APPS_PORT}`;
@@ -61,9 +61,9 @@ async function desk(name, password, context) {
         `${selector} ${text ?? ""}`,
         6000,
       ),
-    press: async ([x, y], button = "left") => {
+    press: async ([x, y], button = "left", modifiers = 0) => {
       await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-      for (const type of ["mousePressed", "mouseReleased"]) await send("Input.dispatchMouseEvent", { type, x, y, button, clickCount: 1 });
+      for (const type of ["mousePressed", "mouseReleased"]) await send("Input.dispatchMouseEvent", { type, x, y, button, modifiers, clickCount: 1 });
     },
     click: async (selector, text, button) => it.press(await it.find(selector, text), button),
     text: (selector) => ask(`document.querySelector(${json(selector)})?.textContent ?? null`),
@@ -265,6 +265,137 @@ if (parts.includes("tabs")) {
     await me.press([700, 20]);
     await me.title("Shop");
     return { before, after: await me.tabs() };
+  });
+}
+
+/** A tab of the device's own browser that shows an address; it is closed again. */
+async function tabOutside(it, address, context) {
+  const { targetId } = await until(async () => {
+    const { targetInfos } = await chrome.send("Target.getTargets");
+    return targetInfos.find(({ type, url, browserContextId }) => type === "page" && url.startsWith(address) && (!context || browserContextId === context));
+  }, `a tab at ${address}`, 8000);
+  await chrome.send("Target.closeTarget", { targetId });
+  await it.send("Page.bringToFront");
+}
+/** Put a link into an app's window, or into a page framed there, as big as a thumb. */
+const link = (it, app, id, href, framed = "") =>
+  it.ask(`(() => {
+    const page = ${framed ? `document.getElementById(${json(framed)}).contentDocument` : "document"};
+    const one = page.createElement("a");
+    Object.assign(one, { id: ${json(id)}, className: "test-link", href: ${json(href)}, target: "_blank", rel: "noopener noreferrer", textContent: ${json(id)} });
+    one.style.cssText = "position:absolute;z-index:99;left:20px;font-size:32px;background:#fff;top:" + (60 + 50 * page.querySelectorAll(".test-link").length) + "px";
+    ${framed ? "page.body" : `page.querySelector('.window[data-app-id="${app}"] .app')`}.append(one);
+  })()`);
+
+if (parts.includes("links")) {
+  const titled = (title) => `http://localhost:${shop.port}/says?say=${encodeURIComponent(json({ body: `<title>${title}</title>${title}` }))}`;
+  const windows = () => me.ask(`[document.querySelectorAll(".window:has(.app-rwb)").length, !!document.querySelector(".window.is-focused .app-rwb")]`);
+  const shut = async () => {
+    await me.ask(`document.querySelectorAll(".window:has(.app-rwb) .win-control-close").forEach((one) => one.click())`);
+    await until(async () => (await windows())[0] === 0, "no window of the browser");
+  };
+  await step("a link in an app opens in RAST Browser", async () => {
+    await shut();
+    await me.ask(`rast.openApp("notepad")`);
+    await me.has('.window[data-app-id="notepad"] .app', "Notepad");
+    for (const name of ["One", "Two", "Three"]) await link(me, "notepad", name, titled(name));
+    await me.click("#One");
+    await me.title("One");
+    assert.deepEqual(await windows(), [1, true]);
+    return me.tabs();
+  });
+  await step("the next ones go to the window that is open, also from the taskbar", async () => {
+    await me.ask(`document.querySelector('.window[data-app-id="notepad"] .win-title').dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }))`);
+    assert.deepEqual(await windows(), [1, false]);
+    await me.click("#Two");
+    await me.title("Two");
+    assert.deepEqual([await me.tabs(), await windows()], [["One", "*Two"], [1, true]]);
+    await me.ask(`document.querySelector(".window:has(.app-rwb) .win-control-minimize").click()`);
+    await me.click("#Three");
+    await me.title("Three");
+    assert.deepEqual([await me.tabs(), await windows()], [["One", "Two", "*Three"], [1, true]]);
+    assert.equal(await me.ask(`!!document.querySelector(".window.is-minimized")`), false);
+  });
+  await step("two at once with no window open meet in one", async () => {
+    await shut();
+    await me.press(await me.find("#One"));
+    await me.ask(`document.getElementById("Two").click()`);
+    await me.title("Two");
+    assert.deepEqual([(await me.tabs()).length, await windows()], [2, [1, true]]);
+    // The one behind opens when it is looked at.
+    await me.click(".rwb-tab:nth-child(1)");
+    await me.title("One");
+    assert.deepEqual(await me.tabs(), ["*One", "Two"]);
+  });
+  await step("an app's new tab, and a link in a frame of RAST's address", async () => {
+    await me.ask(`window.open(${json(titled("Four"))}, "_blank", "noopener") === null`);
+    await me.title("Four");
+    await me.ask(`document.querySelector(".window:has(.app-rwb) .win-control-minimize").click()`);
+    await me.ask(`new Promise((loaded) => { const one = document.createElement("iframe"); one.id = "framed"; one.src = "/healthz"; one.onload = loaded;
+      one.style.cssText = "position:absolute;z-index:98;left:300px;top:60px;width:300px;height:200px;background:#eee"; document.querySelector('.window[data-app-id="notepad"] .app').append(one); }).then(() => 1)`);
+    await link(me, "notepad", "Five", titled("Five"), "framed");
+    await me.press(await me.ask(`(() => { const a = document.getElementById("framed").getBoundingClientRect(), b = document.getElementById("framed").contentDocument.getElementById("Five").getBoundingClientRect(); return [a.x + b.x + b.width / 2, a.y + b.y + b.height / 2]; })()`));
+    await me.title("Five");
+    return me.tabs();
+  });
+  await step("a click with Ctrl is for the device's own browser", async () => {
+    const before = await me.tabs();
+    await me.ask(`document.querySelector(".window:has(.app-rwb) .win-control-minimize").click()`);
+    await me.press(await me.find("#Three"), "left", 2);
+    await tabOutside(me, titled("Three"));
+    assert.deepEqual(await me.tabs(), before);
+  });
+  await step("localhost is not offered outside, a website is", async () => {
+    await me.ask(`rast.wm.reveal(rast.wm.findWindow("web-browser").id)`);
+    const offered = async () => {
+      await me.click(".rwb-toolbar [title=More]");
+      const [x, y] = await me.find("[role=menuitem], .context-menu button", "Open in your own browser");
+      const open = await me.ask(`!document.elementFromPoint(${x}, ${y}).closest("button, [role=menuitem]").matches(":disabled, [aria-disabled=true]")`);
+      if (process.env.PICS) await me.picture(`more-${open}`);
+      if (open) await me.press([x, y]);
+      else await me.key("Escape", 27);
+      return open;
+    };
+    assert.equal(await offered(), false);
+    await me.go("http://website.invalid/page");
+    await until(() => me.ask(`document.querySelector(".rwb-address").value.includes("website.invalid")`), "the website's address");
+    assert.equal(await offered(), true);
+    await tabOutside(me, "http://website.invalid/page");
+  });
+  await step("an ordinary account's links to localhost stay with the device", async () => {
+    const password = `Reader-${PASSWORD}`;
+    const [made] = await me.api("POST", "/api/users", { username: "reader", password, role: "user", mustChangePassword: false, appRules: [{ appId: "web-browser", rule: "allow" }] });
+    assert.equal(made, 200);
+    const { browserContextId } = await chrome.send("Target.createBrowserContext");
+    const guest = await desk("reader", password, browserContextId);
+    await guest.ask(`rast.openApp("files")`);
+    await guest.has('.window[data-app-id="files"] .app', "File Station");
+    await link(guest, "files", "One", titled("One"));
+    await link(guest, "files", "Site", "http://website.invalid/page");
+    await guest.click("#One");
+    await tabOutside(guest, titled("One"), browserContextId);
+    assert.equal(await guest.ask(`!!document.querySelector(".app-rwb")`), false);
+    await guest.click("#Site");
+    await guest.has(".app-rwb", "the browser");
+    await until(() => guest.ask(`document.querySelector(".rwb-address").value.includes("website.invalid")`), "the website's address");
+    await me.send("Page.bringToFront");
+    last = me;
+  });
+  await step("without addresses links are the device's, and at once RAST Browser's with them", async () => {
+    await shut();
+    const names = (web, local) => me.api("PUT", "/api/appsites/web-browser", { addresses: { web, local } });
+    const ready = (wanted) => until(async () => (await me.ask(`rast.wm && [...document.querySelectorAll("#Two")].length > 0 && fetch("/api/appfiles").then((one) => one.json()).then(({ apps }) => apps.some(({ site }) => site?.addresses.every(({ host }) => host)))`)) === wanted, "the new addresses");
+    assert.equal((await names(null, null))[0], 200);
+    await ready(false);
+    await pause(900);
+    await me.click("#Two");
+    await tabOutside(me, titled("Two"));
+    assert.deepEqual(await windows(), [0, false]);
+    assert.equal((await names("browser.localhost", "browser-local.localhost"))[0], 200);
+    await ready(true);
+    await pause(900);
+    await me.click("#Two");
+    await me.title("Two");
   });
 }
 
