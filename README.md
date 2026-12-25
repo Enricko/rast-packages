@@ -101,11 +101,17 @@ so the Package Center can show the familiar brand mark next to it:
 | **Apache Maven** 3.10 | `apache-maven-<version>-bin.tar.gz` from the official Apache archive (`archive.apache.org`), architecture independent | SHA-512 from Apache's published `.sha512`; bytes re-hashed; the manifest pins the computed SHA-256 of the downloaded bytes; `mvn --version` runs with the JDK on PATH. |
 | **RAST AI** (app) | RAST's own RAST AI app as an `app` package, built here from [`apps/ai-agent`](apps/ai-agent): `ai-agent-<version>-linux-{x86_64,aarch64}.tar.gz` from the releases tagged `ai-agent-v<version>` of the repositories in `packages.ai-agent.releaseRepos` (this one; `Enricko/rast` for 1.0.0–1.3.0), built by the `ai-agent` workflow (window bundle `ui/` and server program `bin/rast-ai-agent`) | SHA-256 from the release `SHA256SUMS` must equal the GitHub asset digest and the downloaded bytes; GitHub build-provenance attestation verified with `gh attestation verify --repo` the repository that released it; the window files the `app` section names must exist and `rast-ai-agent --version` must report the version on the native runner. Needs RAST ≥ 0.9.17 (app packages) and glibc ≥ 2.35. |
 
-**RAST Web** ([`apps/rast-web`](apps/rast-web)) and **RAST Browser**
-([`apps/rast-browser`](apps/rast-browser)) are paused since 2026-12-10 and
-have no catalog entry, so App Center offers neither. Their code and
-workflows stay in this repository; each comes back to the catalog with an
-entry in `catalog.config.json` and a release tag.
+**RAST Browser** ([`apps/web-browser`](apps/web-browser)) opens websites, and
+this server's localhost for administrators, in a RAST window: the person's own
+browser draws the pages, and the server passes their connections on. It gets
+its catalog entry with RAST's first release that gives an app web addresses of
+its own (`app.site`).
+
+Two browsers before it are paused since 2026-12-10 and have no catalog entry:
+**RAST Web** ([`apps/rast-web`](apps/rast-web)), and the first RAST Browser
+([`apps/rast-browser`](apps/rast-browser)), with Chrome on the server. Their
+code and workflows stay in this repository; each comes back to the catalog with
+an entry in `catalog.config.json` and a release tag.
 
 **Code Editor** left the catalog and this repository on 2026-12-15: RAST's
 built-in Notepad reads and changes text files, and [VS Code](apps/code-server)
@@ -216,7 +222,7 @@ bump its revision in `catalog.config.json` (`"revisions": {"php@8.5.12": 2}`).
 [LICENSE](LICENSE). It covers this repository's own work: the catalog tooling
 and configuration, and the apps built here ([RAST AI](apps/ai-agent),
 [RAST Web](apps/rast-web),
-[RAST Browser](apps/rast-browser), [Android Emulator](apps/android-emulator),
+[RAST Browser](apps/web-browser) and [the one before it](apps/rast-browser), [Android Emulator](apps/android-emulator),
 the windows and programs of [MySQL](apps/mysql) and
 [phpMyAdmin](apps/phpmyadmin), the window of [VS Code](apps/code-server), and
 [RAST DB Studio](apps/rast-db), which its author licenses
