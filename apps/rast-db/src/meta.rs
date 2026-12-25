@@ -20,6 +20,12 @@ pub struct MapColumn {
     pub data_type: String,
     pub nullable: bool,
     pub primary_key: bool,
+    /// All of it as its database writes it after the name, and PostgreSQL's
+    /// and SQLite's default by itself: for the comparison (`definitions`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -30,6 +36,9 @@ pub struct MapTable {
     /// `table` or `view`.
     pub kind: String,
     pub columns: Vec<MapColumn>,
+    /// The statements that make it, for the comparison (`definitions`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub create: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone, PartialEq)]
@@ -42,6 +51,9 @@ pub struct MapForeignKey {
     pub ref_schema: String,
     pub ref_table: String,
     pub ref_columns: Vec<String>,
+    /// `NO ACTION`, `CASCADE`, `SET NULL`, `SET DEFAULT` or `RESTRICT`.
+    pub on_delete: String,
+    pub on_update: String,
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -67,6 +79,7 @@ fn group(rows: Vec<(String, String, String, String, String, bool, bool)>) -> (Ve
                 name: table,
                 kind,
                 columns: Vec::new(),
+                create: None,
             });
         }
         if let Some(last) = tables.last_mut() {
@@ -75,19 +88,23 @@ fn group(rows: Vec<(String, String, String, String, String, bool, bool)>) -> (Ve
                 data_type,
                 nullable,
                 primary_key,
+                definition: None,
+                default_value: None,
             });
         }
     }
     (tables, truncated)
 }
 
-/// Rows of (name, schema, table, column, ref schema, ref table, ref column)
-/// in key order, grouped into keys.
-fn group_keys(
-    rows: Vec<(String, String, String, String, String, String, String)>,
-) -> Vec<MapForeignKey> {
+/// Rows of name, schema, table, column, ref schema, ref table, ref column,
+/// on delete and on update, in key order, grouped into keys.
+type KeyRow = [String; 9];
+
+fn group_keys(rows: Vec<KeyRow>) -> Vec<MapForeignKey> {
     let mut keys: Vec<MapForeignKey> = Vec::new();
-    for (name, schema, table, column, ref_schema, ref_table, ref_column) in rows {
+    for row in rows {
+        let [name, schema, table, column, ref_schema, ref_table, ref_column, on_delete, on_update] =
+            row;
         let same = keys
             .last()
             .is_some_and(|k| k.name == name && k.schema == schema && k.table == table);
@@ -100,6 +117,8 @@ fn group_keys(
                 ref_schema,
                 ref_table,
                 ref_columns: Vec::new(),
+                on_delete,
+                on_update,
             });
         }
         if let Some(last) = keys.last_mut() {
@@ -156,7 +175,11 @@ pub async fn schema_map(
             let (tables, truncated) = group(rows);
             let keys = sqlx::query(
                 "SELECT con.conname::text, n.nspname::text, c.relname::text, a.attname::text, \
-                        rn.nspname::text, rc.relname::text, ra.attname::text \
+                        rn.nspname::text, rc.relname::text, ra.attname::text, \
+                        CASE con.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' \
+                          WHEN 'd' THEN 'SET DEFAULT' WHEN 'r' THEN 'RESTRICT' ELSE 'NO ACTION' END, \
+                        CASE con.confupdtype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' \
+                          WHEN 'd' THEN 'SET DEFAULT' WHEN 'r' THEN 'RESTRICT' ELSE 'NO ACTION' END \
                  FROM pg_constraint con \
                  JOIN pg_class c ON c.oid = con.conrelid \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -174,17 +197,7 @@ pub async fn schema_map(
             .map_err(|e| e.to_string())?;
             let keys = keys
                 .iter()
-                .map(|r| {
-                    (
-                        r.get::<String, _>(0),
-                        r.get::<String, _>(1),
-                        r.get::<String, _>(2),
-                        r.get::<String, _>(3),
-                        r.get::<String, _>(4),
-                        r.get::<String, _>(5),
-                        r.get::<String, _>(6),
-                    )
-                })
+                .map(|r| std::array::from_fn(|i| r.get::<String, _>(i)))
                 .collect();
             Ok(SchemaMap {
                 tables,
@@ -227,13 +240,19 @@ pub async fn schema_map(
                 .collect();
             let (tables, truncated) = group(rows);
             let keys = sqlx::query(
-                "SELECT CAST(CONSTRAINT_NAME AS CHAR), CAST(TABLE_SCHEMA AS CHAR), \
-                        CAST(TABLE_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR), \
-                        CAST(REFERENCED_TABLE_SCHEMA AS CHAR), CAST(REFERENCED_TABLE_NAME AS CHAR), \
-                        CAST(REFERENCED_COLUMN_NAME AS CHAR) \
-                 FROM information_schema.KEY_COLUMN_USAGE \
-                 WHERE TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME IS NOT NULL \
-                 ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION",
+                "SELECT CAST(k.CONSTRAINT_NAME AS CHAR), CAST(k.TABLE_SCHEMA AS CHAR), \
+                        CAST(k.TABLE_NAME AS CHAR), CAST(k.COLUMN_NAME AS CHAR), \
+                        CAST(k.REFERENCED_TABLE_SCHEMA AS CHAR), \
+                        CAST(k.REFERENCED_TABLE_NAME AS CHAR), \
+                        CAST(k.REFERENCED_COLUMN_NAME AS CHAR), \
+                        CAST(COALESCE(r.DELETE_RULE, 'NO ACTION') AS CHAR), \
+                        CAST(COALESCE(r.UPDATE_RULE, 'NO ACTION') AS CHAR) \
+                 FROM information_schema.KEY_COLUMN_USAGE k \
+                 LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS r \
+                   ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.TABLE_NAME = k.TABLE_NAME \
+                  AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+                 WHERE k.TABLE_SCHEMA = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL \
+                 ORDER BY k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION",
             )
             .bind(database)
             .fetch_all(&pool)
@@ -241,17 +260,7 @@ pub async fn schema_map(
             .map_err(|e| e.to_string())?;
             let keys = keys
                 .iter()
-                .map(|r| {
-                    (
-                        r.get::<String, _>(0),
-                        r.get::<String, _>(1),
-                        r.get::<String, _>(2),
-                        r.get::<String, _>(3),
-                        r.get::<String, _>(4),
-                        r.get::<String, _>(5),
-                        r.get::<String, _>(6),
-                    )
-                })
+                .map(|r| std::array::from_fn(|i| r.get::<String, _>(i)))
                 .collect();
             Ok(SchemaMap {
                 tables,
@@ -287,7 +296,7 @@ pub async fn schema_map(
             let (tables, truncated) = group(rows);
             let keys = sqlx::query(
                 "SELECT 'fk' || f.id, 'main', m.name, f.\"from\", 'main', f.\"table\", \
-                        COALESCE(f.\"to\", '') \
+                        COALESCE(f.\"to\", ''), f.on_delete, f.on_update \
                  FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f \
                  WHERE m.type = 'table' ORDER BY m.name, f.id, f.seq",
             )
@@ -296,17 +305,7 @@ pub async fn schema_map(
             .map_err(|e| e.to_string())?;
             let keys = keys
                 .iter()
-                .map(|r| {
-                    (
-                        r.get::<String, _>(0),
-                        r.get::<String, _>(1),
-                        r.get::<String, _>(2),
-                        r.get::<String, _>(3),
-                        r.get::<String, _>(4),
-                        r.get::<String, _>(5),
-                        r.get::<String, _>(6),
-                    )
-                })
+                .map(|r| std::array::from_fn(|i| r.get::<String, _>(i)))
                 .collect();
             Ok(SchemaMap {
                 tables,
@@ -332,7 +331,7 @@ mod tests {
             &conn,
             "main",
             "CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT NOT NULL); \
-             CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER REFERENCES a(id), note TEXT); \
+             CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER REFERENCES a(id) ON DELETE CASCADE, note TEXT); \
              CREATE VIEW v AS SELECT name FROM a;",
         )
         .await
@@ -356,6 +355,8 @@ mod tests {
                 ref_schema: "main".into(),
                 ref_table: "a".into(),
                 ref_columns: vec!["id".into()],
+                on_delete: "CASCADE".into(),
+                on_update: "NO ACTION".into(),
             }]
         );
         crate::pool::forget("meta-test").await;

@@ -7,8 +7,8 @@ import type { AppContext } from "../../core/app";
 import { h } from "../../core/dom";
 import { formatCount } from "../../core/format";
 import type { Connection, DbApi } from "./api";
-import { downloadText, errorText, icon } from "./common";
-import { diffSchemas, generateMigrationSql, type SchemaDiffResult } from "./schema-diff";
+import { downloadText, ENGINES, errorText, icon } from "./common";
+import { columnText, diffSchemas, fkRules, generateMigrationSql, type SchemaDiffResult } from "./schema-diff";
 import { tokenize } from "./sqltext";
 
 export interface SchemaDiffViewOptions {
@@ -132,7 +132,7 @@ export function schemaDiffView(o: SchemaDiffViewOptions): { el: HTMLElement; ref
     h(
       "div",
       { class: "rdb-page-head" },
-      h("div", { class: "rdb-grow" }, h("h2", {}, icon("properties", 16), "Schema Diff & Migration"), h("span", { class: "rdb-muted" }, "Compare Source (desired) against Target (current) to generate migration SQL")),
+      h("div", { class: "rdb-grow" }, h("h2", {}, icon("properties", 16), "Schema Diff & Migration"), h("span", { class: "rdb-muted" }, "Writes the SQL that brings the target to what the source is: tables, columns with their defaults, and foreign keys. New tables come with their indexes; on tables both have, indexes, checks and triggers are yours to compare.")),
     ),
     controls,
     splitWrap,
@@ -200,19 +200,19 @@ export function schemaDiffView(o: SchemaDiffViewOptions): { el: HTMLElement; ref
           d.kind === "added" ? "rdb-tag rdb-tag-ok" : d.kind === "removed" ? "rdb-tag rdb-tag-danger" : "rdb-tag rdb-tag-warn";
         const items: HTMLElement[] = [];
         for (const c of d.addedColumns) {
-          items.push(h("div", { class: "rdb-diff-line is-add" }, `+ ${c.name} `, h("code", {}, c.dataType)));
+          items.push(h("div", { class: "rdb-diff-line is-add" }, `+ ${c.name} `, h("code", {}, columnText(c))));
         }
         for (const c of d.changedColumns) {
-          items.push(h("div", { class: "rdb-diff-line is-mod" }, `~ ${c.name}: `, h("code", {}, c.fromType), " → ", h("code", {}, c.toType)));
+          items.push(h("div", { class: "rdb-diff-line is-mod" }, `~ ${c.name}: `, h("code", {}, columnText(c.from)), " → ", h("code", {}, columnText(c.to))));
         }
         for (const c of d.removedColumns) {
-          items.push(h("div", { class: "rdb-diff-line is-del" }, `- ${c.name} `, h("code", {}, c.dataType)));
+          items.push(h("div", { class: "rdb-diff-line is-del" }, `- ${c.name} `, h("code", {}, columnText(c))));
         }
         for (const fk of d.addedFks) {
-          items.push(h("div", { class: "rdb-diff-line is-add" }, `+ FK ${fk.name || fk.columns.join(",")} → ${fk.refTable}(${fk.refColumns.join(",")})`));
+          items.push(h("div", { class: "rdb-diff-line is-add" }, `+ FK ${fk.name || fk.columns.join(",")} → ${fk.refTable}(${fk.refColumns.join(",")})${fkRules(fk)}`));
         }
         for (const fk of d.removedFks) {
-          items.push(h("div", { class: "rdb-diff-line is-del" }, `- FK ${fk.name}`));
+          items.push(h("div", { class: "rdb-diff-line is-del" }, `- FK ${fk.name}${fkRules(fk)}`));
         }
         return h(
           "div",
@@ -234,10 +234,14 @@ export function schemaDiffView(o: SchemaDiffViewOptions): { el: HTMLElement; ref
       ctx.toast.error("Choose both Source and Target connections and databases");
       return;
     }
+    if (sc.engine !== tc.engine) {
+      ctx.toast.error(`Choose two databases of one kind: ${ENGINES[sc.engine].label} and ${ENGINES[tc.engine].label} write their columns differently`);
+      return;
+    }
     compareBtn.disabled = true;
     diffCards.replaceChildren(h("div", { class: "rdb-empty-note" }, "Comparing schemas…"));
     try {
-      const [srcMap, tgtMap] = await Promise.all([api.schemaMap(sc.id, sd), api.schemaMap(tc.id, td)]);
+      const [srcMap, tgtMap] = await Promise.all([api.schemaDefinitions(sc.id, sd), api.schemaDefinitions(tc.id, td)]);
       const srcSchema = sc.engine === "postgres" ? "public" : "";
       const tgtSchema = tc.engine === "postgres" ? "public" : "";
       lastDiff = diffSchemas(srcMap, tgtMap, srcSchema, tgtSchema);
@@ -251,13 +255,23 @@ export function schemaDiffView(o: SchemaDiffViewOptions): { el: HTMLElement; ref
     }
   }
 
+  /** The connections there are now; what was chosen stays chosen. */
   async function refresh(): Promise<void> {
     const conns = o.connections();
+    const first = srcConnSel.options.length === 0;
+    const had = { source: srcConnSel.value, sourceDb: srcDbSel.value, target: tgtConnSel.value, targetDb: tgtDbSel.value };
     const opts = conns.map((c) => h("option", { value: c.id }, `${c.name} (${c.engine})`));
     srcConnSel.replaceChildren(...opts);
     tgtConnSel.replaceChildren(...conns.map((c) => h("option", { value: c.id }, `${c.name} (${c.engine})`)));
     if (o.initialSourceConnId && conns.some((c) => c.id === o.initialSourceConnId)) {
       srcConnSel.value = o.initialSourceConnId;
+    }
+    if (!first) {
+      for (const [sel, id] of [[srcConnSel, had.source], [tgtConnSel, had.target]] as const) {
+        if (conns.some((c) => c.id === id)) sel.value = id;
+      }
+      await Promise.all([fillDbs(srcConnSel, srcDbSel, had.sourceDb), fillDbs(tgtConnSel, tgtDbSel, had.targetDb)]);
+      return;
     }
     if (conns.length > 1) {
       const other = conns.find((c) => c.id !== srcConnSel.value);

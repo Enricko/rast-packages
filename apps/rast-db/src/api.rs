@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -25,7 +25,7 @@ use subtle::ConstantTimeEq as _;
 
 use crate::{
     admin::{self, Access, UserInput},
-    backup,
+    backup, definitions,
     engine::{
         self, AlterColumnInput, ColumnFilter, CreateForeignKeyInput, NewColumnDef, RowsQuery,
     },
@@ -34,9 +34,9 @@ use crate::{
     meta,
     model::{
         make_id, read_store, write_store, Connection, ConnectionInput, Engine, QueryHistoryEntry,
-        SharedDbGrant, StoreData, MAX_CONNECTIONS, MAX_HISTORY,
+        StoreData, MAX_CONNECTIONS, MAX_HISTORY,
     },
-    pool,
+    my_postgres, pool,
     restore::{self, Restore},
     sql,
 };
@@ -121,45 +121,11 @@ pub fn router(state: AppState) -> Router {
             .layer(DefaultBodyLimit::max(MAX_BODY))
             .with_state(state);
     }
-    let admin_router = routes
-        .route("/shares", get(list_shares).post(create_share))
-        .route("/shares/{gid}", delete(delete_share))
-        .layer(middleware::from_fn_with_state(state.clone(), admins_only));
-    let shared_router = shared_routes().layer(middleware::from_fn_with_state(
-        state.clone(),
-        rast_authenticated,
-    ));
     Router::new()
-        .nest("/api/db/shared", shared_router)
-        .nest("/api/db", admin_router)
+        .nest("/api/db", routes)
         .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(middleware::from_fn_with_state(state.clone(), admins_only))
         .with_state(state)
-}
-
-fn shared_routes() -> Router<AppState> {
-    let c = "/connections/{gid}";
-    Router::new()
-        .route("/version", get(get_version))
-        .route("/connections", get(shared_list_connections))
-        .route(&format!("{c}/databases"), get(shared_list_databases))
-        .route(&format!("{c}/tables"), get(shared_list_tables))
-        .route(&format!("{c}/structure"), get(shared_get_structure))
-        .route(&format!("{c}/ddl"), get(shared_get_ddl))
-        .route(
-            &format!("{c}/rows"),
-            get(shared_get_rows)
-                .post(shared_insert_row)
-                .patch(shared_update_row)
-                .delete(shared_delete_row),
-        )
-        .route(
-            &format!("{c}/rows/delete-batch"),
-            post(shared_delete_rows_batch),
-        )
-        .route(&format!("{c}/query"), post(shared_run_query))
-        .route(&format!("{c}/explain"), post(shared_explain))
-        .route(&format!("{c}/schema-map"), get(shared_schema_map))
-        .route(&format!("{c}/export"), get(shared_export_table))
 }
 
 fn routes() -> Router<AppState> {
@@ -285,38 +251,6 @@ async fn admins_only(State(state): State<AppState>, request: Request, next: Next
     next.run(request).await
 }
 
-async fn rast_authenticated(
-    State(state): State<AppState>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let headers = request.headers();
-    let given = headers
-        .get("x-rast-token")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if state.token.is_empty() || !bool::from(given.as_bytes().ct_eq(state.token.as_bytes())) {
-        return refuse(
-            StatusCode::UNAUTHORIZED,
-            "not_rast",
-            "Only RAST may access RAST DB Studio",
-        );
-    }
-    let user = headers
-        .get("x-rast-user")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .unwrap_or("");
-    if user.is_empty() {
-        return refuse(
-            StatusCode::UNAUTHORIZED,
-            "no_user",
-            "Sign in to RAST to open shared databases",
-        );
-    }
-    next.run(request).await
-}
-
 /// The administrator making the request: their RAST id and name.
 fn admin_user(headers: &HeaderMap) -> Option<(i64, String)> {
     let user = headers
@@ -413,8 +347,8 @@ pub const MY_MYSQL: &str = "my-mysql";
 pub const MY_POSTGRES: &str = "my-postgres";
 
 /// The account's own PostgreSQL server, from `~/.local/share/rast-postgres/client.conf`.
-fn my_postgres(home: &std::path::Path) -> Option<(String, u16, String, String, String)> {
-    let text = std::fs::read_to_string(home.join(".local/share/rast-postgres/client.conf")).ok()?;
+fn my_postgres_conf(home: &std::path::Path) -> Option<(String, u16, String, String, String)> {
+    let text = std::fs::read_to_string(my_postgres::Place::of(home).client_conf()).ok()?;
     let (mut socket, mut port, mut user, mut database, mut password) = (
         None,
         5432u16,
@@ -447,51 +381,16 @@ fn my_postgres(home: &std::path::Path) -> Option<(String, u16, String, String, S
     Some((socket?, port, user, database, password))
 }
 
-fn pg_bin_dir() -> Option<PathBuf> {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if dir.join("pg_ctl").is_file() && dir.join("initdb").is_file() {
-                return Some(dir);
-            }
-        }
-    }
-    let fallback = PathBuf::from("/var/lib/rast/packages/runtimes/postgresql/current/bin");
-    if fallback.join("pg_ctl").is_file() && fallback.join("initdb").is_file() {
-        return Some(fallback);
-    }
-    None
-}
-
 async fn my_postgres_status(State(state): State<AppState>) -> Answer {
     let Some(account) = state.host.account() else {
         return Err(not_found("Account mode only".into()));
     };
-    let base = account.home.join(".local/share/rast-postgres");
-    let data_dir = base.join("data");
-    let run_dir = base.join("run");
-    let bin = pg_bin_dir();
-    let installed = bin.is_some();
-    let running = if let Some(ref b) = bin {
-        if data_dir.join("PG_VERSION").is_file() {
-            tokio::process::Command::new(b.join("pg_ctl"))
-                .arg("-D")
-                .arg(&data_dir)
-                .arg("status")
-                .output()
-                .await
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+    let place = my_postgres::Place::of(&account.home);
     Ok(Json(json!({
-        "installed": installed,
-        "running": running,
-        "socket": run_dir.display().to_string(),
-        "dataDir": data_dir.display().to_string(),
+        "installed": my_postgres::installed(),
+        "running": place.runs().await,
+        "socket": place.run().display().to_string(),
+        "dataDir": place.data().display().to_string(),
     }))
     .into_response())
 }
@@ -500,88 +399,9 @@ async fn my_postgres_start(State(state): State<AppState>) -> Answer {
     let Some(account) = state.host.account() else {
         return Err(not_found("Account mode only".into()));
     };
-    let Some(bin) = pg_bin_dir() else {
-        return Err(bad(
-            "postgres_not_installed",
-            "Install PostgreSQL from App Center → Developer tools first.",
-        ));
-    };
-    let base = account.home.join(".local/share/rast-postgres");
-    let data_dir = base.join("data");
-    let run_dir = base.join("run");
-    let log_file = base.join("server.log");
-    let conf_file = base.join("client.conf");
-    for d in [&base, &run_dir] {
-        crate::model::ensure_private_dir(d).map_err(|e| bad("pg_dir_failed", e))?;
-    }
-    if !data_dir.join("PG_VERSION").is_file() {
-        crate::model::ensure_private_dir(&data_dir).map_err(|e| bad("pg_dir_failed", e))?;
-        let out = tokio::process::Command::new(bin.join("initdb"))
-            .args([
-                "-D",
-                &data_dir.display().to_string(),
-                "-U",
-                "postgres",
-                "--auth=trust",
-                "--encoding=UTF8",
-                "--no-locale",
-            ])
-            .output()
-            .await
-            .map_err(|e| bad("pg_init_failed", format!("initdb failed: {e}")))?;
-        if !out.status.success() {
-            return Err(bad(
-                "pg_init_failed",
-                String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            ));
-        }
-    }
-    let already_running = tokio::process::Command::new(bin.join("pg_ctl"))
-        .arg("-D")
-        .arg(&data_dir)
-        .arg("status")
-        .output()
+    my_postgres::start(&account.home)
         .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !already_running {
-        let opts = format!("-k {} -h '' -p 5432", run_dir.display());
-        let out = tokio::process::Command::new(bin.join("pg_ctl"))
-            .args([
-                "-D",
-                &data_dir.display().to_string(),
-                "-l",
-                &log_file.display().to_string(),
-                "-o",
-                &opts,
-                "-w",
-                "start",
-            ])
-            .output()
-            .await
-            .map_err(|e| bad("pg_start_failed", format!("pg_ctl start failed: {e}")))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(bad("pg_start_failed", err));
-        }
-    }
-    let conf = format!(
-        "socket={}\nport=5432\nuser=postgres\ndatabase=postgres\npassword=\n",
-        run_dir.display()
-    );
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&conf_file)
-            .map_err(|e| bad("pg_conf_failed", e.to_string()))?;
-        f.write_all(conf.as_bytes())
-            .map_err(|e| bad("pg_conf_failed", e.to_string()))?;
-    }
+        .map_err(|(code, words)| bad(code, words))?;
     let home = account.home.clone();
     autoconnect_account(&state, &home).await
 }
@@ -590,16 +410,7 @@ async fn my_postgres_stop(State(state): State<AppState>) -> Answer {
     let Some(account) = state.host.account() else {
         return Err(not_found("Account mode only".into()));
     };
-    let Some(bin) = pg_bin_dir() else {
-        return Ok(Json(json!({ "ok": true })).into_response());
-    };
-    let data_dir = account.home.join(".local/share/rast-postgres/data");
-    if data_dir.join("PG_VERSION").is_file() {
-        let _ = tokio::process::Command::new(bin.join("pg_ctl"))
-            .args(["-D", &data_dir.display().to_string(), "-m", "fast", "stop"])
-            .output()
-            .await;
-    }
+    my_postgres::stop(&account.home, Duration::from_secs(60)).await;
     pool::forget(MY_POSTGRES).await;
     Ok(Json(json!({ "ok": true })).into_response())
 }
@@ -637,7 +448,7 @@ async fn autoconnect_account(state: &AppState, home: &std::path::Path) -> Answer
             })
             .map_err(|e| bad("save_failed", e))?;
     }
-    if let Some((socket, port, user, database, password)) = my_postgres(home) {
+    if let Some((socket, port, user, database, password)) = my_postgres_conf(home) {
         state
             .mutate(|store| {
                 if let Some(existing) = store.connections.iter_mut().find(|c| c.id == MY_POSTGRES) {
@@ -1018,8 +829,6 @@ async fn drop_database(
 struct DbQuery {
     #[serde(default)]
     database: String,
-    #[serde(default)]
-    schema: String,
 }
 
 async fn list_tables(
@@ -1035,16 +844,32 @@ async fn list_tables(
     Ok(Json(json!({ "items": items })).into_response())
 }
 
+#[derive(Debug, Deserialize)]
+struct MapQuery {
+    #[serde(default)]
+    database: String,
+    #[serde(default)]
+    schema: String,
+    /// Each table and column whole, for the comparison of two databases.
+    #[serde(default)]
+    definitions: bool,
+}
+
 async fn schema_map(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Query(q): Query<DbQuery>,
+    Query(q): Query<MapQuery>,
 ) -> Answer {
     let conn = state.find_conn(&id)?;
     let db = db_or_default(&conn, q.database);
-    let map = meta::schema_map(&conn, &db, &q.schema)
+    let mut map = meta::schema_map(&conn, &db, &q.schema)
         .await
         .map_err(upstream)?;
+    if q.definitions {
+        definitions::add(&conn, &db, &q.schema, &mut map)
+            .await
+            .map_err(upstream)?;
+    }
     Ok(Json(map).into_response())
 }
 
@@ -2414,425 +2239,6 @@ async fn copy_dump(
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("cannot write the backup: {e}"))
-}
-
-// --- Admin-shared server databases ------------------------------------------
-
-async fn list_shares(State(state): State<AppState>) -> Answer {
-    let items = state.snapshot().shared_grants;
-    Ok(Json(json!({ "items": items })).into_response())
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateShareInput {
-    connection_id: String,
-    database: String,
-    username: String,
-    #[serde(default)]
-    access: String,
-}
-
-async fn create_share(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<CreateShareInput>,
-) -> Answer {
-    let _ = state.find_conn(&input.connection_id)?;
-    let db = input.database.trim().to_string();
-    let user = input.username.trim().to_string();
-    if db.is_empty() || user.is_empty() {
-        return Err(bad("bad_share", "Choose a database and RAST username"));
-    }
-    let access = match input.access.trim().to_ascii_lowercase().as_str() {
-        "write" => "write".to_string(),
-        _ => "read".to_string(),
-    };
-    let now = unix_now();
-    let by = state.who(&headers);
-    let grant = state
-        .mutate(|store| {
-            store.shared_grants.retain(|g| {
-                !(g.connection_id == input.connection_id
-                    && g.database == db
-                    && g.username.eq_ignore_ascii_case(&user))
-            });
-            let g = SharedDbGrant {
-                id: make_id("sh", now),
-                connection_id: input.connection_id.clone(),
-                database: db.clone(),
-                username: user.clone(),
-                access: access.clone(),
-                granted_by: by.clone(),
-                created_at: now,
-            };
-            store.shared_grants.push(g.clone());
-            Ok(g)
-        })
-        .map_err(|e| bad("save_failed", e))?;
-    state
-        .host
-        .audit(
-            "db.share.create",
-            user_id(&headers),
-            &format!("{}:{db}", input.connection_id),
-            "ok",
-            &format!("shared {db} with {user} ({access})"),
-        )
-        .await;
-    state.host.changed("shares").await;
-    Ok(Json(json!({ "grant": grant })).into_response())
-}
-
-async fn delete_share(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(gid): Path<String>,
-) -> Answer {
-    let removed = state
-        .mutate(|store| {
-            let before = store.shared_grants.len();
-            store.shared_grants.retain(|g| g.id != gid);
-            Ok(store.shared_grants.len() < before)
-        })
-        .map_err(|e| bad("save_failed", e))?;
-    if !removed {
-        return Err(not_found("Share grant not found".into()));
-    }
-    state
-        .host
-        .audit("db.share.delete", user_id(&headers), &gid, "ok", "revoked")
-        .await;
-    state.host.changed("shares").await;
-    Ok(Json(json!({ "ok": true })).into_response())
-}
-
-fn header_username(headers: &HeaderMap) -> String {
-    headers
-        .get("x-rast-user")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string()
-}
-
-fn resolve_shared(
-    state: &AppState,
-    headers: &HeaderMap,
-    gid: &str,
-) -> Result<(SharedDbGrant, Connection), Response> {
-    let user = header_username(headers);
-    let snap = state.snapshot();
-    let grant = snap
-        .shared_grants
-        .into_iter()
-        .find(|g| g.id == gid && g.username.eq_ignore_ascii_case(&user))
-        .ok_or_else(|| {
-            refuse(
-                StatusCode::FORBIDDEN,
-                "not_shared",
-                "Database is not shared with this account",
-            )
-        })?;
-    let mut conn = snap
-        .connections
-        .into_iter()
-        .find(|c| c.id == grant.connection_id)
-        .ok_or_else(|| not_found("Shared connection no longer exists".into()))?;
-    if grant.access != "write" {
-        conn.read_only = true;
-    }
-    Ok((grant, conn))
-}
-
-async fn shared_list_connections(State(state): State<AppState>, headers: HeaderMap) -> Answer {
-    let user = header_username(&headers);
-    let snap = state.snapshot();
-    let items: Vec<Value> = snap
-        .shared_grants
-        .iter()
-        .filter(|g| g.username.eq_ignore_ascii_case(&user))
-        .filter_map(|g| {
-            let c = snap.connections.iter().find(|c| c.id == g.connection_id)?;
-            Some(json!({
-                "id": g.id,
-                "name": format!("{} · {}", g.database, c.name),
-                "engine": c.engine,
-                "host": "shared",
-                "port": c.port,
-                "username": g.access,
-                "hasPassword": false,
-                "database": g.database,
-                "filePath": "",
-                "sslMode": "prefer",
-                "sslCa": "",
-                "hasSslCert": false,
-                "hasSslKey": false,
-                "ssh": { "enabled": false, "host": "", "port": 22, "username": "", "auth": "password", "hasPassword": false, "hasPrivateKey": false, "hasPassphrase": false, "hostKey": "" },
-                "kind": c.kind,
-                "readOnly": c.read_only || g.access != "write",
-                "folder": "Shared with me",
-                "local": false,
-                "createdAt": g.created_at,
-            }))
-        })
-        .collect();
-    Ok(Json(json!({ "items": items })).into_response())
-}
-
-async fn shared_list_databases(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(gid): Path<String>,
-) -> Answer {
-    let (grant, _) = resolve_shared(&state, &headers, &gid)?;
-    Ok(Json(json!({
-        "items": [{ "name": grant.database, "sizeBytes": null, "protected": false }]
-    }))
-    .into_response())
-}
-
-async fn shared_list_tables(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(gid): Path<String>,
-) -> Answer {
-    let (grant, conn) = resolve_shared(&state, &headers, &gid)?;
-    let items = engine::list_tables(&state.data_dir, &conn, &grant.database)
-        .await
-        .map_err(|e| bad("tables_failed", e))?;
-    Ok(Json(json!({ "items": items })).into_response())
-}
-
-async fn shared_get_structure(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(gid): Path<String>,
-    Query(q): Query<TableQuery>,
-) -> Answer {
-    let (grant, conn) = resolve_shared(&state, &headers, &gid)?;
-    let st = engine::table_structure(&state.data_dir, &conn, &grant.database, &q.schema, &q.table)
-        .await
-        .map_err(|e| bad("structure_failed", e))?;
-    Ok(Json(st).into_response())
-}
-
-async fn shared_get_ddl(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(gid): Path<String>,
-    Query(q): Query<TableQuery>,
-) -> Answer {
-    let (grant, conn) = resolve_shared(&state, &headers, &gid)?;
-    let ddl = engine::table_ddl(&state.data_dir, &conn, &grant.database, &q.schema, &q.table)
-        .await
-        .map_err(|e| bad("ddl_failed", e))?;
-    Ok(Json(json!({ "ddl": ddl })).into_response())
-}
-
-async fn shared_get_rows(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(gid): Path<String>,
-    Query(p): Query<RowsParams>,
-) -> Answer {
-    let (grant, conn) = resolve_shared(&state, &headers, &gid)?;
-    let filters: Vec<ColumnFilter> = match p.filters.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(raw) => serde_json::from_str(raw)
-            .map_err(|e| bad("bad_filters", format!("Invalid filters: {e}")))?,
-        None => Vec::new(),
-    };
-    let page = engine::table_rows(
-        &state.data_dir,
-        &conn,
-        RowsQuery {
-            database: grant.database,
-            schema: p.schema,
-            table: p.table,
-            limit: p.limit,
-            offset: p.offset,
-            order_by: p.order_by,
-            order_dir: p.order_dir,
-            search: p.search,
-            filters,
-        },
-    )
-    .await
-    .map_err(|e| bad("rows_failed", e))?;
-    Ok(Json(page).into_response())
-}
-
-async fn shared_insert_row(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(gid): Path<String>,
-    Json(input): Json<InsertRowInput>,
-) -> Answer {
-    let (grant, conn) = resolve_shared(&state, &headers, &gid)?;
-    writable(&conn)?;
-    engine::insert_row(
-        &state.data_dir,
-        &conn,
-        &grant.database,
-        &input.schema,
-        &input.table,
-        &input.values,
-    )
-    .await
-    .map_err(|e| bad("insert_failed", e))?;
-    Ok(Json(json!({ "ok": true })).into_response())
-}
-
-async fn shared_update_row(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(gid): Path<String>,
-    Json(input): Json<UpdateRowInput>,
-) -> Answer {
-    let (grant, conn) = resolve_shared(&state, &headers, &gid)?;
-    writable(&conn)?;
-    let affected = engine::update_row(
-        &state.data_dir,
-        &conn,
-        &grant.database,
-        &input.schema,
-        &input.table,
-        &input.pk,
-        &input.values,
-    )
-    .await
-    .map_err(|e| bad("update_failed", e))?;
-    Ok(Json(json!({ "ok": true, "rowsAffected": affected })).into_response())
-}
-
-async fn shared_delete_row(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(gid): Path<String>,
-    Json(input): Json<DeleteRowInput>,
-) -> Answer {
-    let (grant, conn) = resolve_shared(&state, &headers, &gid)?;
-    writable(&conn)?;
-    let affected = engine::delete_row(
-        &state.data_dir,
-        &conn,
-        &grant.database,
-        &input.schema,
-        &input.table,
-        &input.pk,
-    )
-    .await
-    .map_err(|e| bad("delete_failed", e))?;
-    Ok(Json(json!({ "ok": true, "rowsAffected": affected })).into_response())
-}
-
-async fn shared_delete_rows_batch(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(gid): Path<String>,
-    Json(input): Json<DeleteRowsBatchInput>,
-) -> Answer {
-    let (grant, conn) = resolve_shared(&state, &headers, &gid)?;
-    writable(&conn)?;
-    let affected = engine::delete_rows_batch(
-        &state.data_dir,
-        &conn,
-        &grant.database,
-        &input.schema,
-        &input.table,
-        &input.pks,
-    )
-    .await
-    .map_err(|e| bad("delete_failed", e))?;
-    Ok(Json(json!({ "ok": true, "rowsAffected": affected })).into_response())
-}
-
-async fn shared_run_query(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(gid): Path<String>,
-    Json(input): Json<QueryInput>,
-) -> Answer {
-    let (grant, conn) = resolve_shared(&state, &headers, &gid)?;
-    if conn.read_only && may_write(&input.sql) {
-        return Err(refuse(
-            StatusCode::FORBIDDEN,
-            "read_only",
-            "This shared database is read-only",
-        ));
-    }
-    let out = sql::run_script(&conn, &grant.database, &input.sql)
-        .await
-        .map_err(|e| bad("query_failed", e))?;
-    Ok(Json(out).into_response())
-}
-
-async fn shared_explain(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(gid): Path<String>,
-    Json(input): Json<QueryInput>,
-) -> Answer {
-    let (grant, conn) = resolve_shared(&state, &headers, &gid)?;
-    let plan = sql::explain(&conn, &grant.database, &input.sql)
-        .await
-        .map_err(|e| bad("explain_failed", e))?;
-    Ok(Json(json!({ "plan": plan })).into_response())
-}
-
-async fn shared_schema_map(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(gid): Path<String>,
-    Query(q): Query<DbQuery>,
-) -> Answer {
-    let (grant, conn) = resolve_shared(&state, &headers, &gid)?;
-    let map = meta::schema_map(&conn, &grant.database, &q.schema)
-        .await
-        .map_err(|e| bad("schema_map_failed", e))?;
-    Ok(Json(map).into_response())
-}
-
-async fn shared_export_table(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(gid): Path<String>,
-    Query(q): Query<ExportParams>,
-) -> Answer {
-    let (grant, conn) = resolve_shared(&state, &headers, &gid)?;
-    let (body, content_type) = engine::export_table(
-        &state.data_dir,
-        &conn,
-        &grant.database,
-        &q.schema,
-        &q.table,
-        &q.format,
-    )
-    .await
-    .map_err(|e| bad("export_failed", e))?;
-    let ext = match q.format.as_str() {
-        "json" => "json",
-        "sql" => "sql",
-        _ => "csv",
-    };
-    let file_name = format!(
-        "{}.{ext}",
-        q.table
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .collect::<String>()
-    );
-    Ok((
-        [
-            (header::CONTENT_TYPE, content_type.to_string()),
-            (
-                header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{file_name}\""),
-            ),
-        ],
-        body,
-    )
-        .into_response())
 }
 
 #[cfg(test)]

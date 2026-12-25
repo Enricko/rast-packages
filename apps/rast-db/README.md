@@ -11,7 +11,9 @@ The window has two parts:
   serve <socket>` for the account alone, in its own container with its home
   folder (RAST 0.14.2 and later, `/api/dbstudio/mine`). Its connections are
   kept in `~/.local/share/rast-db`; its MySQL from App Center is connected by
-  itself; SQLite files and saved backups live in its home folder.
+  itself, and App Center's PostgreSQL starts with a click as a server of the
+  account's own (`src/my_postgres.rs`, `~/.local/share/rast-postgres`); SQLite
+  files and saved backups live in its home folder.
 - **This server**, for administrators: the package's app server
   (`/api/db`), with the server's own MySQL and PostgreSQL.
 

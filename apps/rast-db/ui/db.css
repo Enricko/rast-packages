@@ -408,6 +408,8 @@
 .rdb-page { padding: 18px 20px 24px; }
 .rdb-home-head, .rdb-page-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .rdb-home-head h2 { margin: 0 0 2px; font-size: 18px; font-weight: 650; letter-spacing: -0.01em; }
+/* Wide enough to be read: in a split pane the buttons take the next line. */
+.rdb-page-head > .rdb-grow { flex-basis: 220px; }
 .rdb-page-head h2 { display: flex; align-items: center; gap: 8px; margin: 0 0 2px; font-size: 16px; font-weight: 650; }
 .rdb-home-head p { margin: 0; font-size: var(--font-size-sm); }
 .rdb-section { display: flex; flex-direction: column; gap: 8px; }
@@ -1356,6 +1358,10 @@ input.rdb-search { width: 220px; }
   gap: 6px;
   flex-wrap: wrap;
 }
+/* RAST's fields fill their line; here several share one. */
+.rdb-toolbar > select.input { width: auto; }
+.rdb-qb-row > select.input,
+.rdb-diff-side > select.input { width: auto; max-width: 260px; }
 .rdb-qb-stack { display: flex; flex-direction: column; gap: 6px; }
 .rdb-qb-kw {
   min-width: 58px;
@@ -1577,6 +1583,7 @@ input.rdb-search { width: 220px; }
   background: var(--surface-inset, var(--surface));
   overflow: hidden;
 }
+.rdb-diff-sql-panel > .rdb-toolbar { padding: 8px 12px 0; }
 .rdb-diff-sql { flex: 1 1 0; padding: 10px 12px; min-height: 0; }
 
 /* --- Web Apps integration tab */
