@@ -202,6 +202,10 @@ export interface MapColumn {
   dataType: string;
   nullable: boolean;
   primaryKey: boolean;
+  /** All of it as its database writes it after the name (asked for with `definitions`). */
+  definition?: string;
+  /** PostgreSQL's and SQLite's default by itself (asked for with `definitions`). */
+  defaultValue?: string;
 }
 
 export interface MapTable {
@@ -209,6 +213,8 @@ export interface MapTable {
   name: string;
   kind: string;
   columns: MapColumn[];
+  /** The statements that make it, without its foreign keys except in SQLite (asked for with `definitions`). */
+  create?: string;
 }
 
 export interface Suggestion {

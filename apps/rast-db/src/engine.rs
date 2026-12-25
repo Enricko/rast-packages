@@ -346,7 +346,8 @@ pub async fn list_tables(
             let rows = sqlx::query(
                 "SELECT n.nspname AS schema_name, c.relname AS table_name, \
                  CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'view' ELSE 'table' END AS kind, \
-                 GREATEST(c.reltuples::bigint, 0) AS row_est, \
+                 GREATEST(CASE WHEN c.reltuples > 0 THEN c.reltuples::bigint \
+                               ELSE pg_stat_get_live_tuples(c.oid) END, 0) AS row_est, \
                  pg_total_relation_size(c.oid)::bigint AS sz \
                  FROM pg_class c \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \

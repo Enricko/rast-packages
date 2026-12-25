@@ -18,7 +18,7 @@ import type { AppContext, AppInstance } from "../../core/app";
 import { h } from "../../core/dom";
 import { formatBytes, formatCount, formatDateTime } from "../../core/format";
 import { confirmDialog, contextMenu, modal, promptDialog, type ContextMenuItem } from "../../core/ui";
-import { API, dbApi, MINE, SHARED, type ColumnFilter, type Connection, type DatabaseInfo, type DbApi, type HistoryEntry, type MyPostgresStatus, type NewColumn, type SharedDbGrant, type TableInfo, type TableStructure } from "./api";
+import { API, dbApi, MINE, type ColumnFilter, type Connection, type DatabaseInfo, type DbApi, type HistoryEntry, type MyPostgresStatus, type NewColumn, type TableInfo, type TableStructure } from "./api";
 import { backupsView } from "./backups-view";
 import { chevron, downloadUrl, ENGINES, engineBadge, errorText, field, icon as iconEl, input, kindDot } from "./common";
 import { connectionDialog } from "./connection-form";
@@ -36,10 +36,10 @@ import { usersView } from "./users-view";
 import { loadSavedQueries, persistSavedQueries, type SavedQuery } from "./workbench-utils";
 import type { DbDeepLink } from "./web-app-tab";
 
-type PlaceId = "mine" | "shared" | "server";
+type PlaceId = "mine" | "server";
 type TabKind = "sql" | "builder" | "table" | "erd" | "server" | "database" | "users" | "sessions" | "diff" | "backups" | "history";
 
-const PLACE_LABEL: Record<PlaceId, string> = { mine: "My databases", shared: "Shared with me", server: "This server" };
+const PLACE_LABEL: Record<PlaceId, string> = { mine: "My databases", server: "This server" };
 
 /** What a tab is about: kept with the window. */
 interface TabSpec {
@@ -116,7 +116,7 @@ export function mountDb(ctx: AppContext): AppInstance {
   const places = new Map<PlaceId, Place>();
   const makePlace = (id: PlaceId): Place => ({
     id,
-    api: dbApi(ctx.api, id === "mine" ? MINE : id === "shared" ? SHARED : API),
+    api: dbApi(ctx.api, id === "mine" ? MINE : API),
     connections: [],
     dbs: new Map(),
     tables: new Map(),
@@ -125,7 +125,6 @@ export function mountDb(ctx: AppContext): AppInstance {
     message: "",
   });
   places.set("mine", makePlace("mine"));
-  places.set("shared", makePlace("shared"));
   let admin = false;
   let current: PlaceId = "mine";
   let myMysql: MyMysql | null = null;
@@ -490,10 +489,8 @@ export function mountDb(ctx: AppContext): AppInstance {
 
   // --- Parts
   function renderPlaces(): void {
-    const hasShared = (places.get("shared")?.connections.length ?? 0) > 0;
     const ids: PlaceId[] = [
       "mine",
-      ...(hasShared ? (["shared"] as PlaceId[]) : []),
       ...(admin ? (["server"] as PlaceId[]) : []),
     ];
     placeSwitch.hidden = ids.length < 2;
@@ -533,6 +530,8 @@ export function mountDb(ctx: AppContext): AppInstance {
       return;
     }
     for (const id of [...place.dbs.keys()]) if (!conn(p, id)) place.dbs.delete(id);
+    // A comparison lists them all.
+    for (const t of tabs.filter((x) => x.place === p && x.kind === "diff")) void t.refresh?.();
     renderTree();
     renderTabs();
     if (!active) showHome();
@@ -681,99 +680,6 @@ export function mountDb(ctx: AppContext): AppInstance {
     }
   }
 
-  function openShareDialog(c: Connection, db: string): void {
-    const userInput = input({ placeholder: "RAST username (e.g. alice)" });
-    const accessPick = h(
-      "select",
-      { class: "input" },
-      h("option", { value: "read" }, "Read-only (browse & SELECT)"),
-      h("option", { value: "write" }, "Read & Write (edit rows & run writes)"),
-    );
-    const listEl = h("div", { class: "rdb-rows" }, h("div", { class: "rdb-muted" }, "Loading grants…"));
-    const statusEl = h("div", { class: "rdb-test-status" });
-
-    const loadGrants = async (): Promise<void> => {
-      try {
-        const all: SharedDbGrant[] = await at("server").api.shares();
-        const mine = all.filter((g) => g.connectionId === c.id && g.database === db);
-        if (mine.length === 0) {
-          listEl.replaceChildren(h("div", { class: "rdb-muted" }, "Not shared with any account yet."));
-          return;
-        }
-        listEl.replaceChildren(
-          ...mine.map((g) =>
-            row({
-              icon: "user",
-              name: g.username,
-              detail: `${g.access === "write" ? "Read & Write" : "Read-only"} · shared by ${g.grantedBy || "admin"}`,
-              end: h(
-                "button",
-                {
-                  class: "btn btn-sm btn-ghost rdb-bad",
-                  type: "button",
-                  onClick: async () => {
-                    try {
-                      await at("server").api.deleteShare(g.id);
-                      ctx.toast.success(`Revoked ${g.username}'s access to ${db}`);
-                      void loadGrants();
-                    } catch (err) {
-                      ctx.toast.error(errorText(err));
-                    }
-                  },
-                },
-                "Revoke",
-              ),
-            }),
-          ),
-        );
-      } catch (err) {
-        listEl.replaceChildren(h("pre", { class: "rdb-error-box" }, errorText(err)));
-      }
-    };
-
-    modal({
-      title: `Share ${db} (${c.name})`,
-      within: ctx.root,
-      body: h(
-        "div",
-        { class: "rdb-form" },
-        h("p", { class: "rdb-muted" }, "Grant a non-admin RAST account isolated access to this database under their “Shared with me” tab."),
-        h("div", { class: "rdb-form-grid" }, field("RAST username", userInput), field("Access", accessPick)),
-        statusEl,
-        h("h4", {}, "Current access"),
-        listEl,
-      ),
-      actions: [
-        { label: "Close", variant: "ghost", onClick: (close) => close() },
-        {
-          label: "Grant access",
-          variant: "primary",
-          keepOpen: true,
-          onClick: async () => {
-            const u = userInput.value.trim();
-            if (!u) {
-              statusEl.className = "rdb-test-status bad";
-              statusEl.textContent = "Enter a RAST username";
-              return;
-            }
-            try {
-              await at("server").api.createShare(c.id, db, u, accessPick.value as "read" | "write");
-              userInput.value = "";
-              statusEl.className = "rdb-test-status";
-              statusEl.textContent = `Shared ${db} with ${u}`;
-              void loadGrants();
-              void bootShared();
-            } catch (err) {
-              statusEl.className = "rdb-test-status bad";
-              statusEl.textContent = errorText(err);
-            }
-          },
-        },
-      ],
-    });
-    void loadGrants();
-  }
-
   // --- Live changes
   let mineEvents: EventSource | null = null;
   let mineRetry = 0;
@@ -834,7 +740,7 @@ export function mountDb(ctx: AppContext): AppInstance {
         if (kind === "connections") await loadConnections(p);
         else if (kind === "databases") {
           if (place.dbs.has(id)) await loadDatabases(p, id);
-          for (const t of tabs.filter((x) => mine(x) && x.kind === "server" && x.connId === id)) void t.refresh?.();
+          for (const t of tabs.filter((x) => mine(x) && ((x.kind === "server" && x.connId === id) || x.kind === "diff"))) void t.refresh?.();
         } else if (kind === "tables") {
           forgetMaps(`${id}:${db}`);
           const prefix = `${id}\u0000${db}\u0000`;
@@ -1249,7 +1155,7 @@ export function mountDb(ctx: AppContext): AppInstance {
       ...(sql ? [{ label: "Users", icon: "users", onClick: () => openTab({ place: p, kind: "users", connId: c.id }) }] : []),
       ...(sql ? [{ label: "Active sessions", icon: "activity", onClick: () => openTab({ place: p, kind: "sessions", connId: c.id }) }] : []),
       ...(p === "mine" && c.id === "my-postgres" ? [{ label: "Stop My PostgreSQL", icon: "stop", onClick: () => void stopMyPostgres() }] : []),
-      ...(p === "shared" ? [] : [{ label: "Back up", icon: "backup", onClick: () => backUpFrom(p, c.id, c.engine === "sqlite" ? "main" : c.database) }]),
+      { label: "Back up", icon: "backup", onClick: () => backUpFrom(p, c.id, c.engine === "sqlite" ? "main" : c.database) },
       "separator",
       ...(sql ? [{ label: "New database…", icon: "plus", disabled: c.readOnly, onClick: () => void newDatabase(p, c) }] : []),
       { label: "Refresh", icon: "refresh", onClick: () => void refreshConnection(p, c.id) },
@@ -1268,7 +1174,6 @@ export function mountDb(ctx: AppContext): AppInstance {
       { label: "Visual Query Builder", icon: "filter", onClick: () => newQueryBuilder(p, c.id, db) },
       { label: "ER diagram", icon: "network", onClick: () => openTab({ place: p, kind: "erd", connId: c.id, database: db }) },
       { label: "Compare schema (Diff)…", icon: "properties", onClick: () => openSchemaDiff(p, c.id, db) },
-      ...(p === "server" && admin ? [{ label: "Share with account…", icon: "share", onClick: () => openShareDialog(c, db) }] : []),
       { label: "New table…", icon: "plus", disabled: c.readOnly, onClick: () => newTable(p, c, db) },
       { label: "Import CSV / JSON / SQL…", icon: "upload", disabled: c.readOnly, onClick: () => void importInto(p, c, db, defaultSchema(c), "") },
       { label: "Back up", icon: "backup", onClick: () => backUpFrom(p, c.id, db) },
@@ -2238,7 +2143,7 @@ export function mountDb(ctx: AppContext): AppInstance {
     const place = here();
     const sections: HTMLElement[] = [];
     const head = h("div", { class: "rdb-home-head" },
-      h("div", { class: "rdb-grow" }, h("h2", {}, PLACE_LABEL[p]), h("p", { class: "rdb-muted" }, p === "server" ? "This server's databases, and other servers RAST reaches." : p === "shared" ? "Server databases an administrator shared with your account." : admin ? "Yours alone: your MySQL, PostgreSQL, SQLite files in your home folder, and servers you connect to." : "Yours alone: your MySQL, PostgreSQL, and SQLite files in your home folder.")),
+      h("div", { class: "rdb-grow" }, h("h2", {}, PLACE_LABEL[p]), h("p", { class: "rdb-muted" }, p === "server" ? "This server's databases, and other servers RAST reaches." : admin ? "Yours alone: your MySQL, PostgreSQL, SQLite files in your home folder, and servers you connect to." : "Yours alone: your MySQL, PostgreSQL, and SQLite files in your home folder.")),
       h("button", { class: "btn btn-primary", type: "button", disabled: place.status !== "ready", onClick: () => newConnection(p) }, iconEl("plus"), "New connection"),
     );
 
@@ -2740,7 +2645,7 @@ export function mountDb(ctx: AppContext): AppInstance {
     for (const spec of state.tabs.slice(0, 30)) {
       if (!spec || typeof spec !== "object" || typeof spec.kind !== "string") continue;
       // Tabs saved by 0.3.0 were this server's.
-      const place: PlaceId = spec.place === "mine" || spec.place === "shared" || spec.place === "server" ? spec.place : "server";
+      const place: PlaceId = spec.place === "mine" || spec.place === "server" ? spec.place : "server";
       if (!places.has(place)) continue;
       if (spec.kind !== "backups" && spec.kind !== "history" && spec.kind !== "diff" && !conn(place, spec.connId)) continue;
       const t: Tab = { ...spec, place, key: `t${++tabSeq}`, el: null, refresh: null, editor: null, tableView: null, backUp: null, destroy: null };
@@ -2819,23 +2724,6 @@ export function mountDb(ctx: AppContext): AppInstance {
     await localServers("mine", true);
   }
 
-  async function bootShared(): Promise<void> {
-    const shared = at("shared");
-    try {
-      shared.connections = await shared.api.connections();
-      shared.status = "ready";
-      renderPlaces();
-      if (current === "shared") {
-        renderTree();
-        if (!active) showHome();
-      }
-    } catch {
-      shared.connections = [];
-      shared.status = "ready";
-      renderPlaces();
-    }
-  }
-
   async function bootServer(): Promise<void> {
     const server = at("server");
     checkServerVersion("server");
@@ -2872,7 +2760,6 @@ export function mountDb(ctx: AppContext): AppInstance {
 
     // Boot parts in parallel; do not block "This server" on "My databases" container startup.
     const mine = bootMine();
-    void bootShared();
     const wantServerFirst = admin && (current === "server" || (saved?.tabs ?? []).some((t) => t?.place !== "mine"));
     if (admin) await bootServer();
     if (disposed) return;

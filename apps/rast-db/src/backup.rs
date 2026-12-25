@@ -244,14 +244,21 @@ fn version_of(path: &Path) -> Option<(u32, String)> {
     Some((major, text))
 }
 
-/// App Center's runtimes: next to the folder of its commands, which RAST
-/// names to the programs it starts for one account, else where RAST keeps
-/// them.
+/// App Center's runtimes: next to the folder of its commands. RAST names
+/// that folder to some programs, and puts it first in the PATH of those it
+/// runs in an account's container.
 fn runtimes_dir() -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::var_os("RAST_PACKAGES_BIN")
         .map(PathBuf::from)
-        .and_then(|bin| bin.parent().map(|parent| parent.join("runtimes")))
+        .into_iter()
+        .chain(std::env::split_paths(&path))
+        .find_map(|bin| runtimes_beside(&bin))
         .unwrap_or_else(|| PathBuf::from("/var/lib/rast/packages/runtimes"))
+}
+
+fn runtimes_beside(bin: &Path) -> Option<PathBuf> {
+    Some(bin.parent()?.join("runtimes")).filter(|dir| dir.is_dir())
 }
 
 /// Folders where PostgreSQL's client programs live, newest first: App
@@ -528,7 +535,7 @@ async fn mysql_defaults(
     scratch.write("my.cnf", &(lines.join("\n") + "\n"))
 }
 
-async fn pg_server_major(conn: &Connection, database: &str) -> Result<u32, String> {
+pub async fn pg_server_major(conn: &Connection, database: &str) -> Result<u32, String> {
     let pool = pg_pool(conn, Some(database)).await?;
     let num: String = sqlx::query_scalar("SHOW server_version_num")
         .fetch_one(&pool)
@@ -1143,6 +1150,20 @@ mod tests {
             mysql_first(&conn, "shop", false, charset, collation),
             "SET SESSION sql_log_bin=0;\n"
         );
+    }
+
+    #[test]
+    fn app_centers_runtimes_are_beside_its_commands() {
+        let root = std::env::temp_dir().join(format!("rast-db-bin-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("packages/bin")).unwrap();
+        assert_eq!(runtimes_beside(&root.join("packages/bin")), None);
+        fs::create_dir_all(root.join("packages/runtimes")).unwrap();
+        assert_eq!(
+            runtimes_beside(&root.join("packages/bin")),
+            Some(root.join("packages/runtimes"))
+        );
+        assert_eq!(runtimes_beside(Path::new("/")), None);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

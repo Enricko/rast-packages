@@ -28,9 +28,11 @@
   minimap, persisted dragged table positions, node right-click actions (Open,
   Open in Split Pane, Build Query), and Theme SVG / Light SVG / 2× HiDPI PNG
   export.
-- **Schema Diff & Migration Generator**: compare any two databases/schemas
-  side-by-side across connections and generate dialect-correct migration SQL
-  (with optional `DROP` toggle, Copy, `.sql` download, and Open on target).
+- **Schema Diff & Migration Generator**: compare two databases of one kind
+  side-by-side, also across connections, and get the SQL that brings one to
+  the other: tables with their indexes, columns whole (type, `NOT NULL`,
+  default, `AUTO_INCREMENT`, `serial`), and foreign keys with their rules,
+  with an optional `DROP` toggle, Copy, `.sql` download, and Open on target.
 - **Live Sessions & Query Monitor**: real-time `pg_stat_activity` / MySQL
   `PROCESSLIST` view with auto-refresh, SQL inspector modal, and 1-click
   Cancel / Terminate actions.
@@ -54,14 +56,14 @@
   computer that is stopped is named at once, not after eight seconds.
 - Restores into the account's own MySQL leave the binary log out, and a dump
   of another engine is recognised when it is added.
-- **Per-Account PostgreSQL & Admin-Shared Server Databases**: 1-click private
-  per-account PostgreSQL (Unix socket in the user's home folder when
-  `postgresql` is installed from App Center), plus admin **Share with
-  account…** grants (`read` / `write`) surfaced under **Shared with me**
-  (`/api/db/shared/*`).
-- **Web Apps integration hook & bottom status bar**: exports `webAppTabs`
-  (`database` → `DB Studio`) with deep-link support, and shows active context
-  plus live UI/server version status (`GET /version`) in a compact bottom bar.
+- **My PostgreSQL**: with PostgreSQL installed from App Center, every account
+  can start a server of its own with one click. Its databases stay in the home
+  folder, it listens on a socket in there only, and it runs while RAST DB
+  Studio is open: it is shut down properly before RAST ends the program, and
+  databases made with PostgreSQL 18 keep running on 18 after 19 became the
+  server's default.
+- A bar at the bottom shows the connection in use, the versions of the window
+  and the server, and a new version in App Center.
 
 ## 0.4.0
 

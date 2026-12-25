@@ -12,6 +12,8 @@ export interface ForeignKey {
   refSchema: string;
   refTable: string;
   refColumns: string[];
+  onDelete?: string;
+  onUpdate?: string;
 }
 
 export interface ErdNode {

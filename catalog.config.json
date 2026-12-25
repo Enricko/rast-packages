@@ -909,7 +909,7 @@
     },
     "rast-db": {
       "name": "RAST DB Studio",
-      "description": "A database studio for PostgreSQL, MySQL, MariaDB and SQLite: each account's own databases (its MySQL and SQLite files in its home folder) and, for administrators, this server's and other servers'; jump to any table with Ctrl+K, a connection tree, SQL editors with completion and query plans, table data to edit, ER diagrams, users and their rights, backups and restores, and CSV import. Built by this repository's rast-db workflow (apps/rast-db).",
+      "description": "A database studio for PostgreSQL, MySQL, MariaDB and SQLite. Each account has databases of its own (MySQL, PostgreSQL and SQLite files in its home folder); administrators also reach this server's and other servers'. Jump to any table with Ctrl+K, edit rows, build queries by clicking, run SQL with completion and plans, draw and compare schemas, import CSV, JSON and SQL, watch sessions, back up and restore. Built by this repository's rast-db workflow (apps/rast-db).",
       "homepage": "https://github.com/Enricko/rast-packages/tree/main/apps/rast-db",
       "license": "AGPL-3.0-or-later",
       "icon": "icons/rast-db.svg",

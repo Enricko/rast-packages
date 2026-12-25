@@ -12,11 +12,13 @@
 mod admin;
 mod api;
 mod backup;
+mod definitions;
 mod engine;
 mod host;
 mod import;
 mod meta;
 mod model;
+mod my_postgres;
 mod pool;
 mod restore;
 mod sql;
@@ -141,6 +143,7 @@ async fn serve_account(socket: PathBuf) -> Result<(), String> {
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("cannot protect {}: {e}", socket.display()))?;
 
+    let own_home = home.clone();
     let host_client = host::HostClient::for_account(home, name);
     let state = api::AppState::new(data.clone(), String::new(), host_client);
     let keys = state.clone();
@@ -154,8 +157,14 @@ async fn serve_account(socket: PathBuf) -> Result<(), String> {
         env!("CARGO_PKG_VERSION"),
         socket.display()
     );
+    // RAST gives the container five seconds. An open window's live events
+    // hold the server for longer, so PostgreSQL goes first.
+    let last = async move {
+        shutdown_signal().await;
+        my_postgres::stop(&own_home, std::time::Duration::from_secs(4)).await;
+    };
     axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(last)
         .await
         .map_err(|e| format!("server error: {e}"))?;
     let _ = fs::remove_file(&socket);

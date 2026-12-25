@@ -7,10 +7,11 @@ import type { ForeignKey } from "./erd";
 import type { MapColumn, MapTable } from "./sqltext";
 import { quoteIdent, tableRef } from "./table-sql";
 
-export interface ColumnTypeDiff {
+export interface ColumnDiff {
   name: string;
-  fromType: string;
-  toType: string;
+  /** What it is in the target, and what it becomes: the source's. */
+  from: MapColumn;
+  to: MapColumn;
 }
 
 export interface TableSchemaDiff {
@@ -21,7 +22,7 @@ export interface TableSchemaDiff {
   target?: MapTable;
   addedColumns: MapColumn[];
   removedColumns: MapColumn[];
-  changedColumns: ColumnTypeDiff[];
+  changedColumns: ColumnDiff[];
   addedFks: ForeignKey[];
   removedFks: ForeignKey[];
 }
@@ -43,8 +44,25 @@ function normType(t: string): string {
   return t.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
+/** The column whole when the server told, else its type. */
+export function columnText(c: MapColumn): string {
+  return c.definition ?? c.dataType;
+}
+
+function sameColumn(a: MapColumn, b: MapColumn): boolean {
+  // Defaults have capitals that count.
+  if (a.definition !== undefined && b.definition !== undefined) return a.definition === b.definition;
+  return normType(a.dataType) === normType(b.dataType);
+}
+
+/** ` ON DELETE CASCADE`, or nothing for what goes without saying. */
+export function fkRules(fk: ForeignKey): string {
+  const rule = (word: string, action = ""): string => (action && action !== "NO ACTION" ? ` ON ${word} ${action}` : "");
+  return `${rule("DELETE", fk.onDelete)}${rule("UPDATE", fk.onUpdate)}`;
+}
+
 function fkSig(fk: ForeignKey): string {
-  return `${fk.columns.join(",")}=>${fk.refTable}(${fk.refColumns.join(",")})`;
+  return `${fk.columns.join(",")}=>${fk.refTable}(${fk.refColumns.join(",")})${fkRules(fk)}`;
 }
 
 /**
@@ -122,12 +140,10 @@ export function diffSchemas(
 
     const addedColumns = s.columns.filter((c) => !tCols.has(c.name));
     const removedColumns = t.columns.filter((c) => !sCols.has(c.name));
-    const changedColumns: ColumnTypeDiff[] = [];
+    const changedColumns: ColumnDiff[] = [];
     for (const sc of s.columns) {
       const tc = tCols.get(sc.name);
-      if (tc && normType(sc.dataType) !== normType(tc.dataType)) {
-        changedColumns.push({ name: sc.name, fromType: tc.dataType, toType: sc.dataType });
-      }
+      if (tc && !sameColumn(sc, tc)) changedColumns.push({ name: sc.name, from: tc, to: sc });
     }
 
     const sFks = srcFksByTable.get(name) ?? [];
@@ -166,6 +182,34 @@ export function diffSchemas(
   return { tables: diffs, addedCount, changedCount, removedCount, identicalCount };
 }
 
+/** How PostgreSQL fills a column by itself: from a sequence of its own, as an identity, or computed. */
+function filledBy(c: MapColumn): string {
+  const text = columnText(c);
+  if (/^(small|big)?serial\b/.test(text)) return "serial";
+  return / GENERATED .*$/.exec(text)?.[0].replace(/ NOT NULL$/, "") ?? "";
+}
+
+/** PostgreSQL changes a column's type, default and NOT NULL one by one. */
+function postgresColumn(tbl: string, { name, from, to }: ColumnDiff): string[] {
+  const alter = `ALTER TABLE ${tbl} ALTER COLUMN ${quoteIdent("postgres", name)}`;
+  if (filledBy(from) !== filledBy(to)) {
+    return [`-- ${name} is "${columnText(from)}" and becomes "${columnText(to)}": change how it is filled by hand.`];
+  }
+  const out: string[] = [];
+  const retyped = normType(from.dataType) !== normType(to.dataType);
+  const before = from.defaultValue ?? "";
+  const after = to.defaultValue ?? "";
+  // The old default may not fit the new type.
+  if (before && (retyped || !after)) out.push(`${alter} DROP DEFAULT;`);
+  if (retyped) out.push(`${alter} TYPE ${to.dataType} USING ${quoteIdent("postgres", name)}::${to.dataType};`);
+  if (after && (retyped || before !== after)) out.push(`${alter} SET DEFAULT ${after};`);
+  if (from.definition !== undefined && to.definition !== undefined && from.nullable !== to.nullable) {
+    out.push(`${alter} ${to.nullable ? "DROP" : "SET"} NOT NULL;`);
+  }
+  if (out.length === 0) out.push(`-- ${name} is "${columnText(from)}" and becomes "${columnText(to)}": change it by hand.`);
+  return out;
+}
+
 /** Generate runnable migration SQL targeting `engine`. */
 export function generateMigrationSql(
   diff: SchemaDiffResult,
@@ -179,10 +223,14 @@ export function generateMigrationSql(
     const schema = options.targetSchema ?? d.schema;
     const tbl = tableRef(engine, schema, d.table);
 
+    if (d.kind === "added" && d.source?.create) {
+      stmts.push(d.source.create);
+      continue;
+    }
     if (d.kind === "added" && d.source) {
       const pks = d.source.columns.filter((c) => c.primaryKey).map((c) => quoteIdent(engine, c.name));
       const defs = d.source.columns.map(
-        (c) => `  ${quoteIdent(engine, c.name)} ${c.dataType || (engine === "sqlite" ? "TEXT" : "VARCHAR(255)")}`,
+        (c) => `  ${quoteIdent(engine, c.name)} ${columnText(c) || (engine === "sqlite" ? "TEXT" : "VARCHAR(255)")}`,
       );
       if (pks.length > 0) defs.push(`  PRIMARY KEY (${pks.join(", ")})`);
       stmts.push(`CREATE TABLE ${tbl} (\n${defs.join(",\n")}\n);`);
@@ -199,27 +247,31 @@ export function generateMigrationSql(
     }
 
     for (const col of d.addedColumns) {
-      stmts.push(`ALTER TABLE ${tbl} ADD COLUMN ${quoteIdent(engine, col.name)} ${col.dataType || "TEXT"};`);
+      stmts.push(`ALTER TABLE ${tbl} ADD COLUMN ${quoteIdent(engine, col.name)} ${columnText(col) || "TEXT"};`);
     }
 
     for (const col of d.changedColumns) {
       if (engine === "postgres") {
-        stmts.push(`ALTER TABLE ${tbl} ALTER COLUMN ${quoteIdent(engine, col.name)} TYPE ${col.toType};`);
+        stmts.push(...postgresColumn(tbl, col));
       } else if (engine === "mysql") {
-        stmts.push(`ALTER TABLE ${tbl} MODIFY COLUMN ${quoteIdent(engine, col.name)} ${col.toType};`);
+        // MODIFY takes away what it leaves out: NOT NULL, the default, AUTO_INCREMENT.
+        stmts.push(`ALTER TABLE ${tbl} MODIFY COLUMN ${quoteIdent(engine, col.name)} ${columnText(col.to)};`);
       } else {
-        stmts.push(`-- SQLite: recreate table ${d.table} to change column ${col.name} from ${col.fromType} to ${col.toType}`);
+        stmts.push(`-- SQLite: recreate table ${d.table} to change column ${col.name} from ${columnText(col.from)} to ${columnText(col.to)}`);
       }
     }
 
-    if (includeDrops) {
-      for (const fk of d.removedFks) {
-        if (engine === "postgres") {
-          stmts.push(`ALTER TABLE ${tbl} DROP CONSTRAINT ${quoteIdent(engine, fk.name)};`);
-        } else if (engine === "mysql") {
-          stmts.push(`ALTER TABLE ${tbl} DROP FOREIGN KEY ${quoteIdent(engine, fk.name)};`);
-        }
+    // One that comes back under its name with other rules has to go first.
+    const back = new Set(d.addedFks.map((fk) => fk.name));
+    for (const fk of d.removedFks) {
+      if (!includeDrops && !back.has(fk.name)) continue;
+      if (engine === "postgres") {
+        stmts.push(`ALTER TABLE ${tbl} DROP CONSTRAINT ${quoteIdent(engine, fk.name)};`);
+      } else if (engine === "mysql") {
+        stmts.push(`ALTER TABLE ${tbl} DROP FOREIGN KEY ${quoteIdent(engine, fk.name)};`);
       }
+    }
+    if (includeDrops) {
       for (const col of d.removedColumns) {
         stmts.push(`ALTER TABLE ${tbl} DROP COLUMN ${quoteIdent(engine, col.name)};`);
       }
@@ -233,6 +285,7 @@ export function generateMigrationSql(
     const tbl = tableRef(engine, schema, d.table);
     for (const fk of d.addedFks) {
       if (engine === "sqlite") {
+        if (d.kind === "added" && d.source?.create) continue; // It is in there.
         stmts.push(`-- SQLite: add FK ${fk.name} (${fk.columns.join(", ")} -> ${fk.refTable}.${fk.refColumns.join(", ")}) in table DDL`);
         continue;
       }
@@ -241,7 +294,7 @@ export function generateMigrationSql(
       const refCols = fk.refColumns.map((c) => quoteIdent(engine, c)).join(", ");
       const fkName = fk.name || `fk_${d.table}_${fk.columns[0] ?? "ref"}`;
       stmts.push(
-        `ALTER TABLE ${tbl} ADD CONSTRAINT ${quoteIdent(engine, fkName)} FOREIGN KEY (${cols}) REFERENCES ${refTbl} (${refCols});`,
+        `ALTER TABLE ${tbl} ADD CONSTRAINT ${quoteIdent(engine, fkName)} FOREIGN KEY (${cols}) REFERENCES ${refTbl} (${refCols})${fkRules(fk)};`,
       );
     }
   }

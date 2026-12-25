@@ -540,6 +540,61 @@ test("schema diff detects added/changed/removed tables and generates migration S
   assert.match(dropSql, /DROP COLUMN "legacy_col";/);
 });
 
+const mapOf = (columns: Array<Partial<MapTable["columns"][number]>>, keys: object[] = [], more: Partial<MapTable> = {}) =>
+  ({ tables: [{ schema: "public", name: "t", kind: "table", columns, ...more }], foreignKeys: keys, truncated: false }) as unknown as Parameters<typeof diffSchemas>[0];
+const migrate = (from: Parameters<typeof diffSchemas>[0], to: Parameters<typeof diffSchemas>[0], engine: "postgres" | "mysql" | "sqlite", includeDrops = false) =>
+  generateMigrationSql(diffSchemas(from, to), engine, { includeDrops });
+
+test("a migration changes a MySQL column with all that belongs to it", () => {
+  const old = mapOf([{ name: "id", dataType: "int", definition: "int NOT NULL AUTO_INCREMENT" }]);
+  const now = mapOf([{ name: "id", dataType: "bigint", definition: "bigint NOT NULL AUTO_INCREMENT COMMENT 'Key'" }]);
+  assert.equal(migrate(now, old, "mysql"), "ALTER TABLE `t` MODIFY COLUMN `id` bigint NOT NULL AUTO_INCREMENT COMMENT 'Key';\n");
+  assert.match(migrate(now, now, "mysql"), /identical/);
+  // The type alone is the same.
+  const named = mapOf([{ name: "id", dataType: "int", definition: "int NOT NULL" }]);
+  assert.equal(migrate(named, old, "mysql"), "ALTER TABLE `t` MODIFY COLUMN `id` int NOT NULL;\n");
+});
+
+test("a migration changes PostgreSQL's type, default and NOT NULL in the order that works", () => {
+  const old = mapOf([{ name: "n", dataType: "text", nullable: true, definition: "text DEFAULT '0'::text", defaultValue: "'0'::text" }]);
+  const now = mapOf([{ name: "n", dataType: "integer", nullable: false, definition: "integer DEFAULT 0 NOT NULL", defaultValue: "0" }]);
+  assert.deepEqual(migrate(now, old, "postgres").trim().split("\n\n"), [
+    'ALTER TABLE "t" ALTER COLUMN "n" DROP DEFAULT;',
+    'ALTER TABLE "t" ALTER COLUMN "n" TYPE integer USING "n"::integer;',
+    'ALTER TABLE "t" ALTER COLUMN "n" SET DEFAULT 0;',
+    'ALTER TABLE "t" ALTER COLUMN "n" SET NOT NULL;',
+  ]);
+  // Capitals in a default count.
+  const big = mapOf([{ name: "n", dataType: "text", nullable: true, definition: "text DEFAULT 'A'::text", defaultValue: "'A'::text" }]);
+  const small = mapOf([{ name: "n", dataType: "text", nullable: true, definition: "text DEFAULT 'a'::text", defaultValue: "'a'::text" }]);
+  assert.equal(migrate(big, small, "postgres"), `ALTER TABLE "t" ALTER COLUMN "n" SET DEFAULT 'A'::text;\n`);
+  // A sequence of its own is made with the column; later that is a person's work.
+  const serial = mapOf([{ name: "n", dataType: "integer", nullable: false, definition: "serial NOT NULL" }]);
+  const plain = mapOf([{ name: "n", dataType: "integer", nullable: false, definition: "integer NOT NULL" }]);
+  assert.match(migrate(serial, plain, "postgres"), /^-- n is "integer NOT NULL" and becomes "serial NOT NULL"/);
+  const wide = mapOf([{ name: "n", dataType: "bigint", nullable: false, definition: "bigserial NOT NULL" }]);
+  assert.equal(migrate(wide, serial, "postgres"), 'ALTER TABLE "t" ALTER COLUMN "n" TYPE bigint USING "n"::bigint;\n');
+});
+
+test("a migration keeps a foreign key's rules, and replaces the key when they change", () => {
+  const id = [{ name: "id", dataType: "int" }];
+  const fk = (onDelete: string) => ({ name: "k", schema: "public", table: "t", columns: ["id"], refSchema: "public", refTable: "o", refColumns: ["id"], onDelete, onUpdate: "NO ACTION" });
+  const sql = migrate(mapOf(id, [fk("CASCADE")]), mapOf(id, [fk("NO ACTION")]), "mysql");
+  assert.deepEqual(sql.trim().split("\n\n"), [
+    "ALTER TABLE `t` DROP FOREIGN KEY `k`;",
+    "ALTER TABLE `t` ADD CONSTRAINT `k` FOREIGN KEY (`id`) REFERENCES `o` (`id`) ON DELETE CASCADE;",
+  ]);
+});
+
+test("a new table is made with its own statement", () => {
+  const none = { tables: [], foreignKeys: [], truncated: false };
+  const create = "CREATE TABLE `t` (\n  `id` int NOT NULL,\n  KEY `k` (`id`)\n) ENGINE=InnoDB;";
+  const fk = { name: "f", schema: "main", table: "t", columns: ["id"], refSchema: "main", refTable: "o", refColumns: ["id"] };
+  const now = mapOf([{ name: "id", dataType: "int" }], [fk], { create });
+  assert.ok(migrate(now, none, "mysql").startsWith(`${create}\n\nALTER TABLE \`t\` ADD CONSTRAINT \`f\``));
+  assert.equal(migrate(now, none, "sqlite"), `${create}\n`, "SQLite's has its keys");
+});
+
 test("a restore says what the database it goes into has", () => {
   const there = ["shop", "empty"];
   assert.equal(targetState("shop", there, 71), "full");

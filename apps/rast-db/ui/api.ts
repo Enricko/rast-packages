@@ -10,8 +10,6 @@ import type { Dialect, MapTable } from "./sqltext";
 export const API = "/api/db";
 /** The account's own databases, served by RAST from the account's container. */
 export const MINE = "/api/dbstudio/mine";
-/** Server databases explicitly shared with this account by an administrator. */
-export const SHARED = "/api/db/shared";
 
 export type Engine = Dialect;
 export type SslMode = "disable" | "prefer" | "require" | "verify-ca" | "verify-full";
@@ -286,16 +284,6 @@ export interface MyPostgresStatus {
   dataDir: string;
 }
 
-export interface SharedDbGrant {
-  id: string;
-  connectionId: string;
-  database: string;
-  username: string;
-  access: "read" | "write";
-  grantedBy: string;
-  createdAt: number;
-}
-
 export interface AlterColumnInput {
   oldName: string;
   name: string;
@@ -386,6 +374,9 @@ export function dbApi(api: ApiClient, base: string = API) {
       api.post<{ plan: string }>(`${c(id)}/explain`, { database, sql }).then((r) => r.plan),
     schemaMap: (id: string, database: string, schema = "") =>
       api.get<SchemaMap>(`${c(id)}/schema-map`, { database, schema }),
+    /** The map with every table and column whole, as SQL writes them. */
+    schemaDefinitions: (id: string, database: string, schema = "") =>
+      api.get<SchemaMap>(`${c(id)}/schema-map`, { database, schema, definitions: "true" }),
     importRows: (
       id: string,
       batch: { database: string; schema: string; table: string; columns: string[]; rows: Array<Array<string | null>>; onConflict?: ConflictMode },
@@ -425,10 +416,6 @@ export function dbApi(api: ApiClient, base: string = API) {
     myPostgresStatus: () => api.get<MyPostgresStatus>(`${base}/my-postgres/status`),
     startMyPostgres: () => api.post<{ items: Connection[]; added: number }>(`${base}/my-postgres/start`, {}),
     stopMyPostgres: () => api.post<{ ok: boolean }>(`${base}/my-postgres/stop`, {}),
-    shares: () => api.get<{ items: SharedDbGrant[] }>(`${base}/shares`).then((r) => r.items),
-    createShare: (connectionId: string, database: string, username: string, access: "read" | "write") =>
-      api.post<{ grant: SharedDbGrant }>(`${base}/shares`, { connectionId, database, username, access }).then((r) => r.grant),
-    deleteShare: (id: string) => api.del<{ ok: boolean }>(`${base}/shares/${encodeURIComponent(id)}`),
   };
 }
 
