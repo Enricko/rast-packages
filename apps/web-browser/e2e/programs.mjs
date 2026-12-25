@@ -153,3 +153,61 @@ const loaded = (frame) => new Promise((resolve) => frame.addEventListener("load"
     stop: () => server.close(),
   };
 }
+
+/**
+ * A website other websites sign people in with, as Google's does: it asks who
+ * is there once, keeps that in a cookie, and from then on answers at once. An
+ * answer goes back in one of the ways such websites have (`way`): an address
+ * to go on to, a form, or a message to the page that opened the window.
+ */
+export async function startSignIn() {
+  const asked = [];
+  const text = (value) => JSON.stringify(value).replaceAll("<", "\\u003c");
+  const server = createServer(async (request, response) => {
+    const url = new URL(request.url, "http://sign-in");
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const fields = new URLSearchParams(Buffer.concat(chunks).toString());
+    asked.push({ method: request.method, path: url.pathname });
+    const page = (body, headers = {}) =>
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8", "x-frame-options": "DENY", "cross-origin-opener-policy": "same-origin-allow-popups", ...headers }).end(`<!doctype html>${body}`);
+    if (request.method === "POST") {
+      response.writeHead(303, { location: fields.get("next"), "set-cookie": "who=ann; Path=/; HttpOnly; SameSite=Lax" }).end();
+      return;
+    }
+    if (url.pathname === "/button") {
+      // The button that a website puts in its page, in a frame.
+      const next = `/authorize?way=frame`;
+      page(`<title>button</title><body style="margin:0"><button style="width:300px;height:40px">Continue</button><script>
+        document.querySelector("button").onclick = () => open(${text(next)}, "signin", "width=500,height=600");
+        addEventListener("message", ({ data, origin, source }) => { if (data.code && origin === location.origin) parent.postMessage(data, "*"); });
+      </script>`, { "x-frame-options": "ALLOWALL" });
+      return;
+    }
+    if (!/(^|; )who=ann(;|$)/.test(request.headers.cookie ?? "")) {
+      page(`<title>who is there</title><form method=post style="position:fixed;left:0;top:0"><input type=hidden name=next value="${request.url.replaceAll("&", "&amp;")}">
+        <input name=password type=password value=x hidden><button style="width:300px;height:40px">I am Ann</button></form>`);
+      return;
+    }
+    const { back, way, state } = Object.fromEntries(url.searchParams);
+    if (way === "message" || way === "frame") {
+      const to = back ? new URL(back).origin : null;
+      page(`<title>done</title><script>opener.postMessage({ code: "ann" }, ${to ? text(to) : "location.origin"}); close();</script>`);
+    } else if (way === "form") {
+      page(`<title>back</title><form method=post action="${back.replaceAll("&", "&amp;")}"><input type=hidden name=code value=ann></form><script>document.forms[0].submit()</script>`);
+    } else {
+      const to = new URL(back);
+      to.searchParams.set("code", "ann");
+      if (state) to.searchParams.set("state", state);
+      response.writeHead(302, { location: to.href }).end();
+    }
+  });
+  const port = await new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
+  return {
+    port,
+    asked,
+    origin: `http://id.localhost:${port}`,
+    authorize: (back, more = {}) => `http://id.localhost:${port}/authorize?${new URLSearchParams({ back, ...more })}`,
+    stop: () => server.close(),
+  };
+}

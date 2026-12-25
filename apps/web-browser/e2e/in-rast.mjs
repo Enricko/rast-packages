@@ -1,14 +1,14 @@
 // The package as people meet it: sign in to RAST, open RAST Browser, give it
 // its addresses, and browse localhost (and real websites with REAL=1).
-// ONLY names the parts to run after the setup: tabs, links, devices, people, real.
+// ONLY names the parts to run after the setup: tabs, links, signin, devices, people, real, google.
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { openPage, pause, startChrome, until } from "./chrome.mjs";
-import { startProgram } from "./programs.mjs";
+import { startProgram, startSignIn } from "./programs.mjs";
 
 const { RAST_PORT, APPS_PORT, PASSWORD, HEAD, LOGS } = process.env;
-const parts = (process.env.ONLY || "tabs,links,devices,people").split(",");
+const parts = (process.env.ONLY || "tabs,links,signin,devices,people").split(",");
 const RAST = `http://localhost:${RAST_PORT}`;
 const WEB = `http://browser.localhost:${APPS_PORT}`;
 const LOCAL = `http://browser-local.localhost:${APPS_PORT}`;
@@ -399,6 +399,62 @@ if (parts.includes("links")) {
   });
 }
 
+if (parts.includes("signin") || parts.includes("real")) {
+  const own = "http://website.invalid/oauth/authorize?client_id=1&redirect_uri=http://localhost/";
+  await step("a page to sign in opens in the device's own browser", async () => {
+    await me.ask(`rast.openApp("notepad")`);
+    await me.has('.window[data-app-id="notepad"] .app', "Notepad");
+    await link(me, "notepad", "Connect", own);
+    const before = await me.tabs();
+    await me.click("#Connect");
+    await tabOutside(me, "http://website.invalid/oauth");
+    // As apps open it: by a script, for a click.
+    await link(me, "notepad", "Script", "#");
+    await me.ask(`document.getElementById("Script").onclick = (event) => { event.preventDefault(); window.open(${json(own)}, "_blank", "noopener,noreferrer"); }`);
+    await me.click("#Script");
+    await tabOutside(me, "http://website.invalid/oauth");
+    assert.deepEqual(await me.tabs(), before);
+    await me.ask(`rast.wm.reveal(rast.wm.findWindow("web-browser").id)`);
+  });
+}
+/** A program on localhost whose button opens a small window, and says what came of it in its title. */
+const asksWho = (url, more = "") => `http://localhost:${shop.port}/says?say=${encodeURIComponent(json({ body: `<title>Shop</title><button style="width:300px;height:60px">Continue</button><script>
+  let made; ${more}
+  document.querySelector("button").onclick = () => { made = open(${json(url)}, "signin", "width=500,height=600"); };
+  addEventListener("message", ({ data, source }) => { document.title = ["Hello", data.code, source === made].join(" "); });</script>` }))}`;
+const inPlace = async (x, y) => {
+  const [left, top] = await me.ask(`(() => { const box = document.querySelector(".rwb-place.shown").getBoundingClientRect(); return [box.x, box.y]; })()`);
+  await me.press([left + x, top + y]);
+};
+
+if (parts.includes("signin")) {
+  const id = await startSignIn();
+  await step("a program on localhost signs somebody in through a small window", async () => {
+    const other = `http://localhost:${shop.port}/says?say=${encodeURIComponent(json({ body: "<title>Other</title>other" }))}`;
+    await me.go(asksWho(id.authorize(`http://localhost:${shop.port}/`, { way: "message" })));
+    await me.title("Shop");
+    // Another tab beside it: the one that asked is to come back, not the next one.
+    await me.ask(`window.open(${json(other)}, "_blank", "noopener") === null`);
+    await me.title("Other");
+    await me.click(".rwb-tab", "Shop");
+    await me.title("Shop");
+    await inPlace(30, 30);
+    await me.title("who is there");
+    const during = await me.tabs();
+    assert.equal(during.indexOf("*who is there"), during.indexOf("Shop") + 1);
+    await inPlace(30, 30);
+    await me.title("Hello ann true");
+    const after = await me.tabs();
+    assert.ok(after.includes("*Hello ann true") && after.includes("Other") && after.length === during.length - 1, json(after));
+    // The next one is not asked again.
+    await inPlace(30, 30);
+    await until(() => id.asked.filter(({ path }) => path === "/authorize").length >= 3, "the second sign-in");
+    assert.equal(id.asked.filter(({ method }) => method === "POST").length, 1);
+    return after;
+  });
+  id.stop();
+}
+
 if (parts.includes("devices")) {
   await step("on the account's other devices the window waits for somebody", async () => {
     const { browserContextId } = await chrome.send("Target.createBrowserContext");
@@ -512,6 +568,33 @@ if (parts.includes("real")) {
     assert.deepEqual(said, ["refused", "refused", "refused", "shown"]);
     assert.equal(shop.asked.length, asked, "nothing of it reached localhost");
   });
+  await step("a website in a small window of a program on localhost", async () => {
+    const back = `http://localhost:${shop.port}/says?say=${encodeURIComponent(json({ body: "<title>Back</title><script>opener.postMessage({ code: 'back' }, '*')</script>" }))}`;
+    await me.go(asksWho("https://example.com/"));
+    await me.title("Shop");
+    await inPlace(30, 30);
+    await me.title("Example Domain");
+    assert.equal(await me.ask(`document.querySelector(".rwb-address").value`), "example.com");
+    const lead = (url) => me.page.inFrame(LOCAL, `document.title === "Example Domain"`, `(() => { const link = document.createElement("a"); link.href = ${json(url)}; document.body.append(link); setTimeout(() => link.click(), 0); })()`);
+    // To another program the person is asked, back to its own it goes at once.
+    const other = await startProgram();
+    await lead(`http://localhost:${other.port}/says`);
+    await me.has(".modal", "the question");
+    await me.picture("signin-question");
+    await me.click(".modal button", "Cancel");
+    await pause(500);
+    assert.equal(other.asked.length, 0);
+    await me.title("Example Domain");
+    await lead(back);
+    await me.title("Back");
+    assert.equal(await me.ask(`!!document.querySelector(".modal")`), false);
+    await me.click(".rwb-tab", "Hello back true");
+    other.stop();
+  });
+}
+
+// Few of these: Google asks a server that comes by often whether it is a robot.
+if (parts.includes("google")) {
   await step("YouTube", async () => {
     await me.go("https://www.youtube.com/watch?v=aqz-KE-bpKQ");
     await me.title("Big Buck Bunny", 25_000);

@@ -143,6 +143,57 @@ describe("the window's tabs", () => {
     assert.equal(tabs.view(tabs.open(null)).place, null);
   });
 
+  it("a page's window closes to the tab that opened it", async () => {
+    const { tabs, state, view } = start();
+    tabs.restore({ tabs: [[WEB, "Shop"], ["https://other.example/", "Other"]], active: 0 });
+    await state("web", "w1.3", { url: WEB });
+    await tabs.heard("web", { is: "opened", tab: "signin", from: "w1.3", front: true });
+    await state("web", "signin", { url: "https://id.example/" });
+    assert.deepEqual([tabs.list.length, view().url], [3, "https://id.example/"]);
+    await tabs.heard("web", { is: "closed", tab: "signin" });
+    assert.equal(view().url, WEB);
+    // The person closes one: the same. When its opener is gone, the next tab comes.
+    await tabs.heard("web", { is: "opened", tab: "again", from: "w1.3", front: true });
+    tabs.close(tabs.active);
+    assert.equal(view().url, WEB);
+    await tabs.heard("web", { is: "opened", tab: "third", from: "w1.3", front: true });
+    tabs.close("w1");
+    tabs.close(tabs.active);
+    assert.equal(view().url, "https://other.example/");
+  });
+
+  it("a program on localhost signs somebody in with a website", async () => {
+    const { tabs, news, state, view, asked } = start();
+    tabs.restore({ url: LOCAL });
+    await state("local", "w1.2", { url: LOCAL });
+    // Its own tab goes on at the other place, and says so of no website.
+    await state("local", "w1.2", { url: WEB });
+    assert.equal(view().url, LOCAL);
+    await tabs.heard("local", { is: "opened", tab: "signin", from: "w1.2", front: true });
+    await state("local", "signin", { url: "https://id.example/" });
+    assert.deepEqual([view().url, view().place], ["https://id.example/", "local"]);
+    news();
+    // To another program the person lets it, in the same window.
+    await tabs.heard("local", { is: "elsewhere", tab: "signin", url: "http://localhost:4000/back", from: "https://id.example/go" });
+    assert.deepEqual(asked, ["https://id.example/go http://localhost:4000/back"]);
+    assert.deepEqual(news(), ["local open signin http://localhost:4000/back"]);
+    await tabs.heard("local", { is: "elsewhere", tab: "w1.2", url: "http://localhost:4000/back" });
+    assert.deepEqual([asked.length, news()], [1, []]);
+    // An address typed there leaves for the websites' place.
+    tabs.go(tabs.front!, WEB);
+    assert.match(news()[0], /^web open /);
+  });
+
+  it("a small window may not lead on where the person says no", async () => {
+    const { tabs, news, state } = start(false);
+    tabs.restore({ url: LOCAL });
+    await state("local", "w1.2", { url: LOCAL });
+    await tabs.heard("local", { is: "opened", tab: "signin", from: "w1.2", front: true });
+    news();
+    await tabs.heard("local", { is: "elsewhere", tab: "signin", url: "http://localhost:4000/back" });
+    assert.deepEqual(news(), []);
+  });
+
   it("a tab opened only to lead to localhost keeps no empty page behind", async () => {
     const { tabs, news, view } = start();
     tabs.restore({ url: WEB });

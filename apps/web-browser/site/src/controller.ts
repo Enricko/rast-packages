@@ -130,6 +130,8 @@ interface Opened {
   name: string;
   /** The site a blank page in the tab belongs to. */
   origin: string;
+  /** A small window of a program on localhost: a website it leads to opens here, so that it can answer (a sign-in). */
+  stays: boolean;
 }
 
 /** Where a tab, or a frame in it, is about to go. */
@@ -241,6 +243,7 @@ export class Controller {
   open(id: string, url: string): void {
     const tab = this.tabs.get(id) ?? this.add(id, null);
     tab.touched(); // the person goes on from here: Back leads to it
+    tab.mayReach(new URL(url).origin);
     tab.go(url);
   }
 
@@ -252,9 +255,11 @@ export class Controller {
   }
 
   /** A page opens a tab of its own. `opener` is the page's window, when the new page is to know it. */
-  popup(from: Tab, opener: Window | null, name: string, front = true): Tab {
+  popup(from: Tab, opener: Window | null, name: string, front = true, small = false): Tab {
     const origin = opener ? originOf(opener) : "null";
-    const tab = this.add(`${from.id}-${crypto.randomUUID().slice(0, 8)}`, { opener, name, origin });
+    const stays = this.place === "local" && opener !== null && small;
+    const tab = this.add(`${from.id}-${crypto.randomUUID().slice(0, 8)}`, { opener, name, origin, stays });
+    if (stays) tab.mayReach(origin);
     this.say({ is: "opened", tab: tab.id, from: from.id, front });
     tab.tell();
     return tab;
@@ -517,6 +522,7 @@ export class Tab {
   /** Pages to save as they are: the type they came with. */
   private readonly whole = new WeakMap<ScramjetFetchRequest, string>();
   private readonly asks = new WeakMap<ScramjetFetchRequest, Ask>();
+  private readonly reached = new Set<string>();
   private visits: Visit[] = [];
   private at = -1;
   /** The place in the history the tab is on its way to. */
@@ -880,16 +886,34 @@ export class Tab {
       return;
     }
     const { place, say } = this.controller;
-    if (isLocalhost(parsed.url.hostname) === (place === "local")) {
+    const { led } = this.comingOf(context);
+    const home = isLocalhost(parsed.url.hostname);
+    if (this.opened?.stays ? !home || this.isReached(parsed.url, led) : home === (place === "local")) {
       this.set({ loading: true });
       return;
     }
     // Websites and localhost have an address each: the window goes on there.
-    const { led } = this.comingOf(context);
     say({ is: "elsewhere", tab: this.id, url: parsed.url.href, ...(led && { from: led }) });
     this.going = null;
     this.set({ loading: false });
     props.response = { status: 204, statusText: "", headers: new ScramjetHeaders(), body: null as unknown as string };
+  }
+
+  /** A program on localhost that the pages of this tab may lead to without a question. */
+  mayReach(origin: string): void {
+    this.reached.add(origin);
+  }
+
+  /**
+   * Whether a small window with websites in it may go to this program on
+   * localhost: back to the one that opened it or that it came through, and
+   * wherever such a program leads it. For others the window asks the person.
+   */
+  private isReached({ origin }: URL, led: string | undefined): boolean {
+    // (A new window is empty: the page that opened it leads it.)
+    const by = led ? new URL(led) : this.at < 0 ? null : this.page?.client.url;
+    if (by === null || (by && isLocalhost(by.hostname))) this.mayReach(origin);
+    return this.reached.has(origin);
   }
 
   /** Whether a page of localhost asks, and not a website in a frame of one. */

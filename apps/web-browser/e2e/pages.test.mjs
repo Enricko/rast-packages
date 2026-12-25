@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { openPage, pause, startChrome, until } from "./chrome.mjs";
 import { openFirefoxPage, startFirefox } from "./firefox.mjs";
 import { looks, plainly } from "./looks.mjs";
-import { startProgram } from "./programs.mjs";
+import { startProgram, startSignIn } from "./programs.mjs";
 import { startRelay, startSite, startWindow } from "./stand-in.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -18,7 +18,7 @@ const inFirefox = process.env.BROWSER === "firefox";
 const test = (name, run) => each(name, { skip: Boolean(only && !only.test(name)) }, run);
 const chromeTest = inFirefox ? (name) => each(name, { skip: true }, () => {}) : test;
 
-let chrome, relay, window, a, b, port;
+let chrome, relay, window, a, b, id, port;
 let tabs = 0;
 
 const json = JSON.stringify;
@@ -48,6 +48,7 @@ const run = async (host, script, options) => {
 before(async () => {
   a = await startProgram();
   b = await startProgram();
+  id = await startSignIn();
   const site = await startSite(join(root, "site-build"));
   relay = await startRelay(join(root, "target/release/rast-web-browser"), [site]);
   port = await startWindow(relay, site);
@@ -63,6 +64,7 @@ after(async () => {
   relay?.stop();
   a?.stop();
   b?.stop();
+  id?.stop();
   setTimeout(() => process.exit(), 300).unref();
 });
 
@@ -679,7 +681,8 @@ const wait = async (tab, title) => {
   try {
     return await until(async () => (await state(tab))?.title === title && state(tab), `${tab} to show ${title}`, 5000);
   } catch (error) {
-    throw new Error(`${error.message}; it is ${json(await state(tab))}`);
+    const { title: now, ...rest } = (await state(tab)) ?? {};
+    throw new Error(`${error.message}; it is ${json(now)} ${json(rest)}`);
   }
 };
 
@@ -948,6 +951,167 @@ test("links and scripts open tabs of their own", async () => {
   for (const one of [tab, blank, aside, byKey, form, scripted]) await close(one);
 });
 
+/** What a test does with the tabs that pages open. */
+const opened = async (act) => {
+  const before = await window.evaluate("said.length");
+  await act();
+  return until(() => window.evaluate(`said.slice(${before}).find(({ is }) => is === "opened")?.tab`), "a new tab", 4000);
+};
+const gone = (tab) => until(() => window.evaluate(`said.some(({ is, tab }) => is === "closed" && tab === ${json(tab)})`), `${tab} to close itself`, 4000);
+const forget = async () => {
+  const before = await window.evaluate("said.length");
+  await window.evaluate(`tell("local", { do: "forget" })`);
+  await until(() => window.evaluate(`said.slice(${before}).some(({ is }) => is === "forgotten")`), "it to forget");
+};
+
+test("who signed in with a website once goes on to others with it", async () => {
+  await forget();
+  const welcome = () => titled("shop", `<script>const said = new URLSearchParams(location.search); document.title = ["welcome", said.get("code"), said.get("state"), document.cookie].join(" ");</script>`);
+  const go = async (host) => {
+    const page = titled("start", `<a href="${attribute(id.authorize(a.says(host, welcome(), "/callback"), { state: host }))}" ${place(0)}>Continue</a>`);
+    const tab = await open(a.says(host, { ...page, headers: { "set-cookie": `ask=${host}; Path=/; SameSite=Lax` } }));
+    await wait(tab, "start");
+    await click(20, 20);
+    return tab;
+  };
+  const one = await go("shop");
+  await wait(one, "who is there");
+  await click(20, 20);
+  await wait(one, "welcome ann shop ask=shop");
+  assert.match(a.asked.findLast(({ path }) => path === "/callback").headers.cookie, /ask=shop/, "the shop gets its cookie on the way back");
+  await close(one);
+  const two = await go("books");
+  await wait(two, "welcome ann books ask=books");
+  assert.equal(id.asked.filter(({ method }) => method === "POST").length, 1, "asked once");
+  await close(two);
+  // Back with a form (Apple, Microsoft): only the cookies meant for it go along.
+  const kept = a.says("mail", titled("came"), "/kept");
+  const form = await open(a.says("mail", {
+    ...titled("start", `<a href="${attribute(id.authorize(kept, { way: "form" }))}" ${place(0)}>Continue</a>`),
+    headers: { "set-cookie": ["lax=1; Path=/; SameSite=Lax", "none=1; Path=/; SameSite=None; Secure"] },
+  }));
+  await wait(form, "start");
+  await click(20, 20);
+  await wait(form, "came");
+  const got = a.asked.findLast(({ path }) => path === "/kept");
+  assert.deepEqual([got.method, got.body, got.headers.cookie], ["POST", "code=ann", "none=1"]);
+  await close(form);
+});
+
+test("a window to sign in answers the page that opened it", async () => {
+  await forget();
+  const back = a.says("shop", titled("callback", `<script>opener.done?.(new URLSearchParams(location.search).get("code")); if (opener.done) close();</script>`), "/callback");
+  const quiet = a.says("shop", titled("callback"), "/callback");
+  const message = id.authorize(back, { way: "message" });
+  const ways = {
+    // Asks which window it was, and where from.
+    "a message": `const made = open(${json(message)}, "signin", "popup,width=500,height=600");
+      addEventListener("message", ({ data, origin, source }) => tell(source === made, origin === ${json(id.origin)}, data.code)); follow(made);`,
+    "a message to an empty window that is led on": `const made = open("", "signin", "width=500,height=600");
+      addEventListener("message", ({ data, origin, source }) => tell(source === made, origin === ${json(id.origin)}, data.code));
+      setTimeout(() => { made.location.href = ${json(message)}; }, 50); follow(made);`,
+    "a function of the page": `const made = open(${json(id.authorize(back))}, "signin"); window.done = (code) => tell(true, true, code); follow(made);`,
+    // Looks again and again where the window is, and may not know while it is elsewhere.
+    "a look at its address": `const made = open(${json(id.authorize(quiet))}, "signin"); let refused = false;
+      const timer = setInterval(() => { try { const code = new URL(made.location.href).searchParams.get("code"); if (code) { clearInterval(timer); made.close(); tell(refused, true, code); } } catch { refused = true; } }, 20); follow(made);`,
+  };
+  for (const [name, script] of Object.entries(ways)) {
+    if (name === "a look at its address") await forget(); // so that somebody has to say who they are, elsewhere
+    const tab = await open(a.says("shop", titled("start", `<button id=b ${place(0)}>Continue</button><script>
+      let said = [];
+      const tell = (...what) => { said = what; };
+      const follow = (made) => { const timer = setInterval(() => { if (made.closed) { clearInterval(timer); setTimeout(() => { document.title = said.join(" ") || "nothing"; }, 100); } }, 20); };
+      b.onclick = () => { ${script.replaceAll("</", "<\\/")} };</script>`)));
+    await wait(tab, "start");
+    const made = await opened(() => click(20, 20));
+    if (name === "a message" || name === "a look at its address") {
+      await wait(made, "who is there");
+      await window.evaluate(`show("local", ${json(made)})`);
+      await click(20, 20);
+    }
+    await gone(made).catch((error) => assert.fail(`${name}: ${error.message}`));
+    await wait(tab, "true true ann").catch((error) => assert.fail(`${name}: ${error.message}`));
+    await close(tab);
+  }
+});
+
+test("a sign-in button in a frame works through its own window", async () => {
+  await forget();
+  const tab = await open(a.says("shop", titled("start", `<iframe src="${id.origin}/button" style="position:fixed;left:0;top:0;border:0;width:300px;height:40px"></iframe>
+    <script>const frame = document.querySelector("iframe").contentWindow;
+    addEventListener("message", ({ data, origin, source }) => { document.title = [source === frame, origin === ${json(id.origin)}, data.code].join(" "); });</script>`)));
+  await wait(tab, "start");
+  await pause(300);
+  const made = await opened(() => click(20, 20));
+  await wait(made, "who is there");
+  await window.evaluate(`show("local", ${json(made)})`);
+  await click(20, 20);
+  await gone(made);
+  await wait(tab, "true true ann");
+  await close(tab);
+});
+
+test("a program on localhost may sign people in with a website", async () => {
+  const site = "https://example.com/";
+  const tab = await open(a.says("app", titled("start", `<button id=small ${place(0)}>Continue</button><button id=large ${place(60)}>Read</button>
+    <button id=back ${place(120)}>back</button><button id=other ${place(180)}>other</button><script>
+    let made;
+    small.onclick = () => { made = open(${json(site)}, "signin", "width=500,height=600"); };
+    large.onclick = () => { open(${json(site)}); };
+    back.onclick = () => { made.location.href = "/back"; };
+    other.onclick = () => { made.location.href = ${json(b.says("other", titled("other"), "/other"))}; };</script>`)));
+  await wait(tab, "start");
+  const elsewhere = (one) => window.evaluate(`said.filter(({ is, tab }) => is === "elsewhere" && tab === ${json(one)}).map(({ url }) => url)`);
+  const show = () => window.evaluate(`show("local", ${json(tab)})`);
+  // The small window shows the website (or that it cannot be reached from here), and stays known to the page.
+  const signin = await opened(() => click(20, 20));
+  await until(async () => (await state(signin))?.url === site, "the website", 9000);
+  assert.deepEqual(await elsewhere(signin), []);
+  // Another program is the person's to allow, the one it came from is not.
+  await show();
+  await click(20, 200);
+  await until(async () => (await elsewhere(signin)).length > 0, "the question", 4000);
+  assert.match((await elsewhere(signin))[0], /^http:\/\/other\.localhost:\d+\/other/);
+  assert.equal((await state(signin)).url, site);
+  await click(20, 140);
+  await landed(signin, "/back");
+  assert.equal((await elsewhere(signin)).length, 1);
+  // Said yes, the window goes there.
+  await window.evaluate(`tell("local", { do: "open", tab: ${json(signin)}, url: ${json(b.says("other", titled("other"), "/other"))} })`);
+  await landed(signin, "/other");
+  // A tab of its own is no sign-in: it goes on where websites are.
+  await show();
+  const large = await opened(() => click(20, 80));
+  await until(async () => (await elsewhere(large)).length > 0, "the word", 4000);
+  for (const one of [tab, signin, large]) await close(one);
+});
+
+test("tabs of a site hear when one of them signs in", async () => {
+  const listen = `<script>const heard = [];
+    const tell = (what) => { heard.push(what); document.title = heard.sort().join(" "); };
+    addEventListener("storage", ({ key, newValue, storageArea, url }) => { if (key === "who") tell("storage:" + newValue + ":" + (storageArea === localStorage) + ":" + new URL(url).pathname); });
+    new BroadcastChannel("who").onmessage = ({ data }) => tell("channel:" + data);</script>`;
+  const near = await open(a.says("shop", titled("near", listen)));
+  const far = await open(a.says("books", titled("far", listen)));
+  await wait(near, "near");
+  await wait(far, "far");
+  await run("shop", `localStorage.setItem("who", "ann"); new BroadcastChannel("who").postMessage("ann"); await pause(200); localStorage.removeItem("who"); return 1;`);
+  const { title } = await until(async () => /channel.*storage/.test((await state(near))?.title) && state(near), "the word", 3000);
+  assert.match(title, /^channel:ann storage:ann:true:\/run\/\d+/);
+  assert.equal((await state(far)).title, "far");
+  for (const one of [near, far]) await close(one);
+});
+
+test("websites offer ways to sign in that work here", async () => {
+  const said = await run("shop", `return {
+    passkey: "PublicKeyCredential" in window || typeof PublicKeyCredential !== "undefined",
+    browser: "IdentityCredential" in window,
+    kept: "PasswordCredential" in window || "FederatedCredential" in window,
+    asked: await navigator.credentials?.get({ publicKey: { challenge: new Uint8Array(16) } }).then(() => "came", ({ name }) => name) ?? "none",
+  };`);
+  assert.deepEqual(said, { passkey: false, browser: false, kept: false, asked: "NotAllowedError" });
+});
+
 chromeTest("a page saves files on this device", async () => {
   mkdirSync("/tmp/saved", { recursive: true });
   const begun = [];
@@ -1166,8 +1330,9 @@ test("a form that leads into a hidden frame leaves the tab where it is", async (
 test("an address of the other place goes to the window", async () => {
   const tab = await open(a.says("a", titled("start", `<a href="https://example.com/x?y=1" ${place(0)}>out</a>`)));
   await wait(tab, "start");
+  const start = await window.evaluate("said.length");
   await click(20, 20);
-  const news = await until(() => window.evaluate(`said.find(({ is }) => is === "elsewhere")`), "the word");
+  const news = await until(() => window.evaluate(`said.slice(${start}).find(({ is }) => is === "elsewhere")`), "the word");
   assert.deepEqual(news, { place: "local", is: "elsewhere", tab, url: "https://example.com/x?y=1" });
   assert.equal((await state(tab)).title, "start");
   await close(tab);

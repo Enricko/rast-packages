@@ -163,6 +163,7 @@ function enter(own: AnyWindow, start: PageStart): ScramjetClient {
   completeLooks(client, own);
   steadyVideo(client, own);
   storageAccess(own);
+  signsInByItself(own);
   opensTabs(client, own, page, neighbours);
   keys(own, tab, controller.say);
   if (top) tabsOwnPage(client, own, page, neighbours, came);
@@ -240,6 +241,19 @@ function storageAccess(own: AnyWindow): void {
   }
 }
 
+/**
+ * The browser's own ways to sign in go by a page's real address, which is
+ * ours: passkeys, its account picker, its kept passwords. A website that
+ * finds none of them offers its other ways.
+ */
+function signsInByItself(own: AnyWindow): void {
+  for (const name of Object.getOwnPropertyNames(own)) {
+    if (/^(PublicKey|Identity|Password|Federated|Digital|OTP)Credential|^IdentityProvider$|^Authenticator\w*Response$/.test(name)) {
+      Reflect.deleteProperty(own, name);
+    }
+  }
+}
+
 /** Tell the tab where its page, or a frame in it, is about to go. (The page layer takes the navigation API away from pages.) */
 function saysWhereItGoes(own: AnyWindow, tab: Tab, top: boolean): void {
   const { navigation } = own as { navigation?: EventTarget };
@@ -264,6 +278,12 @@ function named(root: Window, name: string): Window | null {
   return null;
 }
 
+/** Whether a page asks for a small window of its own, as for a sign-in, and not for a tab. */
+function isSmall(features: string): boolean {
+  const said = features.toLowerCase().split(/[\s,]+/).filter((one) => one && !/^no(opener|referrer)/.test(one));
+  return said.length > 0 && !said.some((one) => /^popup=(0|no|false)$/.test(one));
+}
+
 function opensTabs(client: ScramjetClient, own: AnyWindow, page: Page, neighbours: Neighbours): void {
   const { tab } = page;
   const { controller } = tab;
@@ -272,8 +292,8 @@ function opensTabs(client: ScramjetClient, own: AnyWindow, page: Page, neighbour
   const from = (rel: string): URL | undefined =>
     /\bnoreferrer\b/i.test(rel) || client.meta.referrerPolicy === "no-referrer" ? undefined : client.url;
   /** A tab for an address; its window when the page is to know it. */
-  const open = (address: string | null, name: string, knows: boolean, by: URL | undefined, front = true): Window | null => {
-    const inner = controller.popup(tab, knows ? own : null, name, front);
+  const open = (address: string | null, name: string, knows: boolean, by: URL | undefined, front = true, small = false): Window | null => {
+    const inner = controller.popup(tab, knows ? own : null, name, front, small);
     const target = inner.element.contentWindow!;
     if (knows) client.init.hookSubcontext(target as unknown as Parameters<typeof client.init.hookSubcontext>[0]);
     if (address !== null) inner.go(address, by);
@@ -473,8 +493,8 @@ function opensTabs(client: ScramjetClient, own: AnyWindow, page: Page, neighbour
       }
       const said = String(features ?? "");
       const knows = !/\bno(opener|referrer)\b/i.test(said);
-      const inner = open(script ? null : url, name.startsWith("_") ? "" : name, knows, from(said));
-      context.return(inner && neighbours.guard(inner));
+      const inner = open(script ? null : url, name.startsWith("_") ? "" : name, knows, from(said), true, isSmall(said));
+      context.return(inner && (neighbours.knows(inner) ? neighbours.leaving(inner) : neighbours.guard(inner)));
     },
   });
 }

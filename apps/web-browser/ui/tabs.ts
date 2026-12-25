@@ -14,6 +14,8 @@ interface Step {
   state: TabState;
   /** Back or Forward was pressed and the step has not moved yet. */
   moving: boolean;
+  /** A page opened it. At localhost's place such a window shows websites, too: a program there signs somebody in. */
+  opened?: boolean;
 }
 
 export interface Tab {
@@ -22,6 +24,8 @@ export interface Tab {
   at: number;
   /** A tab from last time: it opens when it is first shown. */
   asleep: { url: string; title: string } | null;
+  /** The tab whose page opened it: the person goes back there when it closes. */
+  from?: string;
 }
 
 /** What the window draws of a tab. */
@@ -87,7 +91,7 @@ export class Tabs {
     return {
       id: tab.id,
       url,
-      place: url ? placeOf(new URL(url)) : (step?.place ?? null),
+      place: tab.asleep ? placeOf(new URL(url)) : (step?.place ?? null),
       title,
       icon: step?.state.icon ?? null,
       loading: step?.state.loading ?? false,
@@ -207,7 +211,7 @@ export class Tabs {
       this.open(null);
       return;
     }
-    const beside = this.list[Math.min(at, this.list.length - 1)];
+    const beside = (tab.from && this.get(tab.from)) || this.list[Math.min(at, this.list.length - 1)];
     if (this.active === id && beside) this.active = beside.id;
     this.show();
   }
@@ -240,7 +244,7 @@ export class Tabs {
       case "tab": {
         const [tab, step] = this.holding(place, message.tab) ?? [];
         if (!tab || !step) return;
-        const state = checked(message.state, place);
+        const state = checked(message.state, place, step.opened);
         if (!state) return;
         const moved = state.url !== step.state.url;
         step.state = state;
@@ -255,8 +259,8 @@ export class Tabs {
           return;
         }
         const [from] = this.holding(place, message.from) ?? [];
-        const step: Step = { place, tab: message.tab, state: { ...EMPTY, loading: true }, moving: false };
-        const tab: Tab = { id: `w${this.next++}`, trail: [step], at: 0, asleep: null };
+        const step: Step = { place, tab: message.tab, state: { ...EMPTY, loading: true }, moving: false, opened: true };
+        const tab: Tab = { id: `w${this.next++}`, trail: [step], at: 0, asleep: null, from: from?.id };
         const beside = from ? this.list.indexOf(from) + 1 : this.list.length;
         this.list.splice(beside, 0, tab);
         if (message.front) this.choose(tab.id);
@@ -280,10 +284,16 @@ export class Tabs {
         const [tab, step] = this.holding(place, message.tab) ?? [];
         if (!tab || !step || !isWeb(message.url)) return;
         const to = placeOf(new URL(message.url));
-        if (to === place) return;
-        const from = isWeb(message.from) && placeOf(new URL(message.from)) === place ? message.from : step.state.url;
+        const stays = to === place;
+        // From a website in a window of localhost to another program there.
+        if (stays && !(place === "local" && step.opened)) return;
+        const from = isWeb(message.from) && (stays || placeOf(new URL(message.from)) === place) ? message.from : step.state.url;
         if (to === "local" && !(await this.outlet.letLocal(from, message.url))) return;
         if (!this.list.includes(tab) || this.step(tab) !== step) return;
+        if (stays) {
+          this.outlet.tell(place, { do: "open", tab: step.tab, url: message.url });
+          return;
+        }
         // A tab a page opened for this alone has nothing to go back to.
         const empty = step.state.url === "" ? step : null;
         this.cross(tab, to, message.url);
@@ -354,10 +364,10 @@ export class Tabs {
 }
 
 /** What a page says of its tab, as far as it can be drawn here: websites run beside the one who says it. */
-function checked(said: TabState, place: Place): TabState | null {
+function checked(said: TabState, place: Place, opened = false): TabState | null {
   if (typeof said !== "object" || said === null) return null;
   const { url, title, icon } = said;
-  if (url !== "" && !(isWeb(url) && placeOf(new URL(url)) === place)) return null;
+  if (url !== "" && !(isWeb(url) && (placeOf(new URL(url)) === place || (opened && place === "local")))) return null;
   return {
     url,
     title: String(title ?? "").slice(0, 200),

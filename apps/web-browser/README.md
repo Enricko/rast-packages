@@ -42,8 +42,28 @@ on the device.
 Links to websites anywhere in RAST open here (`"opens": ["web", "localhost"]` in
 the manifest; [RAST's side](https://github.com/Enricko/rast/blob/main/docs/APP-PACKAGES.md#links)):
 in a tab of the window that is open, or in a new window. Links to localhost
-come here for administrators. *More → Open in your own browser* takes a page
-out again, for the ones that turn servers away and for sign-ins.
+come here for administrators. Pages to sign in and of an account (Google,
+GitHub, a provider's keys) stay with the person's own browser, where they are
+signed in. *More → Open in your own browser* takes a page out again, for the
+ones that turn servers away.
+
+## Signing in
+
+Who signs in to a website here stays signed in, and the websites that offer
+*Continue with …* go on with it: by an address that leads there and back, a
+form, or a window that answers the page and closes. The tab that asked comes
+back to the front.
+
+- Passkeys, Chrome's own account picker and its saved passwords go by a
+  page's real address, which here is the browser's. Websites are told that
+  there are none, and offer a password or a code.
+- Programs on localhost sign people in the same way. The small window they
+  open for it shows the website at localhost's address, beside the program, so
+  that it can answer; it has sign-ins of its own, apart from those in the tabs
+  of websites. It leads back to the program it came from; to any other one the
+  person is asked first. A link or a plain new tab goes to the websites' tabs.
+- A website decides for itself whom it lets in: some take a sign-in from here
+  for an unusual one and ask for a code, or refuse.
 
 ## Good to know
 

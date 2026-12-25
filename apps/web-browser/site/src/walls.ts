@@ -18,6 +18,9 @@ export const CLIENT = Symbol.for("scramjet client global");
 
 type AnyWindow = Window & typeof globalThis & Record<PropertyKey, unknown>;
 
+/** What a window seen from outside answers itself, even while its page is of the same site. */
+const SELF = new Set<PropertyKey>(["window", "self", "frames", "globalThis", "postMessage", "closed"]);
+
 export function clientOf(target: unknown): ScramjetClient | undefined {
   try {
     return (target as Record<symbol, ScramjetClient | undefined> | null | undefined)?.[CLIENT];
@@ -72,14 +75,35 @@ export class Neighbours {
   ) {}
 
   near(other: Window): boolean {
-    return other === this.own || (clientOf(other) !== undefined && originOf(other) === originOf(this.own));
+    try {
+      return other === this.own || (clientOf(other) !== undefined && originOf(other) === originOf(this.own));
+    } catch {
+      return false; // its window is closed
+    }
   }
 
-  /** A value the page is about to get: another site's window only from outside. */
+  /**
+   * A value the page is about to get: another site's window only from
+   * outside. A window it knows from outside stays the same one to it,
+   * wherever that goes: pages compare the window that answers them with the
+   * one they opened.
+   */
   guard<T>(value: T): T {
     if (value === null || typeof value !== "object" || value === (this.own as unknown)) return value;
-    if (!this.known.has(value) || this.near(value as unknown as Window)) return value;
-    return this.outside(value as unknown as Window) as unknown as T;
+    if (!this.known.has(value)) return value;
+    const given = this.far.get(value);
+    if (given) return given as unknown as T;
+    return this.near(value as unknown as Window) ? value : (this.outside(value as unknown as Window) as unknown as T);
+  }
+
+  /** Whether it is a window with a website's page in it, or a blank one of such a page. */
+  knows(value: unknown): value is Window {
+    return typeof value === "object" && value !== null && this.known.has(value);
+  }
+
+  /** A window that is about to go to another site, or may: from outside at once. */
+  leaving(other: Window): Window {
+    return this.outside(other) as Window;
   }
 
   /** The same for a value that is a window, if anything: one the page layer is not in, such as a notice of ours, belongs to no site. */
@@ -184,7 +208,7 @@ export class Neighbours {
       {},
       {
         get: (_target, name) => {
-          if (!this.near(other)) return read(plain(name));
+          if (!this.near(other) || SELF.has(plain(name))) return read(plain(name));
           const value = real[name];
           return typeof value === "function" && !("prototype" in value && value.prototype)
             ? (value as (...args: unknown[]) => unknown).bind(other)
@@ -197,9 +221,12 @@ export class Neighbours {
           return true;
         },
         has: (_target, name) => (this.near(other) ? name in real : ["window", "location", "postMessage"].includes(String(name))),
-        getPrototypeOf: () => null,
-        ownKeys: () => [],
-        getOwnPropertyDescriptor: () => undefined,
+        getPrototypeOf: () => (this.near(other) ? Object.getPrototypeOf(real) as object : null),
+        ownKeys: () => (this.near(other) ? Reflect.ownKeys(real) : []),
+        getOwnPropertyDescriptor: (_target, name) => {
+          const found = this.near(other) ? Object.getOwnPropertyDescriptor(real, name) : undefined;
+          return found && { ...found, configurable: true };
+        },
         defineProperty: () => refuse(),
         deleteProperty: () => refuse(),
       },
@@ -228,7 +255,16 @@ export function wallWindows(client: ScramjetClient, own: AnyWindow, neighbours: 
     const prototype = (own[name] as { prototype?: object } | undefined)?.prototype;
     if (!prototype) continue;
     const window = Object.getOwnPropertyDescriptor(prototype, "contentWindow")?.get;
-    client.RawTrap(prototype, "contentWindow", guarded);
+    client.RawTrap(prototype, "contentWindow", {
+      get(context: { this: Element & { src?: string; data?: string }; get(): unknown }) {
+        const other = context.get();
+        // The blank page of a frame is there before the site it leads to.
+        const { src, data } = context.this;
+        const address = src || data || "";
+        const leaves = /^https?:/i.test(address) && new URL(address).origin !== originOf(own);
+        return leaves && neighbours.knows(other) ? neighbours.leaving(other) : neighbours.guardWindow(other);
+      },
+    });
     client.RawTrap(prototype, "contentDocument", {
       get(context: { this: object; get(): unknown }) {
         const other: unknown = window?.call(context.this);
@@ -269,6 +305,12 @@ export function wallStorage(client: ScramjetClient, own: AnyWindow, kept: { loca
       writable: false,
     });
   }
+  client.RawTrap(own.StorageEvent?.prototype, "storageArea", {
+    get(context: { get(): unknown }) {
+      const area = context.get();
+      return area === kept.local ? own.localStorage : area === kept.session ? own.sessionStorage : area;
+    },
+  });
   // The page layer names databases and caches by origin when they are
   // opened; these are the ways around that.
   client.RawProxy(own.IDBFactory?.prototype, "deleteDatabase", {
