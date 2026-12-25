@@ -9,10 +9,11 @@ permissions:
   contents: read
 
 env:
-  # RAST release that ships the Rust catalog commands (0.15.1: every page
-  # of a release repository is read, so a package released long ago stays
-  # listed; 0.14.1 brought runtimes released by this repository).
-  RAST_VERSION: "0.15.1"
+  # RAST release that ships the Rust catalog commands (0.15.2: a website that
+  # is down holds up its own package only, and apps may have web addresses of
+  # their own; 0.15.1: every page of a release repository is read, so a
+  # package released long ago stays listed).
+  RAST_VERSION: "0.15.2"
 
 jobs:
   test:

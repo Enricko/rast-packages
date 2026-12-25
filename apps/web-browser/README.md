@@ -135,12 +135,10 @@ Bump `version` in `Cargo.toml`, add notes to `CHANGELOG.md`, push the tag
 archives, attests them and publishes the release; the catalog workflow lists
 it.
 
-The first release needs RAST's release with `app.site` before it: then
-`RAST_VERSION` in `.github/workflows/{catalog,ci}.yml`,
-`schema/rast-package.schema.json` and an entry `web-browser` in
-`catalog.config.json` (its `app` is the one in
-`scripts/preview-manifest.json`) go in together. Until then
-`scripts/install-preview.sh` installs a build by hand.
+It needs RAST 0.15.2, the first with `app.site` (`minRastVersion` of the entry
+`web-browser` in `catalog.config.json`; the entry's `app` is the one in
+`scripts/preview-manifest.json`). `scripts/install-preview.sh` installs a build
+by hand for testing.
 
 ## Not to be confused with
 

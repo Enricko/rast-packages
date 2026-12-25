@@ -103,9 +103,9 @@ so the Package Center can show the familiar brand mark next to it:
 
 **RAST Browser** ([`apps/web-browser`](apps/web-browser)) opens websites, and
 this server's localhost for administrators, in a RAST window: the person's own
-browser draws the pages, and the server passes their connections on. It gets
-its catalog entry with RAST's first release that gives an app web addresses of
-its own (`app.site`).
+browser draws the pages, and the server passes their connections on. It needs RAST
+0.15.2, the first with web addresses of an app's own (`app.site`), and is
+released like RAST AI, by the `web-browser` workflow.
 
 Two browsers before it are paused since 2026-12-10 and have no catalog entry:
 **RAST Web** ([`apps/rast-web`](apps/rast-web)), and the first RAST Browser

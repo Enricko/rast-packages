@@ -305,6 +305,6 @@ jobs:
           set -euo pipefail
           version="${{ needs.prepare.outputs.version }}"
           tag="${{ needs.prepare.outputs.tag }}"
-          notes="RAST Browser ${version} for RAST's App Center (package web-browser). Installed and updated from App Center; RAST 0.16.0 or later. Window built with RAST ${{ needs.prepare.outputs.ui_rev }}."
+          notes="RAST Browser ${version} for RAST's App Center (package web-browser). Installed and updated from App Center; RAST 0.15.2 or later. Window built with RAST ${{ needs.prepare.outputs.ui_rev }}."
           gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "RAST Browser ${version}" --notes "$notes" --latest=false

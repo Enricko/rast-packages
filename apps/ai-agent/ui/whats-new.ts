@@ -11,30 +11,16 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
-    version: "1.24.0-preview.1",
-    date: "2026-12-19",
+    version: "1.24.0",
+    date: "2026-12-25",
     items: [
       "Chats in a workspace answer from its documents: PDF, Word, Excel, PowerPoint, OpenDocument, web pages and text files in the folder. Each source is a link that opens the file, a PDF at its page.",
-      "A workspace shows how many documents are ready to search, and which ones were left out and why.",
-    ],
-  },
-  {
-    version: "1.23.0-preview.4",
-    date: "2026-12-19",
-    items: [
-      "A new Agents page: your agents on the left, the one you pick on the right. Start from a template, choose what it may use, edit it as a form or as a Claude Code-style Markdown file, and try it in a chat.",
-      "Skills have search, filters and an On/Off switch on every row.",
+      "A new chat window: one header with Chat, Trajectory and Statistics, and the model, thinking effort and permissions beside the message box.",
+      "Plan mode reads and plans, and changes nothing. Shift+Tab goes through Ask, Plan mode, Edits freely and Acts freely.",
+      "Questions open above the message box, one step each: press 1 to 9, or write your own answer.",
+      "@ names a file, a folder or an agent, /compact sums up a long chat, and a message you send while RAST AI works waits its turn.",
+      "A new Agents page: start from a template, choose what the agent may use, edit it as a form or as a Claude Code-style Markdown file, and try it in a chat. Skills have search, filters and an On/Off switch on every row.",
       "Lists, tables and tool output stay where you scrolled them while RAST AI works.",
-    ],
-  },
-  {
-    version: "1.23.0-preview.3",
-    date: "2026-12-19",
-    items: [
-      "Redesigned chat workbench: centered new-chat composer, split direct Model picker, 1-click Thinking Effort bar, two-sided status rail, single compact header with inline Chat/Trajectory/Statistics switch, slim subagent breadcrumb, and crisper inline code and follow-ups.",
-      "Interactive Questions before continuing: clarifying questions open in a Claude Code-style stepper sheet above the composer with 1–9 keyboard shortcuts, Recommended badges, multi-question progress tabs, seamless Other input, and clean Q&A receipt cards once answered.",
-      "Streamlined sidebar and refreshed Settings: unified workbench styling across all Settings pages, live Overview summary cards, live sidebar count badges, mobile/collapsed-sidebar drawer fixes, Esc/close controls, and New chat defaults (Effort and Permissions) under Tools.",
-      "Press Shift+Tab to cycle Ask, Plan mode (server-enforced read-only), Edits freely, and Acts freely; use @ mentions, /compact, follow-up message queueing, and collapsible paste chips.",
     ],
   },
   {
