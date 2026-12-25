@@ -24,8 +24,14 @@ pub struct Command {
 }
 
 /// RAST AI's own commands: name, what it does, icon, instructions.
-const BUILT_IN: [(&str, &str, &str, &str); 7] = [
+const BUILT_IN: [(&str, &str, &str, &str); 8] = [
     ("new", "Start a new chat", "compose", ""),
+    (
+        "compact",
+        "Summarize earlier messages to free context",
+        "layers",
+        "",
+    ),
     (
         "goal",
         "Keep working until the goal is completely done",
@@ -98,7 +104,7 @@ pub async fn list(pool: &SqlitePool) -> Vec<Command> {
         .filter(|skill| skill.enabled && skill.user_invocable)
         .filter_map(|skill| {
             let name = slug(&skill.name);
-            (!name.is_empty() && name != "new").then(|| Command {
+            (!name.is_empty() && name != "new" && name != "compact").then(|| Command {
                 name,
                 description: if skill.description.trim().is_empty() {
                     skill.name.clone()

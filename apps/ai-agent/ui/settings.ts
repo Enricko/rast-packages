@@ -11,6 +11,7 @@ import { confirmDialog, copyText, errorMessage, modal } from "../../core/ui";
 import { agentAvatar, providerMark } from "./marks";
 import { dailyChart, formatEstimate, usageCard, usageModels, usageTotals } from "./usage";
 import { quotaTable } from "./quota";
+import { createAgentDesk, type DeskData } from "./agents-page";
 import {
   allowanceLimits,
   formatTokens,
@@ -30,7 +31,6 @@ import {
   type SignInFlow,
   type SignInPoll,
   type SignInStarted,
-  type AdminAgent,
   type AdminProvider,
   type ProviderAccount,
   type QuotaAccount,
@@ -50,11 +50,6 @@ import {
   type Skill,
   type Library,
   madeLabel,
-  agentModelLabel,
-  MODEL_TIERS,
-  tierExamples,
-  tierOf,
-  type ModelTier,
   type TopRecommendation,
   liveQuota,
   quotaTone,
@@ -68,6 +63,11 @@ import {
   type GithubView,
   DEFAULT_FILE_LIMIT,
   UPLOAD_FOLDER,
+  EFFORTS,
+  PERMISSION_MODES,
+  permissionMode,
+  type ChatDefaults,
+  type Effort,
 } from "./model";
 
 export interface SettingsView {
@@ -170,10 +170,17 @@ export function mountSettings(options: {
   /** Everyone else sees only their own pages (memory, GitHub). */
   isAdmin: boolean;
   onClose: () => void;
+  onToggleSide?: () => void;
+  onOptionsChanged?: () => void;
+  onTryAgent?: (agentId: string) => void;
+  chatDefaults?: () => ChatDefaults;
+  onChatDefaultsChange?: (next: ChatDefaults) => void;
   openConversation: (id: string) => void;
 }): SettingsView {
   const { ctx, host, isAdmin } = options;
   let page: Page = "home";
+  /** What is drawn now (the page, and what is open in it). */
+  let drawn = "";
   /** A GitHub sign-in in progress: stops its polling. */
   let stopGithubPoll: (() => void) | null = null;
   /** Usage: the account whose use is open (null: everyone's). */
@@ -192,12 +199,54 @@ export function mountSettings(options: {
   let quotaKind = "all";
   /** What the Quota page shows (redrawn when a row is hidden). */
   let quotaData: QuotaOverview | null = null;
+  /** Skills filter state. */
+  let skillQuery = "";
+  let skillFilter: "all" | "auto" | "command" | "off" = "all";
+  /** Prices built-in search state across reloads. */
+  let priceBuiltinQuery = "";
   const stopQuotaTimer = (): void => {
     if (quotaTimer) window.clearInterval(quotaTimer);
     quotaTimer = 0;
   };
   const stops: Array<() => void> = [];
+  const notifyOptionsChanged = (): void => {
+    options.onOptionsChanged?.();
+  };
+  /** The Agents page: it keeps what is being written. */
+  const agentDesk = createAgentDesk({
+    ctx,
+    isAdmin,
+    reload: () => load(true),
+    changed: notifyOptionsChanged,
+    remove: (agent) => remove("agent", agent.name, `/api/ai/agents/${agent.id}`),
+    ...(options.onTryAgent ? { tryAgent: options.onTryAgent } : {}),
+    toTop: () => (body.scrollTop = 0),
+  });
+  function deskData(): DeskData | null {
+    if (!isAdmin) return library && { agents: library.agents, tools: library.tools ?? [], skills: library.skills, providers: [], topModels: 0 };
+    if (!overview) return null;
+    return {
+      agents: overview.agents.map((a) => ({ ...a, maker: makerOf(a.id, "agents"), mine: true })),
+      tools: overview.tools ?? [],
+      skills: overview.skills,
+      providers: overview.providers,
+      topModels: overview.topRecommendations?.length ?? 0,
+    };
+  }
 
+  const sideToggle = options.onToggleSide
+    ? h(
+        "button",
+        {
+          class: "btn btn-ghost btn-icon btn-sm ai-side-toggle ai-set-side-toggle",
+          type: "button",
+          title: "Settings navigation",
+          ariaLabel: "Toggle settings navigation",
+          onClick: () => options.onToggleSide?.(),
+        },
+        iconSvg("menu", 16),
+      )
+    : null;
   const back = h("button", { class: "btn btn-ghost btn-sm ai-set-back", type: "button" }, iconSvg("arrowLeft", 15), h("span", {}, "Chats"));
   const title = h("h2", { class: "ai-set-title" }, "Settings");
   const hint = h("span", { class: "ai-set-subhead" });
@@ -206,8 +255,19 @@ export function mountSettings(options: {
   let providerQuery = "";
   let providerFilter: "all" | "on" | "off" = "all";
   const actions = h("div", { class: "ai-set-actions" });
+  const closeBtn = h(
+    "button",
+    {
+      class: "btn btn-ghost btn-icon btn-sm ai-set-close",
+      type: "button",
+      title: "Close settings (Esc)",
+      ariaLabel: "Close settings",
+      onClick: () => options.onClose(),
+    },
+    iconSvg("close", 15),
+  );
   const body = h("div", { class: "ai-set-body" });
-  host.append(h("header", { class: "ai-set-head" }, back, h("div", { class: "ai-set-titles" }, title, hint), actions), body);
+  host.append(h("header", { class: "ai-set-head" }, sideToggle, back, h("div", { class: "ai-set-titles" }, title, hint), actions, closeBtn), body);
   back.addEventListener("click", () => {
     if (page === "home") options.onClose();
     else if (page === "provider") show("providers");
@@ -217,31 +277,86 @@ export function mountSettings(options: {
     } else show("home");
   });
 
-  async function load(): Promise<void> {
-    library = await ctx.api.get<Library>("/api/ai/library").catch(() => null);
-    if (!isAdmin) {
-      if (!disposed) render();
-      return;
-    }
+  // Escape steps out of nested pages or closes Settings when no dialog/input is active.
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== "Escape" || host.classList.contains("hidden")) return;
+    if (ctx.root.querySelector(".modal-backdrop, .dialog-backdrop, .popover")) return;
+    const tag = (event.target as HTMLElement | null)?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (ctx.root.classList.contains("ai-side-open")) return;
+    event.preventDefault();
+    if (page === "provider") show("providers");
+    else if (page === "usage" && usageUser !== null) {
+      usageUser = null;
+      render();
+    } else options.onClose();
+  };
+  ctx.root.addEventListener("keydown", onKeyDown);
+  stops.push(() => ctx.root.removeEventListener("keydown", onKeyDown));
+
+  // Answers may come in another order than they were asked for: an older one
+  // never replaces a newer one.
+  let asked = 0;
+  let answered = 0;
+  async function load(forceRender = false): Promise<void> {
+    const turn = (asked += 1);
     try {
-      overview = await ctx.api.get<Overview>("/api/ai/admin/overview");
+      const [nextLibrary, nextOverview] = await Promise.all([
+        ctx.api.get<Library>("/api/ai/library").catch(() => null),
+        isAdmin ? ctx.api.get<Overview>("/api/ai/admin/overview") : null,
+      ]);
+      if (turn < answered) return;
+      answered = turn;
+      library = nextLibrary;
+      overview = nextOverview;
     } catch (error) {
-      body.replaceChildren(h("div", { class: "banner banner-error" }, errorMessage(error)));
+      // An agent being written stays where it is.
+      if (page === "agents" && agentDesk.dirty()) ctx.toast.error(errorMessage(error));
+      else body.replaceChildren(h("div", { class: "banner banner-error" }, errorMessage(error)));
       return;
     }
-    if (!disposed) render();
+    if (disposed) return;
+    const desk = deskData();
+    if (!forceRender && page === "agents" && agentDesk.dirty() && desk) {
+      renderNav();
+      agentDesk.refresh(desk);
+    } else render();
   }
 
   /** The settings menu in the sidebar: back to the chats, the overview,
-   * then the pages by group. */
+   * then the pages by group with live count badges. */
   function renderNav(): void {
     const nav = options.nav;
     if (!nav) return;
     const current = page === "provider" ? "providers" : page;
+    const badgeFor = (id: Page): string => {
+      if (id === "providers" && overview) return overview.providers.length ? String(overview.providers.length) : "";
+      if (id === "agents") {
+        const n = isAdmin ? overview?.agents.length : library?.agents.length;
+        return n ? String(n) : "";
+      }
+      if (id === "skills") {
+        const n = isAdmin ? overview?.skills.length : library?.skills.length;
+        return n ? String(n) : "";
+      }
+      if (id === "limits" && overview) return overview.limits.length ? String(overview.limits.length) : "";
+      return "";
+    };
+    const pick = (id: Page) => {
+      ctx.root.classList.remove("ai-side-open");
+      show(id);
+    };
     const item = (id: Page, label: string, icon: string, hue: number) => {
-      const mark = h("span", { class: "ai-set-nav-icon" }, iconSvg(icon, 15));
+      const mark = h("span", { class: "ai-set-nav-icon" }, iconSvg(icon, 14));
       mark.style.setProperty("--tile-hue", String(hue));
-      const button = h("button", { class: `ai-set-nav-item${current === id ? " is-active" : ""}`, type: "button", onClick: () => show(id) }, mark, h("span", {}, label));
+      const count = badgeFor(id);
+      const button = h(
+        "button",
+        { class: `ai-set-nav-item${current === id ? " is-active" : ""}`, type: "button", onClick: () => pick(id) },
+        mark,
+        h("span", { class: "ai-set-nav-text" }, label),
+        count ? h("span", { class: "ai-set-nav-count" }, count) : null,
+      );
       if (current === id) button.setAttribute("aria-current", "page");
       return button;
     };
@@ -260,7 +375,19 @@ export function mountSettings(options: {
         : null;
     });
     nav.replaceChildren(
-      h("button", { class: "ai-set-nav-back", type: "button", onClick: () => options.onClose() }, iconSvg("arrowLeft", 14), h("span", {}, "Back to chats")),
+      h(
+        "button",
+        {
+          class: "ai-set-nav-back",
+          type: "button",
+          onClick: () => {
+            ctx.root.classList.remove("ai-side-open");
+            options.onClose();
+          },
+        },
+        iconSvg("arrowLeft", 14),
+        h("span", {}, "Back to chats"),
+      ),
       item("home", "Overview", "grid", 220),
       ...groups.filter((g): g is HTMLDivElement => g !== null),
     );
@@ -273,7 +400,45 @@ export function mountSettings(options: {
     body.scrollTop = 0;
   }
 
+  /** Where the page is now: how far it and its lists are scrolled, which
+   * sections are open and which field is being typed in. The function it
+   * gives puts that back once the page is drawn again. */
+  function keepPlace(): (scrollOnly?: boolean) => void {
+    const scrolled = () => Array.from(body.querySelectorAll<HTMLElement>(".ai-table-wrap, [data-keep-scroll]"));
+    const top = body.scrollTop;
+    const spots = scrolled().map((el) => ({ top: el.scrollTop, left: el.scrollLeft }));
+    const open = Array.from(body.querySelectorAll("details")).map((d) => d.open);
+    const active = (body.getRootNode() as Document | ShadowRoot).activeElement;
+    const field = active instanceof HTMLElement && body.contains(active) ? active : null;
+    const key = field?.dataset.keep;
+    const typed = field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement ? [field.selectionStart, field.selectionEnd] : null;
+    return (scrollOnly = false) => {
+      if (!scrollOnly) {
+        const details = body.querySelectorAll("details");
+        if (details.length === open.length) details.forEach((d, i) => (d.open = open[i]!));
+        const again = key ? Array.from(body.querySelectorAll<HTMLElement>("[data-keep]")).find((el) => el.dataset.keep === key) : undefined;
+        if (again) {
+          again.focus({ preventScroll: true });
+          if (typed && (again instanceof HTMLInputElement || again instanceof HTMLTextAreaElement)) again.setSelectionRange(typed[0] ?? null, typed[1] ?? null);
+        }
+      }
+      scrolled().forEach((el, i) => {
+        const spot = spots[i];
+        if (!spot) return;
+        el.scrollTop = spot.top;
+        el.scrollLeft = spot.left;
+      });
+      body.scrollTop = top;
+    };
+  }
+
   function render(): void {
+    const now = [page, page === "provider" ? providerId : "", page === "usage" ? (usageUser ?? "") : ""].join(":");
+    const samePage = drawn === now;
+    drawn = now;
+    const restoreScroll = samePage ? keepPlace() : () => undefined;
+    // These two keep what they show until the new figures are there.
+    const keeps = samePage && isAdmin && (page === "quota" || page === "prices") && Boolean(body.childElementCount);
     const label = PAGES.find((p) => p.id === page)?.label;
     title.textContent = page === "provider" ? (overview?.providers.find((p) => p.id === providerId)?.name ?? "Provider") : (label ?? "Settings");
     hint.textContent = page === "provider" ? (overview?.providers.find((p) => p.id === providerId)?.kindLabel ?? "") : (PAGE_HINTS[page] ?? "");
@@ -282,19 +447,32 @@ export function mountSettings(options: {
     // With the menu beside the pages, Back is only for pages inside a page.
     back.classList.toggle("is-top", Boolean(options.nav) && !nested);
     renderNav();
-    actions.replaceChildren();
-    body.replaceChildren();
+    if (!keeps) actions.replaceChildren();
     if (page !== "quota") stopQuotaTimer();
     if (page !== "github") {
       stopGithubPoll?.();
       stopGithubPoll = null;
     }
-    if (page === "memory") return void renderMemory();
-    if (page === "github") return void renderGithub();
+    if (page === "memory") return void renderMemory(samePage ? body.scrollTop : 0);
+    if (page === "github") {
+      body.replaceChildren();
+      return void renderGithub();
+    }
+    if (!keeps) body.replaceChildren();
     if (!isAdmin) {
-      if (page === "agents") return renderLibraryAgents();
-      if (page === "skills") return renderLibrarySkills();
-      return renderPersonalHome();
+      if (page === "agents") {
+        renderAgents();
+        restoreScroll();
+        return;
+      }
+      if (page === "skills") {
+        renderSkills();
+        restoreScroll();
+        return;
+      }
+      renderPersonalHome();
+      restoreScroll();
+      return;
     }
     if (!overview) {
       body.appendChild(h("div", { class: "ai-set-loading muted" }, "Loading…"));
@@ -302,28 +480,50 @@ export function mountSettings(options: {
     }
     switch (page) {
       case "home":
-        return renderHome(overview);
+        renderHome(overview);
+        restoreScroll();
+        return;
       case "providers":
-        return renderProviders(overview);
+        renderProviders(overview);
+        restoreScroll();
+        return;
       case "provider":
-        return renderProvider(overview);
+        renderProvider(overview);
+        restoreScroll();
+        return;
       case "quota":
         // Codex plans are asked as the page opens (once a minute at most).
         return void renderQuota(undefined, true);
       case "agents":
-        return renderAgents(overview);
+        renderAgents();
+        renderTopModels(overview);
+        restoreScroll();
+        return;
       case "skills":
-        return renderSkills(overview);
+        renderSkills();
+        restoreScroll();
+        return;
       case "tools":
-        return renderTools(overview);
+        renderTools(overview);
+        restoreScroll();
+        return;
       case "limits":
-        return renderLimits(overview);
+        renderLimits(overview);
+        restoreScroll();
+        return;
       case "chats":
-        return void renderChats(overview);
+        void renderChats(overview).then(() => restoreScroll(true));
+        restoreScroll();
+        return;
       case "prices":
         return void renderPrices();
       case "usage":
-        return usageUser === null ? renderUsage(overview) : void renderUsageDetail(overview, usageUser);
+        if (usageUser === null) {
+          renderUsage(overview);
+          restoreScroll();
+          return;
+        }
+        return void renderUsageDetail(overview, usageUser).then(() => restoreScroll(true));
     }
   }
 
@@ -352,18 +552,65 @@ export function mountSettings(options: {
       agents: data.agents.length ? h("span", { class: "ai-stack" }, ...data.agents.slice(0, 5).map((a) => agentAvatar(a.name, 22))) : null,
     };
     if (!data.providers.length) body.appendChild(connectFirst());
+    else {
+      // Compact live summary KPI strip across the key admin dimensions.
+      const totalAccounts = data.providers.reduce((sum, p) => sum + Math.max(1, p.accounts?.length ?? 0), 0);
+      const summaryItems: Array<{ label: string; value: string; sub: string; page: Exclude<Page, "home" | "provider">; tone?: "ok" | "muted" }> = [
+        {
+          label: "Providers",
+          value: `${data.providers.length}`,
+          sub: `${totalAccounts} account${totalAccounts === 1 ? "" : "s"} connected`,
+          page: "providers",
+          tone: "ok",
+        },
+        {
+          label: "Library",
+          value: `${data.agents.length} / ${data.skills.length}`,
+          sub: `agents · skills`,
+          page: "agents",
+        },
+        {
+          label: "Usage today",
+          value: formatTokens(usedToday),
+          sub: spentToday > 0 ? `est. ${formatUsd(spentToday)}` : "tokens across accounts",
+          page: "usage",
+        },
+        {
+          label: "Web search",
+          value: data.search.configured ? SEARCH_LABELS[data.search.kind] : "Off",
+          sub: data.browser?.chrome ? "Chrome browser ready" : "Browser not installed",
+          page: "tools",
+          tone: data.search.configured ? "ok" : "muted",
+        },
+      ];
+      body.appendChild(
+        h(
+          "div",
+          { class: "ai-set-summary" },
+          ...summaryItems.map((s) =>
+            h(
+              "button",
+              { class: `ai-set-kpi${s.tone ? ` is-${s.tone}` : ""}`, type: "button", onClick: () => show(s.page) },
+              h("span", { class: "ai-set-kpi-label" }, s.label),
+              h("span", { class: "ai-set-kpi-val" }, s.value),
+              h("span", { class: "ai-set-kpi-sub small muted" }, s.sub),
+            ),
+          ),
+        ),
+      );
+    }
     // The tiles in the menu's groups.
     for (const group of NAV_GROUPS) {
       const grid = h("div", { class: "ai-tiles" });
       for (const id of group.pages) {
         const item = PAGES.find((p) => p.id === id)!;
-        const icon = h("span", { class: "ai-tile-icon" }, iconSvg(item.icon, 20));
+        const icon = h("span", { class: "ai-tile-icon" }, iconSvg(item.icon, 18));
         icon.style.setProperty("--tile-hue", String(item.hue));
         grid.appendChild(
           h(
             "button",
             { class: "ai-tile", type: "button", onClick: () => show(item.id) },
-            h("span", { class: "ai-tile-top" }, icon, peek[item.id] ?? null),
+            h("span", { class: "ai-tile-top" }, icon, peek[item.id] ?? h("span", { class: "ai-tile-chev", ariaHidden: true }, iconSvg("chevronRight", 14))),
             h("span", { class: "ai-tile-label" }, item.label),
             h("span", { class: "ai-tile-value small muted" }, counts[item.id]),
           ),
@@ -426,8 +673,11 @@ export function mountSettings(options: {
     title: string;
     detail: string;
     badge?: string;
+    badges?: string[];
     off?: boolean;
     lead?: HTMLElement;
+    /** A switch beside it. */
+    control?: HTMLElement;
     onClick: () => void;
     onDelete?: () => void;
   }): HTMLElement {
@@ -438,9 +688,10 @@ export function mountSettings(options: {
       h(
         "button",
         { class: "ai-row-main", type: "button", onClick: opts.onClick },
-        h("span", { class: "ai-row-title" }, opts.title, opts.badge ? h("span", { class: "badge" }, opts.badge) : null),
+        h("span", { class: "ai-row-title" }, opts.title, ...[opts.badge, ...(opts.badges ?? [])].filter(Boolean).map((text) => h("span", { class: "badge" }, text))),
         h("span", { class: "ai-row-detail small muted" }, opts.detail),
       ),
+      opts.control,
       opts.onDelete
         ? h(
             "button",
@@ -462,7 +713,8 @@ export function mountSettings(options: {
     if (!ok) return;
     try {
       await ctx.api.del(path);
-      await load();
+      await load(true);
+      notifyOptionsChanged();
     } catch (error) {
       ctx.toast.error(errorMessage(error));
     }
@@ -482,6 +734,7 @@ export function mountSettings(options: {
       placeholder: `Search ${data.kinds.length} providers`,
       value: providerQuery,
       autocomplete: "off",
+      dataset: { keep: "provider-search" },
     });
     const connectedCount = data.providers.length;
     const filters: Array<[typeof providerFilter, string, number]> = [
@@ -489,8 +742,8 @@ export function mountSettings(options: {
       ["on", "Connected", connectedCount],
       ["off", "Not connected", data.kinds.filter((k) => k.group !== "custom" && !data.providers.some((p) => p.kind === k.id)).length],
     ];
-    const chipEls = filters.map(([id, label, count]) =>
-      h(
+    const chipEls: Array<{ id: typeof providerFilter; el: HTMLButtonElement }> = filters.map(([id, label, count]) => {
+      const btn = h(
         "button",
         {
           class: `ai-quota-chip${providerFilter === id ? " is-on" : ""}`,
@@ -498,13 +751,19 @@ export function mountSettings(options: {
           ariaPressed: providerFilter === id,
           onClick: () => {
             providerFilter = id;
-            render();
+            for (const c of chipEls) {
+              const active = c.id === providerFilter;
+              c.el.classList.toggle("is-on", active);
+              c.el.setAttribute("aria-pressed", String(active));
+            }
+            draw();
           },
         },
         h("span", {}, label),
         h("span", { class: "ai-quota-chip-count" }, String(count)),
-      ),
-    );
+      ) as HTMLButtonElement;
+      return { id, el: btn };
+    });
     const sections = h("div", { class: "ai-prov-sections" });
     const draw = () => {
       const q = providerQuery.trim().toLowerCase();
@@ -550,7 +809,7 @@ export function mountSettings(options: {
       providerQuery = search.value;
       draw();
     });
-    body.appendChild(h("div", { class: "ai-prov-toolbar" }, h("label", { class: "ai-search-wrap ai-prov-searchbox" }, iconSvg("search", 14), search), h("div", { class: "ai-quota-chips" }, ...chipEls)));
+    body.appendChild(h("div", { class: "ai-prov-toolbar" }, h("label", { class: "ai-search-wrap ai-prov-searchbox" }, iconSvg("search", 14), search), h("div", { class: "ai-quota-chips" }, ...chipEls.map((c) => c.el))));
     if (!connectedCount) body.appendChild(h("p", { class: "ai-prov-first" }, iconSvg("sparkle", 14), h("span", {}, "Connect a provider below and RAST AI is ready to chat.")));
     body.appendChild(sections);
     draw();
@@ -616,6 +875,7 @@ export function mountSettings(options: {
     try {
       await ctx.api.put(`/api/ai/providers/${p.id}`, { kind: p.kind, name: p.name, baseUrl: p.baseUrl, models: p.models, enabled });
       ctx.toast.success(enabled ? `${p.name} is on` : `${p.name} is off`);
+      notifyOptionsChanged();
     } catch (error) {
       ctx.toast.error(errorMessage(error));
     }
@@ -1039,6 +1299,7 @@ export function mountSettings(options: {
             }
             close();
             await load();
+            notifyOptionsChanged();
           },
         },
       ],
@@ -2013,37 +2274,17 @@ export function mountSettings(options: {
   }
 
   // ------------------------------------------------------------- agents
-  /** Built-in agents first, then by name. */
-  function agentOrder(a: { madeBy?: string; name: string }, b: { madeBy?: string; name: string }): number {
-    const built = Number(b.madeBy === "builtin") - Number(a.madeBy === "builtin");
-    return built || a.name.localeCompare(b.name);
-  }
-
   function makerOf(id: string, kind: "agents" | "skills"): string {
     const list: Array<{ id: string; maker: string }> = library?.[kind] ?? [];
     return list.find((x) => x.id === id)?.maker ?? "";
   }
 
-  function renderAgents(data: Overview): void {
-    addButton("Add agent", () => editAgent(null));
-    rows(
-      [...data.agents].sort(agentOrder).map((a) => {
-        const provider = data.providers.find((p) => p.id === a.providerId);
-        const builtin = a.madeBy === "builtin";
-        const made = madeLabel(a.madeBy, makerOf(a.id, "agents"));
-        const modelText = agentModelLabel(a.model, provider?.name ?? null);
-        return row({
-          title: a.name,
-          lead: agentAvatar(a.name, 30),
-          ...(a.enabled ? (made ? { badge: made } : {}) : { badge: "Off" }),
-          off: !a.enabled,
-          detail: a.description ? `${modelText} · ${a.description}` : modelText,
-          onClick: () => (builtin ? builtinAgent(a) : editAgent(a)),
-          ...(builtin ? {} : { onDelete: () => void remove("agent", a.name, `/api/ai/agents/${a.id}`) }),
-        });
-      }),
-      "No agents yet. RAST AI makes them too when you ask for one in a chat.",
-    );
+  function renderAgents(): void {
+    const data = deskData();
+    body.appendChild(data ? agentDesk.render(data) : h("div", { class: "ai-set-loading muted" }, "Loading…"));
+  }
+
+  function renderTopModels(data: Overview): void {
     // The top models: RAST AI picks among them for subagents by the work,
     // and an agent set to Auto takes one with quota left.
     const tops = data.topRecommendations ?? [];
@@ -2135,128 +2376,6 @@ export function mountSettings(options: {
     });
   }
 
-  /** A built-in agent: what it does, its model, on or off (administrators). */
-  function builtinAgent(agent: AdminAgent): void {
-    const data = overview;
-    if (!data) return;
-    const enabled = switchControl({ label: "On", checked: agent.enabled });
-    const modelField = agentModelField(data.providers, agent.providerId, agent.model);
-    const status = h("div", { class: "field-error", hidden: true });
-    modal({
-      within: ctx.root,
-      title: agent.name,
-      body: h(
-        "div",
-        { class: "ai-form" },
-        h("p", {}, agent.description),
-        h("p", { class: "small muted" }, agent.tools ? "Reads only: files, the server, the web and GitHub." : "Every tool of the account it works for."),
-        modelField.el,
-        enabled.el,
-        status,
-      ),
-      actions: [
-        { label: "Cancel", variant: "ghost", onClick: () => undefined },
-        {
-          label: "Save",
-          variant: "primary",
-          keepOpen: true,
-          onClick: async (close) => {
-            try {
-              await ctx.api.put(`/api/ai/agents/${agent.id}`, agentPayload(agent, { enabled: enabled.isChecked(), ...modelField.value() }));
-            } catch (error) {
-              formError(status, error);
-            }
-            close();
-            await load();
-          },
-        },
-      ],
-    });
-  }
-
-  /** An agent as PUT /api/ai/agents/{id} takes it, with `changes`. */
-  function agentPayload(agent: AdminAgent, changes: Partial<AdminAgent>): Record<string, unknown> {
-    const a = { ...agent, ...changes };
-    return {
-      name: a.name,
-      description: a.description,
-      systemPrompt: a.systemPrompt ?? "",
-      providerId: a.providerId,
-      model: a.model ?? "",
-      skills: a.skills ?? [],
-      tools: a.tools,
-      temperature: a.temperature,
-      maxOutputTokens: a.maxOutputTokens,
-      enabled: a.enabled,
-    };
-  }
-
-  /** Everyone's view of the agents: theirs (RAST AI made them for them)
-   * to change, the others to read. */
-  function renderLibraryAgents(): void {
-    if (!library) {
-      body.appendChild(h("div", { class: "ai-set-loading muted" }, "Loading…"));
-      return;
-    }
-    rows(
-      [...library.agents].sort(agentOrder).map((a) =>
-        row({
-          title: a.name,
-          lead: agentAvatar(a.name, 30),
-          ...(madeLabel(a.madeBy, a.maker) ? { badge: madeLabel(a.madeBy, a.maker) } : {}),
-          detail: a.description || "An agent",
-          onClick: () => (a.mine ? editOwnAgent(a) : viewItem(a.name, a.description, a.systemPrompt ?? "")),
-          ...(a.mine ? { onDelete: () => void remove("agent", a.name, `/api/ai/agents/${a.id}`) } : {}),
-        }),
-      ),
-      "No agents yet. Ask RAST AI for one in a chat, e.g. \"make an agent that reviews code\".",
-    );
-  }
-
-  /** An agent RAST AI made for this account: its name, when to use it and
-   * how it works. */
-  function editOwnAgent(agent: AdminAgent): void {
-    const name = h("input", { class: "input", value: agent.name, autocomplete: "off" });
-    const description = h("input", { class: "input", value: agent.description, autocomplete: "off", placeholder: "When to use it" });
-    const prompt = h("textarea", { class: "textarea ai-prompt", rows: 8 });
-    prompt.value = agent.systemPrompt ?? "";
-    const enabled = switchControl({ label: "On", checked: agent.enabled });
-    const status = h("div", { class: "field-error", hidden: true });
-    modal({
-      within: ctx.root,
-      title: agent.name,
-      wide: true,
-      body: h(
-        "div",
-        { class: "ai-form" },
-        h("label", { class: "field" }, h("span", { class: "field-label" }, "Name"), name),
-        h("label", { class: "field" }, h("span", { class: "field-label" }, "When to use it"), description),
-        h("label", { class: "field" }, h("span", { class: "field-label" }, "Instructions"), prompt),
-        enabled.el,
-        status,
-      ),
-      actions: [
-        { label: "Cancel", variant: "ghost", onClick: () => undefined },
-        {
-          label: "Save",
-          variant: "primary",
-          keepOpen: true,
-          onClick: async (close) => {
-            status.hidden = true;
-            const changes = { name: name.value.trim(), description: description.value.trim(), systemPrompt: prompt.value, enabled: enabled.isChecked() };
-            try {
-              await ctx.api.put(`/api/ai/agents/${agent.id}`, agentPayload(agent, changes));
-            } catch (error) {
-              formError(status, error);
-            }
-            close();
-            await load();
-          },
-        },
-      ],
-    });
-  }
-
   /** Something another account made, to read. */
   function viewItem(title: string, description: string, text: string): void {
     modal({
@@ -2271,177 +2390,6 @@ export function mountSettings(options: {
       ),
       actions: [{ label: "Close", variant: "ghost", onClick: () => undefined }],
     });
-  }
-
-  function editAgent(existing: AdminAgent | null): void {
-    const data = overview;
-    if (!data) return;
-    const name = h("input", { class: "input", value: existing?.name ?? "", autocomplete: "off", placeholder: "e.g. Writer" });
-    const description = h("input", { class: "input", value: existing?.description ?? "", autocomplete: "off", placeholder: "Shown to people choosing an agent" });
-    // New agents start on the chat's model, as Claude Code's do.
-    const modelField = agentModelField(data.providers, existing?.providerId ?? null, existing ? existing.model : "inherit");
-    const prompt = h("textarea", {
-      class: "textarea ai-prompt",
-      rows: 7,
-      placeholder: "Who the agent is and how it answers, e.g. \"You are a friendly writing coach…\"",
-    });
-    prompt.value = existing?.systemPrompt ?? "";
-    const skillBoxes = data.skills.map((skill) => {
-      const box = h("input", { type: "checkbox", checked: existing?.skills.includes(skill.id) ?? false });
-      return { skill, box, el: h("label", { class: "ai-check" }, box, h("span", {}, skill.name)) };
-    });
-    const toolBoxes = data.tools.map((tool) => {
-      const box = h("input", { type: "checkbox", checked: existing?.tools ? existing.tools.includes(tool.name) : true });
-      return { tool, box, el: h("label", { class: "ai-check" }, box, h("span", {}, tool.label)) };
-    });
-    const temperature = h("input", { class: "input", inputMode: "decimal", value: existing?.temperature?.toString() ?? "", placeholder: "Default" });
-    const maxTokens = h("input", { class: "input", inputMode: "numeric", value: existing?.maxOutputTokens?.toString() ?? "", placeholder: "Default" });
-    const enabled = switchControl({ label: "On", checked: existing?.enabled ?? true });
-    const status = h("div", { class: "field-error", hidden: true });
-    const form = h(
-      "div",
-      { class: "ai-form" },
-      h("label", { class: "field" }, h("span", { class: "field-label" }, "Name"), name),
-      h("label", { class: "field" }, h("span", { class: "field-label" }, "Description"), description),
-      modelField.el,
-      h("label", { class: "field" }, h("span", { class: "field-label" }, "Personality"), prompt),
-      skillBoxes.length
-        ? h("div", { class: "field" }, h("span", { class: "field-label" }, "Skills"), h("div", { class: "ai-checks" }, ...skillBoxes.map((s) => s.el)))
-        : null,
-      h(
-        "div",
-        { class: "field" },
-        h("span", { class: "field-label" }, "Tools"),
-        h("div", { class: "ai-checks" }, ...toolBoxes.map((t) => t.el)),
-        h("span", { class: "field-hint" }, "Only those the person chatting may use; each call asks them first."),
-      ),
-      h(
-        "div",
-        { class: "ai-form-row" },
-        h("label", { class: "field" }, h("span", { class: "field-label" }, "Temperature"), temperature, h("span", { class: "field-hint" }, "0 (focused) to 2 (creative)")),
-        h("label", { class: "field" }, h("span", { class: "field-label" }, "Longest answer"), maxTokens, h("span", { class: "field-hint" }, "Tokens")),
-      ),
-      enabled.el,
-      status,
-    );
-    modal({
-      within: ctx.root,
-      title: existing ? existing.name : "Add agent",
-      body: form,
-      wide: true,
-      actions: [
-        { label: "Cancel", variant: "ghost", onClick: () => undefined },
-        {
-          label: existing ? "Save" : "Add",
-          variant: "primary",
-          keepOpen: true,
-          onClick: async (close) => {
-            status.hidden = true;
-            const temp = numberOrNull(temperature.value);
-            const max = numberOrNull(maxTokens.value);
-            if (Number.isNaN(temp) || Number.isNaN(max)) formError(status, new Error("Temperature and answer length are numbers."));
-            const payload = {
-              name: name.value.trim(),
-              description: description.value.trim(),
-              systemPrompt: prompt.value,
-              ...modelField.value(),
-              skills: skillBoxes.filter((s) => s.box.checked).map((s) => s.skill.id),
-              tools: toolBoxes.every((t) => t.box.checked) ? null : toolBoxes.filter((t) => t.box.checked).map((t) => t.tool.name),
-              temperature: temp,
-              maxOutputTokens: max,
-              enabled: enabled.isChecked(),
-            };
-            try {
-              if (existing) await ctx.api.put(`/api/ai/agents/${existing.id}`, payload);
-              else await ctx.api.post("/api/ai/agents", payload);
-            } catch (error) {
-              formError(status, error);
-            }
-            close();
-            await load();
-          },
-        },
-      ],
-    });
-  }
-
-  /** An agent's model, as Claude Code offers a subagent's: the chat's, a
-   * fast or a strong one picked among the chat's provider's models, or one
-   * model by name. */
-  function agentModelField(
-    providers: AdminProvider[],
-    providerId: string | null,
-    model: string,
-  ): { el: HTMLElement; value: () => { providerId: string | null; model: string } } {
-    const initial = tierOf(model) ?? (model.trim() ? "model" : "inherit");
-    let choice: ModelTier | "model" = initial;
-    const provider = h("select", { class: "select" });
-    for (const p of providers) provider.appendChild(h("option", { value: p.id }, p.name));
-    provider.value = providerId && providers.some((p) => p.id === providerId) ? providerId : (providers[0]?.id ?? "");
-    const named = h("select", { class: "select" });
-    const fillModels = (keep: string) => {
-      const p = providers.find((x) => x.id === provider.value);
-      const models = p?.models ?? [];
-      named.replaceChildren(
-        ...models.map((m) => {
-          const tag = m === p?.recommended?.strong ? " · strong" : m === p?.recommended?.fast ? " · fast" : "";
-          return h("option", { value: m }, `${m}${tag}`);
-        }),
-      );
-      if (keep && !models.includes(keep)) named.prepend(h("option", { value: keep }, keep));
-      named.value = keep || (models[0] ?? "");
-    };
-    fillModels(initial === "model" ? model.trim() : "");
-    provider.addEventListener("change", () => fillModels(""));
-    const pick = h("div", { class: "ai-form-row ai-model-pick" }, provider, named);
-    const tops = overview?.topRecommendations?.length ?? 0;
-    const options: Array<{ id: ModelTier | "model"; label: string; hint: string; example?: string }> = [
-      ...MODEL_TIERS.map((t) => {
-        const example =
-          t.id === "inherit" ? undefined : t.id === "auto" ? (tops ? `${tops} top model${tops === 1 ? "" : "s"}` : undefined) : tierExamples(providers, t.id, 1)[0];
-        return { id: t.id, label: t.label, hint: t.hint, example };
-      }),
-      { id: "model", label: "One model", hint: "Always this provider and model" },
-    ];
-    const name = `ai-model-${Math.random().toString(36).slice(2)}`;
-    const cards = options.map((o) => {
-      const radio = h("input", { type: "radio", name, checked: o.id === choice });
-      radio.addEventListener("change", () => {
-        choice = o.id;
-        draw();
-      });
-      return {
-        o,
-        el: h(
-          "label",
-          { class: "ai-tier", title: o.example ? `For example ${o.example}` : o.hint },
-          radio,
-          h(
-            "span",
-            { class: "ai-tier-text" },
-            h("span", { class: "ai-tier-name" }, o.label),
-            h("span", { class: "small muted" }, o.hint),
-            o.example ? h("span", { class: "ai-tier-example" }, o.example.replace(/ \(.*\)$/, "")) : null,
-          ),
-        ),
-      };
-    });
-    const draw = () => {
-      for (const c of cards) c.el.classList.toggle("is-on", c.o.id === choice);
-      pick.classList.toggle("hidden", choice !== "model");
-    };
-    draw();
-    return {
-      el: h(
-        "div",
-        { class: "field" },
-        h("span", { class: "field-label" }, "Model"),
-        h("div", { class: "ai-tiers" }, ...cards.map((c) => c.el)),
-        pick,
-        h("span", { class: "field-hint" }, "Auto takes a top model with quota left. Fast and Strong pick among the chat provider's models with limits left."),
-      ),
-      value: () => (choice === "model" ? { providerId: provider.value || null, model: named.value } : { providerId: null, model: choice }),
-    };
   }
 
   // -------------------------------------------------------------- tools
@@ -2568,8 +2516,81 @@ export function mountSettings(options: {
         }
       },
     });
+    // Per-account new-chat defaults (Effort & Permission mode) via PUT /api/ai/chat-defaults.
+    let defaultsCard: HTMLElement | null = null;
+    if (options.chatDefaults) {
+      let curDefaults = options.chatDefaults();
+      const effortWrap = h("div", { class: "ai-def-seg", role: "radiogroup", ariaLabel: "Default thinking effort" });
+      const modeSelect = h("select", { class: "select select-sm ai-def-select", ariaLabel: "Default permission mode" }) as HTMLSelectElement;
+      for (const m of PERMISSION_MODES) {
+        modeSelect.appendChild(h("option", { value: m.id }, `${m.label} (${m.short})`));
+      }
+      const syncDefaultsUi = () => {
+        effortWrap.replaceChildren(
+          ...EFFORTS.map((e) =>
+            h(
+              "button",
+              {
+                class: `ai-def-seg-btn${(curDefaults.effort ?? "") === e.id ? " is-active" : ""}`,
+                type: "button",
+                title: e.hint,
+                onClick: () => void saveDefaults({ effort: e.id }),
+              },
+              e.label,
+            ),
+          ),
+        );
+        const matched = permissionMode(curDefaults.allowedTools ?? []);
+        modeSelect.value = matched?.id ?? "ask";
+      };
+      const saveDefaults = async (patch: { effort?: Effort; allowedTools?: string[] }) => {
+        try {
+          const saved = await ctx.api.put<{ chatDefaults: ChatDefaults }>("/api/ai/chat-defaults", patch);
+          curDefaults = saved.chatDefaults;
+          options.onChatDefaultsChange?.(saved.chatDefaults);
+          syncDefaultsUi();
+          ctx.toast.success("New chat defaults saved.");
+        } catch (error) {
+          ctx.toast.error(errorMessage(error));
+          syncDefaultsUi();
+        }
+      };
+      modeSelect.addEventListener("change", () => {
+        const picked = PERMISSION_MODES.find((m) => m.id === modeSelect.value);
+        if (picked) void saveDefaults({ allowedTools: [...picked.tools] });
+      });
+      syncDefaultsUi();
+      defaultsCard = h(
+        "div",
+        { class: "ai-defaults-card" },
+        h(
+          "div",
+          { class: "ai-def-row" },
+          h(
+            "div",
+            { class: "ai-def-copy" },
+            h("span", { class: "ai-row-title" }, "Default thinking effort"),
+            h("span", { class: "small muted" }, "Applied automatically to every new chat; switch anytime from the composer bar."),
+          ),
+          effortWrap,
+        ),
+        h(
+          "div",
+          { class: "ai-def-row" },
+          h(
+            "div",
+            { class: "ai-def-copy" },
+            h("span", { class: "ai-row-title" }, "Default permissions"),
+            h("span", { class: "small muted" }, "Starting tool mode for new chats (Shift+Tab cycles safe modes inside any chat)."),
+          ),
+          modeSelect,
+        ),
+      );
+    }
+
     body.append(
       h("h3", { class: "ai-set-subtitle" }, "Chats"),
+      ...(defaultsCard ? [defaultsCard] : []),
       h("div", { class: "ai-set-switch" }, suggest.el),
       h(
         "div",
@@ -2659,45 +2680,122 @@ export function mountSettings(options: {
   }
 
   // ------------------------------------------------------------- skills
-  function renderSkills(data: Overview): void {
-    addButton("Add skill", () => editSkill(null));
-    rows(
-      data.skills.map((s) => {
-        const used = data.agents.filter((a) => a.skills.includes(s.id)).length;
-        const made = madeLabel(s.madeBy, makerOf(s.id, "skills"));
-        const on = s.enabled !== false;
-        return row({
-          title: s.name,
-          ...(on ? (made ? { badge: made } : {}) : { badge: "Off" }),
-          off: !on,
-          detail: s.description || `${used} agent${used === 1 ? "" : "s"}`,
-          onClick: () => editSkill(s),
-          onDelete: () => void remove("skill", s.name, `/api/ai/skills/${s.id}`),
-        });
-      }),
-      "No skills yet. A skill is how to do something, e.g. how to write release notes: RAST AI picks it when it fits, and makes new ones when you ask it to remember a way of working.",
-    );
-  }
-
-  /** Everyone's view of the skills: theirs (RAST AI made them for them)
-   * to change, the others to read. */
-  function renderLibrarySkills(): void {
-    if (!library) {
+  /** The skills, for everyone: an administrator changes any, others those
+   * RAST AI made for them. */
+  function renderSkills(): void {
+    const skills: Array<Skill & { maker: string; mine: boolean }> | null = isAdmin
+      ? (overview?.skills.map((s) => ({ ...s, maker: makerOf(s.id, "skills"), mine: true })) ?? null)
+      : (library?.skills ?? null);
+    if (!skills) {
       body.appendChild(h("div", { class: "ai-set-loading muted" }, "Loading…"));
       return;
     }
-    rows(
-      library.skills.map((s) =>
-        row({
-          title: s.name,
-          ...(madeLabel(s.madeBy, s.maker) ? { badge: madeLabel(s.madeBy, s.maker) } : {}),
-          detail: s.description || "A skill",
-          onClick: () => (s.mine ? editSkill(s) : viewItem(s.name, s.description, s.instructions)),
-          ...(s.mine ? { onDelete: () => void remove("skill", s.name, `/api/ai/skills/${s.id}`) } : {}),
-        }),
-      ),
-      "No skills yet. Ask RAST AI to remember how to do something, and it saves it as a skill.",
+    if (isAdmin) addButton("Add skill", () => editSkill(null));
+    if (!skills.length) {
+      rows(
+        [],
+        isAdmin
+          ? "No skills yet. A skill is how to do something, e.g. how to write release notes: RAST AI picks it when it fits, and makes new ones when you ask it to remember a way of working."
+          : "No skills yet. Ask RAST AI to remember how to do something, and it saves it as a skill.",
+      );
+      return;
+    }
+    const on = (s: Skill) => s.enabled !== false;
+    const tests: Record<typeof skillFilter, (s: Skill) => boolean> = {
+      all: () => true,
+      auto: (s) => on(s) && s.modelInvocable !== false,
+      command: (s) => on(s) && s.userInvocable !== false,
+      off: (s) => !on(s),
+    };
+    const search = h("input", {
+      class: "ai-search",
+      type: "search",
+      placeholder: `Search ${skills.length} skill${skills.length === 1 ? "" : "s"}`,
+      ariaLabel: "Search skills",
+      value: skillQuery,
+      autocomplete: "off",
+      dataset: { keep: "skill-search" },
+    });
+    search.addEventListener("input", () => {
+      skillQuery = search.value;
+      draw();
+    });
+    const filters: Array<[typeof skillFilter, string, string]> = [
+      ["all", "All", "Every skill"],
+      ["auto", "Automatic", "RAST AI picks it when it fits"],
+      ["command", "/command", "People start it with a / command"],
+      ["off", "Off", "Turned off"],
+    ];
+    const chips = filters
+      // Everyone else's list has only skills that are on.
+      .filter(([id]) => isAdmin || id !== "off")
+      .map(([id, label, title]) => ({
+        id,
+        el: h(
+          "button",
+          {
+            class: "ai-quota-chip",
+            type: "button",
+            title,
+            onClick: () => {
+              skillFilter = id;
+              draw();
+            },
+          },
+          h("span", {}, label),
+          h("span", { class: "ai-quota-chip-count" }, String(skills.filter(tests[id]).length)),
+        ),
+      }));
+    const list = h("div", { class: "ai-rows" });
+    const draw = () => {
+      for (const chip of chips) {
+        chip.el.classList.toggle("is-on", chip.id === skillFilter);
+        chip.el.setAttribute("aria-pressed", String(chip.id === skillFilter));
+      }
+      const q = skillQuery.trim().toLowerCase();
+      const shown = skills.filter((s) => tests[skillFilter](s) && (!q || `${s.name} ${s.description}`.toLowerCase().includes(q)));
+      list.replaceChildren(...shown.map(skillRow));
+      if (!shown.length) list.appendChild(h("p", { class: "ai-set-empty ai-rows-none muted" }, "Nothing matches."));
+    };
+    body.append(
+      h("div", { class: "ai-prov-toolbar" }, h("label", { class: "ai-search-wrap ai-prov-searchbox" }, iconSvg("search", 14), search), h("div", { class: "ai-quota-chips", role: "group", ariaLabel: "Show skills" }, ...chips.map((c) => c.el))),
+      list,
     );
+    draw();
+  }
+
+  function skillRow(s: Skill & { maker: string; mine: boolean }): HTMLElement {
+    const on = s.enabled !== false;
+    const used = overview?.agents.filter((a) => a.skills?.includes(s.id)).length ?? 0;
+    const command = s.name.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "");
+    const toggle = s.mine ? switchControl({ label: `${s.name} on`, checked: on, onChange: (next) => void setSkillEnabled(s, next) }) : null;
+    toggle?.el.classList.add("ai-account-switch");
+    return row({
+      title: s.name,
+      badges: [madeLabel(s.madeBy, s.maker), on && s.userInvocable !== false && command ? `/${command}` : "", on && s.modelInvocable !== false ? "Automatic" : ""],
+      off: !on,
+      detail: s.description || (used ? `${used} agent${used === 1 ? "" : "s"}` : "A skill"),
+      ...(toggle ? { control: toggle.el } : {}),
+      onClick: () => (s.mine ? editSkill(s) : viewItem(s.name, s.description, s.instructions)),
+      ...(s.mine ? { onDelete: () => void remove("skill", s.name, `/api/ai/skills/${s.id}`) } : {}),
+    });
+  }
+
+  async function setSkillEnabled(s: Skill, enabled: boolean): Promise<void> {
+    try {
+      await ctx.api.put(`/api/ai/skills/${s.id}`, {
+        name: s.name,
+        description: s.description,
+        instructions: s.instructions,
+        enabled,
+        modelInvocable: s.modelInvocable ?? true,
+        userInvocable: s.userInvocable ?? true,
+      });
+      notifyOptionsChanged();
+    } catch (error) {
+      ctx.toast.error(errorMessage(error));
+    }
+    await load();
   }
 
   function editSkill(existing: Skill | null): void {
@@ -2748,6 +2846,7 @@ export function mountSettings(options: {
             }
             close();
             await load();
+            notifyOptionsChanged();
           },
         },
       ],
@@ -2759,8 +2858,8 @@ export function mountSettings(options: {
     if (subject === "default") return "Everyone";
     const [kind, raw] = subject.split(":");
     const id = Number(raw);
-    if (kind === "group") return `Group ${data.groups.find((g) => g.id === id)?.name ?? `#${id}`}`;
-    const user = data.users.find((u) => u.id === id);
+    if (kind === "group") return `Group ${(data.groups ?? []).find((g) => g.id === id)?.name ?? `#${id}`}`;
+    const user = (data.users ?? []).find((u) => u.id === id);
     return user ? user.displayName || user.username : `Account #${id}`;
   }
 
@@ -2818,8 +2917,8 @@ export function mountSettings(options: {
       if (existing ? value === existing.subject : !taken.has(value)) who.appendChild(h("option", { value }, label));
     };
     addOption("default", "Everyone");
-    for (const g of data.groups) addOption(`group:${g.id}`, `Group: ${g.name}`);
-    for (const u of data.users.filter((x) => !x.isAdmin)) addOption(`user:${u.id}`, `Account: ${u.displayName || u.username}`);
+    for (const g of data.groups ?? []) addOption(`group:${g.id}`, `Group: ${g.name}`);
+    for (const u of (data.users ?? []).filter((x) => !x.isAdmin)) addOption(`user:${u.id}`, `Account: ${u.displayName || u.username}`);
     who.disabled = Boolean(existing);
     if (!who.options.length) {
       ctx.toast.info("Every account and group already has a rule.");
@@ -2907,9 +3006,9 @@ export function mountSettings(options: {
 
   async function renderChats(data: Overview): Promise<void> {
     const userSelect = h("select", { class: "select select-sm", ariaLabel: "Account" }, h("option", { value: "" }, "All accounts"));
-    for (const u of data.users) userSelect.appendChild(h("option", { value: String(u.id) }, u.displayName || u.username));
+    for (const u of data.users ?? []) userSelect.appendChild(h("option", { value: String(u.id) }, u.displayName || u.username));
     userSelect.value = chatUser;
-    const searchInput = h("input", { class: "input input-sm", type: "search", placeholder: "Search", value: chatQuery, autocomplete: "off" });
+    const searchInput = h("input", { class: "input input-sm", type: "search", placeholder: "Search", ariaLabel: "Search chats", value: chatQuery, autocomplete: "off", dataset: { keep: "chat-search" } });
     const listEl = h("div", { class: "ai-rows" });
     body.append(h("div", { class: "ai-set-filters" }, userSelect, searchInput), listEl);
     let timer = 0;
@@ -2953,7 +3052,8 @@ export function mountSettings(options: {
    * account, which opens its own page. */
   function renderUsage(data: Overview): void {
     const none = { today: 0, week: 0, month: 0, costToday: 0, costWeek: 0, costMonth: 0, lastAt: 0 };
-    const rowsData = data.users
+    const users = data.users ?? [];
+    const rowsData = users
       .map((u) => ({ u, used: data.usage.find((x) => x.userId === u.id) ?? { ...none, userId: u.id } }))
       .sort(
         (a, b) =>
@@ -2970,7 +3070,7 @@ export function mountSettings(options: {
         card("Today", sum((u) => u.today), sum((u) => u.estimateToday), sum((u) => u.costToday)),
         card("This week", sum((u) => u.week), sum((u) => u.estimateWeek), sum((u) => u.costWeek)),
         card("This month", sum((u) => u.month), sum((u) => u.estimateMonth), sum((u) => u.costMonth)),
-        usageCard("Accounts that used it", String(data.usage.filter((u) => u.month > 0).length), `of ${data.users.length} this month`),
+        usageCard("Accounts that used it", String(data.usage.filter((u) => u.month > 0).length), `of ${users.length} this month`),
       ),
     );
 
@@ -3079,7 +3179,7 @@ export function mountSettings(options: {
 
   async function renderPrices(listing?: PriceListing): Promise<void> {
     if (!listing) {
-      body.appendChild(h("div", { class: "ai-set-loading muted" }, "Loading…"));
+      if (!body.childElementCount) body.appendChild(h("div", { class: "ai-set-loading muted" }, "Loading…"));
       try {
         listing = await ctx.api.get<PriceListing>("/api/ai/prices");
       } catch (error) {
@@ -3089,6 +3189,7 @@ export function mountSettings(options: {
       if (disposed || page !== "prices") return;
     }
     const data = listing;
+    const restore = body.querySelector(".ai-price-note") ? keepPlace() : null;
     actions.replaceChildren();
     body.replaceChildren();
     const refresh = h("button", { class: "btn btn-sm", type: "button" }, iconSvg("refresh", 13), h("span", {}, "Update prices"));
@@ -3156,12 +3257,13 @@ export function mountSettings(options: {
       );
     }
     body.appendChild(builtInList(data));
+    restore?.();
   }
 
   /** The built-in list, searchable. */
   function builtInList(data: PriceListing): HTMLElement {
     const all = [...data.builtIn.models.map((p) => ({ ...p, key: p.name ?? "", isPattern: false })), ...data.builtIn.patterns.map((p) => ({ ...p, key: p.pattern ?? "", isPattern: true }))];
-    const search = h("input", { class: "input input-sm ai-price-search", type: "search", placeholder: `Search ${all.length} names and patterns`, ariaLabel: "Search the built-in prices", spellcheck: false });
+    const search = h("input", { class: "input input-sm ai-price-search", type: "search", placeholder: `Search ${all.length} names and patterns`, ariaLabel: "Search the built-in prices", spellcheck: false, value: priceBuiltinQuery, dataset: { keep: "price-search" } });
     const tbody = h("tbody", {});
     const draw = () => {
       const q = search.value.trim().toLowerCase();
@@ -3178,7 +3280,10 @@ export function mountSettings(options: {
       );
       if (!shown.length) tbody.appendChild(h("tr", {}, h("td", { class: "muted", colspan: 5 }, "Nothing matches.")));
     };
-    search.addEventListener("input", draw);
+    search.addEventListener("input", () => {
+      priceBuiltinQuery = search.value;
+      draw();
+    });
     draw();
     return h(
       "details",
@@ -3272,7 +3377,7 @@ export function mountSettings(options: {
   }
 
   async function renderUsageDetail(data: Overview, userId: number): Promise<void> {
-    const account = data.users.find((u) => u.id === userId);
+    const account = (data.users ?? []).find((u) => u.id === userId);
     title.textContent = account ? account.displayName || account.username : "Usage";
     body.appendChild(h("div", { class: "ai-set-loading muted" }, "Loading…"));
     let detail: UsageDetail;
@@ -3539,9 +3644,11 @@ export function mountSettings(options: {
     );
   }
 
-  async function renderMemory(): Promise<void> {
+  async function renderMemory(restoreTop = 0): Promise<void> {
+    // Same-page reloads (forget / edit) keep the old content until the new data
+    // arrives, so the page does not flash "Loading…" or snap to the top.
     const loading = h("div", { class: "ai-set-loading muted" }, "Loading…");
-    body.appendChild(loading);
+    if (!restoreTop) body.replaceChildren(loading);
     let data: MemoryView;
     let spaces: Space[] = [];
     try {
@@ -3549,12 +3656,18 @@ export function mountSettings(options: {
       if (memoryGroup && !spaces.some((space) => space.groupId === memoryGroup)) memoryGroup = null;
       data = await ctx.api.get<MemoryView>(`/api/ai/memory${memoryQuery()}`);
     } catch (error) {
-      loading.replaceWith(h("div", { class: "banner banner-error" }, errorMessage(error)));
+      const banner = h("div", { class: "banner banner-error" }, errorMessage(error));
+      if (disposed || page !== "memory") return;
+      if (loading.isConnected) loading.replaceWith(banner);
+      else if (body.firstElementChild?.matches(".banner-error")) body.firstElementChild.replaceWith(banner);
+      else body.prepend(banner);
       return;
     }
     if (disposed || page !== "memory") return;
-    loading.remove();
+    body.replaceChildren();
+    actions.replaceChildren();
     addButton("Add", () => editMemory(data, null));
+    if (restoreTop) window.requestAnimationFrame(() => (body.scrollTop = restoreTop));
     const group = spaces.find((space) => space.groupId === memoryGroup) ?? null;
     // Yours, or a group's (shared by its members, kept in its chats).
     if (spaces.length) {

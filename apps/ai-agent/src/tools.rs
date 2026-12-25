@@ -91,6 +91,32 @@ pub const GITHUB_COMMIT: &str = "github_commit";
 /// questions, notes and chats).
 const ALWAYS_KEPT: [&str; 5] = [ASK, MEMORY, SEARCH_CHATS, READ_CHAT, SKILL];
 
+/// Tools permitted while server-enforced Plan mode is active: strictly
+/// read-only inspection, web research, questions, memory/chat lookup,
+/// artifacts, skills, and read-only job/subagent views. All file writes,
+/// shell commands, browser automation, app mutations, GitHub mutations,
+/// and spawning/saving tools are stripped.
+pub const PLAN_SAFE: [&str; 18] = [
+    LIST_FILES,
+    READ_FILE,
+    SEARCH_FILES,
+    LIST_SERVER_FILES,
+    READ_SERVER_FILE,
+    WEB_SEARCH,
+    FETCH_URL,
+    GITHUB,
+    ARTIFACT,
+    ASK,
+    MEMORY,
+    SEARCH_CHATS,
+    READ_CHAT,
+    SKILL,
+    JOB_LIST,
+    JOB_OUTPUT,
+    LIST_AGENTS,
+    WAIT_AGENTS,
+];
+
 /// Every tool, in the order agents' settings list them.
 pub const ALL: [&str; 29] = [
     LIST_FILES,
@@ -355,6 +381,14 @@ impl Available {
     /// Focus on a workspace (see [`super::workspace`]).
     pub fn in_workspace(mut self, workspace: Option<super::workspace::Scope>) -> Self {
         self.workspace = workspace.map(|w| w.with_shell(self.shell, self.home_on_disk.as_deref()));
+        self
+    }
+
+    /// Enforce server-side read-only Plan mode: strip all mutating, shell,
+    /// browser, app-control, GitHub-mutation, and agent-spawning tools.
+    pub fn in_plan_mode(mut self) -> Self {
+        self.names.retain(|name| PLAN_SAFE.contains(name));
+        self.shell = None;
         self
     }
 

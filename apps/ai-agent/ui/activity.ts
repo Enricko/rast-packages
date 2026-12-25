@@ -989,6 +989,8 @@ export function createActivityPanelView(cb: ActivityCallbacks): ActivityPanelVie
       );
     }
 
+    const prevScrollTop = listWrap.scrollTop;
+    const prevBodyTop = body.scrollTop;
     if (!sections.length) {
       listWrap.replaceChildren(
         h(
@@ -1005,6 +1007,8 @@ export function createActivityPanelView(cb: ActivityCallbacks): ActivityPanelVie
     }
 
     listWrap.replaceChildren(...sections);
+    listWrap.scrollTop = prevScrollTop;
+    body.scrollTop = prevBodyTop;
   }
 
   render();
@@ -1203,6 +1207,7 @@ export function createSubagentPanelView(
       msgsEl.replaceChildren(h("p", { class: "small muted ai-act-empty" }, "Loading live stream…"));
       return;
     }
+    const prevTop = msgsEl.scrollTop;
     const wasAtBottom = msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight < 64;
     const nodes: HTMLElement[] = [];
     for (const msg of detail.messages) {
@@ -1292,6 +1297,8 @@ export function createSubagentPanelView(
     }
     if (stickBottom && wasAtBottom) {
       msgsEl.scrollTop = msgsEl.scrollHeight;
+    } else {
+      msgsEl.scrollTop = prevTop;
     }
   }
 

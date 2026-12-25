@@ -86,6 +86,7 @@ export function createTrajectoryView(cb: HarnessViewCallbacks): LiveHarnessView 
   let admin = false;
   let filter: "all" | "subagents" | "tools" | "jobs" = "all";
   let raf = 0;
+  let lastSig = "";
 
   const filterBar = h("div", { class: "ai-harness-toolbar" });
   const listEl = h("div", { class: "ai-traj-list" });
@@ -277,6 +278,33 @@ export function createTrajectoryView(cb: HarnessViewCallbacks): LiveHarnessView 
     const msgs = latest?.messages ?? [];
     const readOnly = Boolean(latest?.readOnly);
 
+    const anyLive = Boolean(
+      latest &&
+        (latest.conversation.running ||
+          subs.some((s) => s.running) ||
+          jobs.some((j) => j.status === "running")),
+    );
+    const sig = JSON.stringify({
+      id: latest?.conversation.id ?? null,
+      filter,
+      readOnly,
+      admin,
+      tick: anyLive ? Math.floor(Date.now() / 1000) : 0,
+      msgs: msgs.map((m) => `${m.id}:${m.status}:${m.content.length}:${m.outputTokens}`),
+      subs: subs.map((s) => `${s.id}:${s.status}:${s.running}:${s.messageCount}:${s.toolCount ?? 0}:${s.updatedAt}`),
+      jobs: jobs.map((j) => `${j.id}:${j.status}:${j.outputBytes ?? 0}`),
+    });
+    if (sig === lastSig) return;
+    lastSig = sig;
+
+    const prevElTop = el.scrollTop;
+    const prevListTop = listEl.scrollTop;
+    const openSummaries = new Set<string>();
+    for (const det of listEl.querySelectorAll<HTMLDetailsElement>("details[open]")) {
+      const sum = det.querySelector("summary")?.textContent?.trim();
+      if (sum) openSummaries.add(sum);
+    }
+
     const pills: Array<{ id: typeof filter; label: string }> = [
       { id: "all", label: "All events" },
       { id: "subagents", label: `Subagents (${subs.length})` },
@@ -459,11 +487,23 @@ export function createTrajectoryView(cb: HarnessViewCallbacks): LiveHarnessView 
       }
     }
 
+    const restoreTrajectoryScroll = () => {
+      if (openSummaries.size) {
+        for (const det of listEl.querySelectorAll<HTMLDetailsElement>("details")) {
+          const sum = det.querySelector("summary")?.textContent?.trim();
+          if (sum && openSummaries.has(sum)) det.open = true;
+        }
+      }
+      listEl.scrollTop = prevListTop;
+      el.scrollTop = prevElTop;
+    };
+
     if (!nodes.length) {
       listEl.replaceChildren(h("p", { class: "ai-harness-empty small muted" }, "No trajectory events yet."));
     } else {
       listEl.replaceChildren(...nodes);
     }
+    restoreTrajectoryScroll();
   }
 
   return {
@@ -483,6 +523,7 @@ export function createTrajectoryView(cb: HarnessViewCallbacks): LiveHarnessView 
 export function createStatisticsView(): LiveHarnessView {
   let latest: ConversationDetail | null = null;
   let raf = 0;
+  let lastSig = "";
 
   const body = h("div", { class: "ai-stats-body" });
   const el = h("div", { class: "ai-harness-view ai-stats-view hidden" }, body);
@@ -516,6 +557,8 @@ export function createStatisticsView(): LiveHarnessView {
 
   function renderNow(): void {
     if (!latest) {
+      if (lastSig === "__empty__") return;
+      lastSig = "__empty__";
       body.replaceChildren(
         h("p", { class: "ai-harness-empty small muted" }, "Start a conversation to view live token, cost, subagent, and tool statistics."),
       );
@@ -524,6 +567,25 @@ export function createStatisticsView(): LiveHarnessView {
     const msgs = latest.messages ?? [];
     const subs = latest.subagents ?? [];
     const jobs = latest.jobs ?? [];
+
+    const sig = JSON.stringify({
+      id: latest.conversation.id,
+      title: latest.conversation.title,
+      model: latest.conversation.model,
+      running: latest.conversation.running,
+      msgs: msgs.map((m) => `${m.id}:${m.role}:${m.inputTokens}:${m.outputTokens}:${m.cacheReadTokens ?? 0}:${m.estimatedCost ?? 0}:${m.content.length}`),
+      subs: subs.map((s) => `${s.id}:${s.status}:${s.running}:${s.messageCount}:${s.toolCount ?? 0}:${s.inputTokens ?? 0}:${s.outputTokens ?? 0}:${s.estimatedCost ?? 0}`),
+      jobs: jobs.map((j) => `${j.id}:${j.status}`),
+    });
+    if (sig === lastSig) return;
+    lastSig = sig;
+
+    const prevElTop = el.scrollTop;
+    const prevBodyTop = body.scrollTop;
+    const prevTables = Array.from(body.querySelectorAll<HTMLElement>(".ai-stat-table-wrap")).map((w) => ({
+      left: w.scrollLeft,
+      top: w.scrollTop,
+    }));
 
     let mainIn = 0;
     let mainOut = 0;
@@ -718,6 +780,15 @@ export function createStatisticsView(): LiveHarnessView {
     ];
     if (toolSection) sections.push(toolSection);
     body.replaceChildren(...sections);
+    const nextTables = body.querySelectorAll<HTMLElement>(".ai-stat-table-wrap");
+    prevTables.forEach((pos, idx) => {
+      const wrap = nextTables[idx];
+      if (!wrap) return;
+      wrap.scrollLeft = pos.left;
+      wrap.scrollTop = pos.top;
+    });
+    body.scrollTop = prevBodyTop;
+    el.scrollTop = prevElTop;
   }
 
   return {

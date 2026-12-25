@@ -68,6 +68,10 @@ pub fn routes() -> Router<Agent> {
         .route("/api/ai/view/convert", post(convert_document))
         .route("/api/ai/view/converted/{id}", get(converted_document))
         .route("/api/ai/conversations/{id}/stop", post(stop_reply))
+        .route(
+            "/api/ai/conversations/{id}/compact",
+            post(compact_conversation),
+        )
         .route("/api/ai/live/{id}/{app}", get(live_stream))
         .route("/api/ai/live/{id}/{app}/input", post(live_input))
         .route("/api/ai/conversations/{id}/retry", post(retry_now))
@@ -774,6 +778,9 @@ struct NewConversation {
     /// A space of one of the account's groups (see [`ai::spaces`]): the
     /// chat is every member's and works in the group's folder.
     group_id: Option<i64>,
+    /// Start in server-enforced read-only Plan mode.
+    #[serde(default)]
+    plan_mode: bool,
 }
 
 /// Tools that may run without asking, without repeats.
@@ -837,6 +844,9 @@ async fn create_conversation(
         subagent_prompt: String::new(),
         promoted_agent_id: None,
         group_id: space.as_ref().map(|space| space.group_id),
+        plan_mode: body.plan_mode,
+        compacted_summary: String::new(),
+        compacted_up_to: 0,
         created_at: now,
         updated_at: now,
     };
@@ -844,8 +854,8 @@ async fn create_conversation(
     conversation.set_allowed_for(user.id, allowed_tools);
     sqlx::query(
         "INSERT INTO ai_conversations (id, user_id, agent_id, provider_id, model, title, allowed_tools,
-                                       member_tools, effort, workspace_id, group_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)",
+                                       member_tools, effort, workspace_id, group_id, plan_mode, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&conversation.id)
     .bind(user.id)
@@ -857,6 +867,7 @@ async fn create_conversation(
     .bind(conversation.effort.map_or("", ai::Effort::as_str))
     .bind(&conversation.workspace_id)
     .bind(conversation.group_id)
+    .bind(i64::from(conversation.plan_mode))
     .bind(now)
     .bind(now)
     .execute(&state.db)
@@ -992,6 +1003,8 @@ struct ConversationPatch {
     pinned: Option<bool>,
     /// Focus on a workspace (`""`: none).
     workspace_id: Option<String>,
+    /// Toggle server-enforced read-only Plan mode.
+    plan_mode: Option<bool>,
 }
 
 /// PATCH /api/ai/conversations/{id}
@@ -1057,6 +1070,9 @@ async fn update_conversation(
             id => Some(own_workspace(&state, &user, id).await?.id),
         };
     }
+    if let Some(plan_mode) = body.plan_mode {
+        conversation.plan_mode = plan_mode;
+    }
     if let Some(pinned) = body.pinned {
         conversation.pinned_at = if pinned {
             conversation.pinned_at.or(Some(now_ms()))
@@ -1071,13 +1087,14 @@ async fn update_conversation(
         && body.model.is_none()
         && body.allowed_tools.is_none()
         && body.effort.is_none()
-        && body.workspace_id.is_none();
+        && body.workspace_id.is_none()
+        && body.plan_mode.is_none();
     if !only_pinned {
         conversation.updated_at = now_ms();
     }
     sqlx::query(
         "UPDATE ai_conversations SET title = ?, agent_id = ?, provider_id = ?, model = ?, allowed_tools = ?,
-         member_tools = ?, effort = ?, pinned_at = ?, workspace_id = ?, updated_at = ? WHERE id = ?",
+         member_tools = ?, effort = ?, pinned_at = ?, workspace_id = ?, plan_mode = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&conversation.title)
     .bind(&conversation.agent_id)
@@ -1088,6 +1105,7 @@ async fn update_conversation(
     .bind(conversation.effort.map_or("", ai::Effort::as_str))
     .bind(conversation.pinned_at)
     .bind(&conversation.workspace_id)
+    .bind(i64::from(conversation.plan_mode))
     .bind(conversation.updated_at)
     .bind(&conversation.id)
     .execute(&state.db)
@@ -1950,6 +1968,10 @@ async fn reply_job(
     if conversation.parent_id.is_some() {
         available.names.retain(|name| *name != tools::MEMORY);
     }
+    // Server-enforced read-only Plan mode: strip all mutating/execution tools.
+    if conversation.plan_mode {
+        available = available.in_plan_mode();
+    }
     available.pictures = ai::context::sees_images(&resolved.model);
     let today = chrono::Local::now().format("%A, %-d %B %Y").to_string();
     let catalog = ai::Catalog {
@@ -1983,6 +2005,16 @@ async fn reply_job(
         &today,
         &available,
     );
+    if conversation.plan_mode {
+        system.push_str(
+            "\n\n# Plan mode (read-only)\n\
+             Plan mode is active. File writes, shell commands, browser automation, app mutations, \
+             GitHub write operations, and subagent spawning are disabled by the server until the \
+             user exits Plan mode. Explore files and context using your read-only tools, clarify \
+             ambiguities with the ask tool if needed, and present a clear, structured, actionable \
+             implementation plan for approval.",
+        );
+    }
     if let Some(scope) = &available.workspace {
         system.push_str(&ai::workspace::context(state, user, scope, &available).await);
     }
@@ -2055,7 +2087,11 @@ async fn reply_job(
     if led_by_other {
         allowed_tools.clear();
     }
-    let mut messages = ai::history(&earlier);
+    let mut messages = ai::history_compacted(
+        &earlier,
+        conversation.compacted_up_to,
+        &conversation.compacted_summary,
+    );
     let owners = ai::files::owners(&state.db, &conversation.id).await;
     ai::files::load(
         state.data_dir(),
@@ -2715,6 +2751,156 @@ async fn stop_reply(
         );
     }
     Ok(Json(json!({ "stopped": ended })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CompactBody {
+    #[serde(default)]
+    instructions: String,
+}
+
+/// POST /api/ai/conversations/{id}/compact — summarize earlier turns into a
+/// compact checkpoint so long conversations free up context window space.
+async fn compact_conversation(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    body: Option<Json<CompactBody>>,
+) -> AppResult<Json<Value>> {
+    let instructions = body
+        .map(|Json(b)| b.instructions)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if instructions.chars().count() > 2_000 {
+        return Err(AppError::bad_request(
+            "compaction instructions are limited to 2000 characters",
+        ));
+    }
+    let mut conversation = owned(&state, &user, &id, true).await?;
+    let prepared = prepare(&state, &user, &conversation).await?;
+    let _reservation = state
+        .ai
+        .reserve(&conversation.id)
+        .ok_or_else(|| AppError::conflict("a reply is still being written; stop it or wait"))?;
+    let messages = ai::messages(&state.db, &conversation.id).await?;
+    let (transcript_text, count, before_chars) = ai::compact::transcript(
+        &messages,
+        conversation.compacted_up_to,
+        &conversation.compacted_summary,
+    );
+    if count < 2 {
+        return Err(AppError::bad_request(
+            "need at least two messages since the last compaction to compact",
+        ));
+    }
+    let base_request = provider::ChatRequest {
+        kind: prepared.resolved.provider.kind,
+        base_url: prepared.resolved.provider.effective_base_url(),
+        api_key: prepared.api_key,
+        model: prepared.resolved.model.clone(),
+        system: String::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        temperature: None,
+        max_output_tokens: None,
+        effort: Some(ai::Effort::Low),
+        session: conversation.id.clone(),
+        account: prepared.account,
+    };
+    let focus_opt = (!instructions.is_empty()).then_some(instructions.clone());
+    let compacted = tokio::task::spawn_blocking(move || {
+        ai::compact::summarize(
+            &base_request,
+            &transcript_text,
+            focus_opt.as_deref(),
+            count,
+            before_chars,
+        )
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("compaction task failed: {e}")))?
+    .map_err(|e| AppError::bad_request(format!("could not compact conversation: {e}")))?;
+
+    let estimate = ai::record_usage(
+        &state.db,
+        user.id,
+        &prepared.resolved.provider.id,
+        &prepared.account_id,
+        &prepared.resolved.model,
+        &compacted.usage,
+    )
+    .await
+    .unwrap_or(0);
+
+    let now = now_ms();
+    let content = json!([{
+        "type": "compact",
+        "summary": compacted.summary,
+        "count": compacted.count,
+        "beforeChars": compacted.before_chars,
+        "afterChars": compacted.after_chars,
+        "focus": instructions,
+    }]);
+    let marker_id: i64 = sqlx::query_scalar(
+        "INSERT INTO ai_messages (
+            conversation_id, role, content, provider_id, model,
+            input_tokens, output_tokens, cache_read_tokens, context_tokens,
+            writing_ms, estimated_cost, status, created_at, finished_at
+         ) VALUES (?, 'assistant', ?, ?, ?, ?, ?, ?, ?, 0, ?, 'done', ?, ?) RETURNING id",
+    )
+    .bind(&conversation.id)
+    .bind(content.to_string())
+    .bind(&prepared.resolved.provider.id)
+    .bind(&prepared.resolved.model)
+    .bind(compacted.usage.input)
+    .bind(compacted.usage.output)
+    .bind(compacted.usage.cache_read)
+    .bind((compacted.after_chars / 4) as i64)
+    .bind(estimate)
+    .bind(now)
+    .bind(now)
+    .fetch_one(&state.db)
+    .await?;
+
+    conversation.compacted_summary = compacted.summary.clone();
+    conversation.compacted_up_to = marker_id;
+    conversation.updated_at = now;
+    sqlx::query(
+        "UPDATE ai_conversations
+         SET compacted_summary = ?, compacted_up_to = ?, updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(&conversation.compacted_summary)
+    .bind(conversation.compacted_up_to)
+    .bind(now)
+    .bind(&conversation.id)
+    .execute(&state.db)
+    .await?;
+
+    let marker = ai::message(&state.db, marker_id).await?.map(|m| m.json());
+    let conv_json = conversation.json(None, false);
+    if let Some(ref msg) = marker {
+        state.host.publish_user_and_admin(
+            "ai.message",
+            user.id,
+            json!({ "conversationId": conversation.id, "message": msg, "running": false }),
+        );
+    }
+    state.host.publish_user_and_admin(
+        "ai.conversation",
+        user.id,
+        json!({ "conversation": conversation.json(Some(&user.username), false) }),
+    );
+    Ok(Json(json!({
+        "conversation": conv_json,
+        "message": marker,
+        "summary": compacted.summary,
+        "count": compacted.count,
+        "beforeChars": compacted.before_chars,
+        "afterChars": compacted.after_chars,
+    })))
 }
 
 /// GET /api/ai/live/{id}/{app} — the chat's window of the app on the

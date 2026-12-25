@@ -1,8 +1,9 @@
-// The model and effort under the message box: one chip ("GPT-5 Low ⌃")
-// that opens a small menu (Model ›, Effort ›). Model opens a list to search,
-// grouped by provider with its logo; Effort the levels with what each does.
-// The choices come from the window's own <select> (agents, then each
-// provider's models, and a chat's own choice that is no longer offered).
+// Split direct Model picker + inline 1-click Effort selector for RAST AI's
+// workbench composer bar (no 2-level drill-down):
+// - `modelButton`: provider logo/agent avatar + model name; opens the
+//   searchable, provider-grouped model picker immediately.
+// - `effortButton`: compact thinking-effort pill with 4-bar visual meter;
+//   opens a 1-click effort popover immediately.
 
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
@@ -11,9 +12,18 @@ import { openPopover, type Popover } from "./popover";
 import { EFFORTS, effortLabel, type Effort, type PublicProvider } from "./model";
 
 export interface ModelMenu {
+  /** Direct model & agent picker button. */
+  modelButton: HTMLButtonElement;
+  /** Inline 1-click effort/thinking selector button. */
+  effortButton: HTMLButtonElement;
+  /** Alias for `modelButton`. */
   button: HTMLButtonElement;
-  /** Draw the chip again (after the choice, effort or options changed). */
+  /** Redraw both buttons after choice, effort, or options change. */
   update(): void;
+  /** Programmatically open the model picker (e.g. from `/model`). */
+  openModel(): void;
+  /** Programmatically open the effort picker (e.g. from `/effort`). */
+  openEffort(): void;
   close(): void;
 }
 
@@ -35,7 +45,6 @@ interface Group {
   items: Array<{ value: string; label: string; agent: boolean }>;
 }
 
-/** What a model is recommended for in its provider ("strong", "fast"). */
 function tagOf(provider: PublicProvider | undefined, model: string): "strong" | "fast" | null {
   if (!provider?.recommended) return null;
   if (provider.recommended.strong === model) return "strong";
@@ -45,17 +54,55 @@ function tagOf(provider: PublicProvider | undefined, model: string): "strong" | 
 
 const TAGS = { strong: "Best", fast: "Fast" } as const;
 
+const EFFORT_LEVEL: Record<Effort, number> = {
+  "": 0,
+  low: 1,
+  medium: 2,
+  high: 3,
+  max: 4,
+};
+
+const EFFORT_SHORT: Record<Effort, string> = {
+  "": "Auto",
+  low: "Low",
+  medium: "Med",
+  high: "High",
+  max: "Max",
+};
+
+/** 4-bar visual signal meter indicating thinking depth. */
+function effortBars(effort: Effort): HTMLElement {
+  const level = EFFORT_LEVEL[effort] ?? 0;
+  const wrap = h("span", { class: `ai-effort-bars${level === 0 ? " is-auto" : ""}`, ariaHidden: true });
+  for (let i = 1; i <= 4; i += 1) {
+    wrap.appendChild(h("span", { class: `ai-effort-bar${level >= i ? " is-lit" : ""}` }));
+  }
+  return wrap;
+}
+
 export function createModelMenu(source: ModelMenuSource): ModelMenu {
-  const face = h("span", { class: "ai-mpick-face" });
-  const button = h(
+  const modelFace = h("span", { class: "ai-mpick-face" });
+  const modelButton = h(
     "button",
-    { class: "ai-mpick", type: "button", title: "Model and effort", ariaLabel: "Model and effort" },
-    face,
-    iconSvg("chevronUp", 12),
+    { class: "ai-mpick", type: "button", title: "Switch model or agent (/model)", ariaLabel: "Model or agent" },
+    modelFace,
+    iconSvg("chevronDown", 11),
   ) as HTMLButtonElement;
-  button.setAttribute("aria-haspopup", "dialog");
-  button.setAttribute("aria-expanded", "false");
+  modelButton.setAttribute("aria-haspopup", "dialog");
+  modelButton.setAttribute("aria-expanded", "false");
+
+  const effortFace = h("span", { class: "ai-epick-face" });
+  const effortButton = h(
+    "button",
+    { class: "ai-epick", type: "button", title: "Thinking effort (/effort)", ariaLabel: "Thinking effort" },
+    effortFace,
+    iconSvg("chevronDown", 11),
+  ) as HTMLButtonElement;
+  effortButton.setAttribute("aria-haspopup", "dialog");
+  effortButton.setAttribute("aria-expanded", "false");
+
   let popover: Popover | null = null;
+  let openKind: "model" | "effort" | null = null;
 
   function groups(): Group[] {
     const out: Group[] = [];
@@ -72,7 +119,12 @@ export function createModelMenu(source: ModelMenuSource): ModelMenu {
           items: options.map((o) => ({ value: o.value, label: o.textContent ?? "", agent: o.value.startsWith("agent:") })),
         });
       } else if (child instanceof HTMLOptionElement) {
-        out.push({ label: "This chat", mark: null, providerId: "", items: [{ value: child.value, label: child.textContent ?? "", agent: false }] });
+        out.push({
+          label: "This chat",
+          mark: null,
+          providerId: "",
+          items: [{ value: child.value, label: child.textContent ?? "", agent: false }],
+        });
       }
     }
     return out;
@@ -80,63 +132,24 @@ export function createModelMenu(source: ModelMenuSource): ModelMenu {
 
   function update(): void {
     const who = source.describe(source.picker.value);
-    face.replaceChildren(
-      ...(who ? [who.picture(16), h("span", { class: "ai-mpick-name" }, who.name)] : [h("span", { class: "ai-mpick-name" }, "Choose a model")]),
-      h("span", { class: "ai-mpick-effort" }, effortLabel(source.effort())),
+    modelFace.replaceChildren(
+      ...(who
+        ? [who.picture(15), h("span", { class: "ai-mpick-name" }, who.name)]
+        : [h("span", { class: "ai-mpick-name" }, "Choose model")]),
     );
-    button.disabled = source.picker.disabled;
-    button.classList.toggle("hidden", !source.picker.options.length);
-  }
+    const hasChoices = source.picker.options.length > 0;
+    modelButton.disabled = source.picker.disabled;
+    modelButton.classList.toggle("hidden", !hasChoices);
 
-  function row(label: string, value: string, onClick: () => void): HTMLElement {
-    const el = h(
-      "button",
-      { class: "ai-mm-row", type: "button" },
-      h("span", { class: "ai-mm-row-label" }, label),
-      h("span", { class: "ai-mm-row-value" }, value),
-      iconSvg("chevronRight", 13),
+    const eff = source.effort();
+    effortFace.replaceChildren(
+      effortBars(eff),
+      h("span", { class: "ai-epick-label" }, EFFORT_SHORT[eff] ?? effortLabel(eff)),
     );
-    el.addEventListener("click", onClick);
-    return el;
-  }
-
-  /** Show a view of the menu: its search box, its choice or its first row gets the focus. */
-  function show(view: HTMLElement): void {
-    if (!popover) return;
-    popover.el.replaceChildren(view);
-    popover.place();
-    (
-      view.querySelector<HTMLElement>(".ai-mm-search") ??
-      view.querySelector<HTMLElement>(".ai-mm-effort.is-picked") ??
-      view.querySelector<HTMLElement>(".ai-mm-row, button")
-    )?.focus();
-  }
-
-  function rootView(): HTMLElement {
-    const who = source.describe(source.picker.value);
-    const rows = [
-      row("Model", who?.name ?? "Choose", () => show(modelView())),
-      row("Effort", effortLabel(source.effort()), () => show(effortView())),
-    ];
-    const view = h("div", { class: "ai-mm-root" }, ...rows);
-    view.addEventListener("keydown", (event) => {
-      const at = rows.indexOf(document.activeElement as HTMLElement);
-      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        event.preventDefault();
-        rows[(at + (event.key === "ArrowDown" ? 1 : rows.length - 1)) % rows.length]?.focus();
-      } else if (event.key === "ArrowRight" && at >= 0) {
-        event.preventDefault();
-        rows[at]?.click();
-      }
-    });
-    return view;
-  }
-
-  function back(title: string): HTMLElement {
-    const el = h("button", { class: "ai-mm-back", type: "button", title: "Back", ariaLabel: "Back" }, iconSvg("chevronLeft", 14));
-    el.addEventListener("click", () => show(rootView()));
-    el.dataset.title = title;
-    return el;
+    effortButton.classList.toggle("is-set", eff !== "");
+    effortButton.disabled = source.picker.disabled;
+    effortButton.classList.toggle("hidden", !hasChoices);
+    effortButton.title = `Thinking effort: ${effortLabel(eff)} (/effort)`;
   }
 
   function modelView(): HTMLElement {
@@ -145,7 +158,7 @@ export function createModelMenu(source: ModelMenuSource): ModelMenu {
     const search = h("input", {
       class: "ai-mm-search",
       type: "search",
-      placeholder: count > 1 ? `Search ${count} models` : "Search models",
+      placeholder: count > 1 ? `Search ${count} models & agents…` : "Search models…",
       ariaLabel: "Search models",
       autocomplete: "off",
       spellcheck: false,
@@ -187,8 +200,7 @@ export function createModelMenu(source: ModelMenuSource): ModelMenu {
       list.appendChild(el);
       items.push(el);
     };
-    /** Claude Code's /model: the best and the fast model of the provider
-     * the chat uses, first. */
+
     const recommended = () => {
       const chosen = source.picker.value;
       const current = chosen.startsWith("model:") ? chosen.slice(6, chosen.indexOf("|")) : "";
@@ -200,11 +212,14 @@ export function createModelMenu(source: ModelMenuSource): ModelMenu {
       if (rec.strong) picks.push(["strong", rec.strong]);
       if (rec.fast && rec.fast !== rec.strong) picks.push(["fast", rec.fast]);
       if (!picks.length) return;
-      list.appendChild(h("div", { class: "ai-mm-group", role: "presentation" }, iconSvg("sparkle", 13), h("span", {}, `Recommended · ${provider.name}`)));
+      list.appendChild(
+        h("div", { class: "ai-mm-group", role: "presentation" }, iconSvg("sparkle", 13), h("span", {}, `Recommended · ${provider.name}`)),
+      );
       for (const [tier, model] of picks) {
         item(`model:${provider.id}|${model}`, model, false, tier, tier === "strong" ? "Best for hard work" : "Fastest for quick answers");
       }
     };
+
     const draw = () => {
       const query = search.value.trim().toLowerCase();
       list.replaceChildren();
@@ -229,11 +244,11 @@ export function createModelMenu(source: ModelMenuSource): ModelMenu {
       }
       if (!items.length) list.appendChild(h("p", { class: "ai-mm-empty small muted" }, "No model matches."));
       active = -1;
-      // The chat's own model (in its provider's group, after the picks).
       const pickedAll = items.filter((el) => el.classList.contains("is-picked"));
       const picked = items.indexOf(pickedAll[pickedAll.length - 1] ?? items[0]!);
       activate(query ? 0 : Math.max(0, picked));
     };
+
     search.addEventListener("input", draw);
     search.addEventListener("keydown", (event) => {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -242,12 +257,15 @@ export function createModelMenu(source: ModelMenuSource): ModelMenu {
       } else if (event.key === "Enter") {
         event.preventDefault();
         items[active]?.click();
-      } else if (event.key === "Backspace" && !search.value) {
-        event.preventDefault();
-        show(rootView());
       }
     });
-    const view = h("div", { class: "ai-mm-models" }, h("div", { class: "ai-mm-head" }, back("Model"), search), list);
+
+    const view = h(
+      "div",
+      { class: "ai-mm-models" },
+      h("div", { class: "ai-mm-head" }, h("span", { class: "ai-mm-search-icon" }, iconSvg("search", 13)), search),
+      list,
+    );
     draw();
     return view;
   }
@@ -258,6 +276,7 @@ export function createModelMenu(source: ModelMenuSource): ModelMenu {
       const el = h(
         "button",
         { class: `ai-mm-item ai-mm-effort${e.id === chosen ? " is-picked" : ""}`, type: "button", role: "option" },
+        effortBars(e.id),
         h("span", { class: "ai-mm-item-name" }, h("span", {}, e.label), h("span", { class: "ai-mm-hint" }, e.hint)),
         e.id === chosen ? iconSvg("check", 14) : null,
       );
@@ -268,44 +287,70 @@ export function createModelMenu(source: ModelMenuSource): ModelMenu {
       });
       return el;
     });
-    const list = h("div", { class: "ai-mm-list is-short", role: "listbox", ariaLabel: "Effort" }, ...buttons);
+    const list = h("div", { class: "ai-mm-list is-short", role: "listbox", ariaLabel: "Thinking effort" }, ...buttons);
     list.addEventListener("keydown", (event) => {
       const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         buttons[(at + (event.key === "ArrowDown" ? 1 : buttons.length - 1)) % buttons.length]?.focus();
-      } else if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        show(rootView());
       }
     });
-    const view = h(
+    return h(
       "div",
       { class: "ai-mm-efforts" },
-      h("div", { class: "ai-mm-head" }, back("Effort"), h("span", { class: "ai-mm-title" }, "Effort")),
+      h("div", { class: "ai-mm-head is-label" }, h("span", { class: "ai-mm-title" }, "Thinking effort")),
       list,
     );
-    return view;
   }
 
-  button.addEventListener("click", () => {
-    if (popover) {
+  function openModel(): void {
+    if (modelButton.disabled) return;
+    if (popover && openKind === "model") {
       popover.close();
       return;
     }
-    popover = openPopover(source.root, button, h("div", {}), {
+    const view = modelView();
+    openKind = "model";
+    popover = openPopover(source.root, modelButton, view, {
       className: "ai-mm",
-      label: "Model and effort",
+      label: "Model and agent",
       onClose: () => {
         popover = null;
+        openKind = null;
       },
     });
-    show(rootView());
-  });
+    view.querySelector<HTMLElement>(".ai-mm-search")?.focus();
+  }
+
+  function openEffort(): void {
+    if (effortButton.disabled) return;
+    if (popover && openKind === "effort") {
+      popover.close();
+      return;
+    }
+    const view = effortView();
+    openKind = "effort";
+    popover = openPopover(source.root, effortButton, view, {
+      className: "ai-mm is-effort",
+      label: "Thinking effort",
+      onClose: () => {
+        popover = null;
+        openKind = null;
+      },
+    });
+    (view.querySelector<HTMLElement>(".ai-mm-effort.is-picked") ?? view.querySelector<HTMLElement>("button"))?.focus();
+  }
+
+  modelButton.addEventListener("click", openModel);
+  effortButton.addEventListener("click", openEffort);
 
   return {
-    button,
+    modelButton,
+    effortButton,
+    button: modelButton,
     update,
+    openModel,
+    openEffort,
     close: () => popover?.close(),
   };
 }

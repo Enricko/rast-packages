@@ -462,16 +462,38 @@ function blockNodes(blocks: Block[], parent: HTMLElement, options: RenderOptions
         wrap.className = "md-code";
         const head = document.createElement("div");
         head.className = "md-code-head";
+        const langWrap = document.createElement("span");
+        langWrap.className = "md-code-meta";
         const lang = document.createElement("span");
+        lang.className = "md-code-lang";
         lang.textContent = block.lang || "text";
-        head.appendChild(lang);
+        langWrap.appendChild(lang);
+        const lineCount = block.v ? block.v.split("\n").length : 0;
+        if (lineCount > 1) {
+          const linesEl = document.createElement("span");
+          linesEl.className = "md-code-lines";
+          linesEl.textContent = `${lineCount} lines`;
+          langWrap.appendChild(linesEl);
+        }
+        head.appendChild(langWrap);
         if (options.onCopy && !block.open) {
           const copy = document.createElement("button");
           copy.type = "button";
           copy.className = "md-code-copy";
           copy.textContent = "Copy";
           const code = block.v;
-          copy.addEventListener("click", () => options.onCopy?.(code));
+          let copiedTimer = 0;
+          copy.addEventListener("click", () => {
+            options.onCopy?.(code);
+            copy.textContent = "Copied";
+            copy.classList.add("is-copied");
+            if (copiedTimer) window.clearTimeout(copiedTimer);
+            copiedTimer = window.setTimeout(() => {
+              copy.textContent = "Copy";
+              copy.classList.remove("is-copied");
+              copiedTimer = 0;
+            }, 1600);
+          });
           head.appendChild(copy);
         }
         const pre = document.createElement("pre");

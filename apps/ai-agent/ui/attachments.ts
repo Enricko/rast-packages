@@ -40,6 +40,8 @@ export interface Attachments {
   busy(): boolean;
   /** After sending: forget them (they belong to the message now). */
   sent(): void;
+  /** Restore already-uploaded files (e.g. when editing a queued message). */
+  restoreReady(files: FileBlock[]): void;
   /** Leaving: take every unsent file out. */
   clear(): void;
 }
@@ -91,8 +93,8 @@ export function createAttachments(ctx: AppContext, onChange: () => void, limit: 
   const tray = h("div", { class: "ai-attachments hidden", role: "list", ariaLabel: "Files to send" });
   const button = h(
     "button",
-    { class: "ai-chip ai-attach", type: "button", title: "Add files", ariaLabel: "Add files" },
-    iconSvg("attach", 14),
+    { class: "ai-bar-btn ai-attach", type: "button", title: "Add files", ariaLabel: "Add files" },
+    iconSvg("plus", 15),
   );
   // File Station's dialog: RAST files, or files of this computer.
   button.addEventListener("click", () => {
@@ -262,6 +264,46 @@ export function createAttachments(ctx: AppContext, onChange: () => void, limit: 
     else if (file.id) void ctx.api.del(fileUrl(file.id)).catch(() => undefined);
   }
 
+  function restoreReady(files: FileBlock[]): void {
+    for (const stored of files) {
+      if (items.length >= MAX_FILES) break;
+      const item: Pending = {
+        key: nextKey++,
+        name: stored.name,
+        status: "ready",
+        stored,
+        abort: new AbortController(),
+        el: h("div"),
+      };
+      const remove = h(
+        "button",
+        { class: "ai-attachment-remove", type: "button", title: "Remove", ariaLabel: `Remove ${stored.name}` },
+        iconSvg("close", 12),
+      );
+      remove.addEventListener("click", () => drop(item));
+      const detail =
+        stored.source === "rast"
+          ? `${formatBytes(stored.size)} · in ${UPLOAD_FOLDER}`
+          : `${KIND_LABEL[stored.kind] ?? "File"} · ${formatBytes(stored.size)}`;
+      item.el = h(
+        "div",
+        { class: "ai-attachment", role: "listitem", title: stored.name },
+        stored.kind === "image" && stored.id
+          ? picture(fileUrl(stored.id), "", "ai-attachment-thumb")
+          : h("span", { class: "ai-attachment-icon" }, iconSvg("file", 16)),
+        h(
+          "span",
+          { class: "ai-attachment-text" },
+          h("span", { class: "ai-attachment-name" }, stored.name),
+          h("span", { class: "ai-attachment-detail" }, detail),
+        ),
+        remove,
+      );
+      items.push(item);
+    }
+    render();
+  }
+
   return {
     tray,
     button,
@@ -272,6 +314,7 @@ export function createAttachments(ctx: AppContext, onChange: () => void, limit: 
       for (const item of items.splice(0)) if (item.preview) URL.revokeObjectURL(item.preview);
       render();
     },
+    restoreReady,
     clear: () => {
       for (const item of [...items]) drop(item);
     },
