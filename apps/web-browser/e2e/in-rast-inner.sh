@@ -46,9 +46,9 @@ for _ in $(seq 100); do
 done
 if [[ -n "${HEAD:-}" ]]; then
     mkdir -p /tmp/.X11-unix
-    __EGL_VENDOR_LIBRARY_DIRS=/nonexistent Xvfb :77 -screen 0 1400x900x24 -nolisten tcp >/dev/null 2>&1 &
+    __EGL_VENDOR_LIBRARY_DIRS=/nonexistent Xvfb ":$SCREEN" -screen 0 1400x900x24 -nolisten tcp >/dev/null 2>&1 &
     pulseaudio -n --daemonize=no --exit-idle-time=-1 --use-pid-file=no -L "module-native-protocol-unix socket=/tmp/pulse.sock auth-anonymous=1" -L "module-null-sink sink_name=out" >/dev/null 2>&1 &
     sleep 1.5
-    export DISPLAY=:77 PULSE_SERVER=unix:/tmp/pulse.sock LIBGL_ALWAYS_SOFTWARE=1 NO_AT_BRIDGE=1 DBUS_SESSION_BUS_ADDRESS=disabled:
+    export DISPLAY=":$SCREEN" PULSE_SERVER=unix:/tmp/pulse.sock LIBGL_ALWAYS_SOFTWARE=1 NO_AT_BRIDGE=1 DBUS_SESSION_BUS_ADDRESS=disabled:
 fi
 /usr/bin/node /bt/e2e/in-rast.mjs
