@@ -951,6 +951,71 @@
           "status": "stable"
         }
       ]
+    },
+    "web-browser": {
+      "name": "RAST Browser",
+      "description": "A web browser in a RAST window: tabs, search, favorites, files to save, full screen and YouTube with sound. The browser you are in draws the pages, so the server runs no browser engine and only passes connections on. Links anywhere in RAST open here, and administrators also reach the programs on this server's localhost. An administrator chooses two web addresses for it the first time it opens. Built by this repository's web-browser workflow (apps/web-browser).",
+      "homepage": "https://github.com/Enricko/rast-packages/tree/main/apps/web-browser",
+      "license": "AGPL-3.0-only",
+      "icon": "icons/web-browser.svg",
+      "keepPatches": 2,
+      "githubAttestations": true,
+      "releaseRepos": [
+        "Enricko/rast-packages"
+      ],
+      "minRastVersion": "0.15.2",
+      "app": {
+        "id": "web-browser",
+        "window": {
+          "entry": "ui/app.js",
+          "styles": [
+            "ui/app.css"
+          ],
+          "sdk": 1,
+          "defaultSize": {
+            "w": 1120,
+            "h": 760
+          },
+          "minSize": {
+            "w": 420,
+            "h": 320
+          },
+          "opens": [
+            "web",
+            "localhost"
+          ]
+        },
+        "server": {
+          "executable": "bin/rast-web-browser",
+          "hostApi": 1,
+          "apiPrefix": "/api/webbrowser",
+          "eventPrefix": "webbrowser.",
+          "webSockets": [
+            "/api/webbrowser/web",
+            "/api/webbrowser/local"
+          ]
+        },
+        "site": {
+          "folder": "site",
+          "addresses": [
+            {
+              "name": "web",
+              "title": "Websites"
+            },
+            {
+              "name": "local",
+              "title": "This server's localhost"
+            }
+          ]
+        }
+      },
+      "channels": [
+        {
+          "id": "stable",
+          "label": "RAST Browser",
+          "status": "stable"
+        }
+      ]
     }
   }
 }

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/Enricko/rast-packages/main/schema/rast-package.schema.json",
+  "$id": "https://raw.githubusercontent.com/Enricko/rast/main/docs/rast-package.schema.json",
   "title": "RAST package manifest (rast-package.json), schema version 1",
   "description": "Declarative description of one package version. RAST enforces these rules (and a few that JSON Schema cannot express, such as version ordering) in src/packages/manifest.rs.",
   "type": "object",
@@ -14,7 +14,6 @@
     "publisher",
     "version",
     "revision",
-    "runtime",
     "artifacts"
   ],
   "properties": {
@@ -40,7 +39,7 @@
       }
     },
     "type": {
-      "description": "Package type: runtime installs commands; app installs an App Center application (RAST 0.11.8+); service is reserved for a later version.",
+      "description": "Package type: runtime installs commands; app installs a desktop app with an optional server RAST runs (official catalog only, RAST 0.9.17+); service is reserved for a later version.",
       "enum": [
         "runtime",
         "app"
@@ -209,6 +208,27 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 32
+              }
+            }
+          }
+        },
+        "mirror": {
+          "description": "For an SDK that writes into its own folder while it runs (Flutter): each user runs it from a mirror in ~/.cache/rast-sdk/<id>-<version>, built on first use by launchers the installer generates in .rast-mirror/ (command links and checks use them). The mirror has real folders and links to the shared read-only files; small files (under 1 MiB) directly inside each `copy` folder and anywhere below each `copyTree` folder are copied. Executable paths must then be plain paths too.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "copy": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "$ref": "#/$defs/plainPath"
+              }
+            },
+            "copyTree": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "$ref": "#/$defs/plainPath"
               }
             }
           }
@@ -436,6 +456,256 @@
           }
         }
       }
+    },
+    "app": {
+      "description": "type app: the desktop app (its window module) and, optionally, the server program RAST runs and forwards apiPrefix to.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "window"
+      ],
+      "properties": {
+        "id": {
+          "description": "Desktop app id (windows, access rules, icons).",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,39}$"
+        },
+        "window": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "entry",
+            "sdk"
+          ],
+          "properties": {
+            "entry": {
+              "description": "ES module whose default export is { mount(ctx, sdk) }, or a self-contained web page (.html) shown in a sandboxed frame of its own origin (then no styles or opens).",
+              "$ref": "#/$defs/relativePath",
+              "pattern": "\\.(js|html)$"
+            },
+            "styles": {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "$ref": "#/$defs/relativePath",
+                "pattern": "\\.css$"
+              }
+            },
+            "sdk": {
+              "description": "Window SDK version the module is built against.",
+              "enum": [
+                1
+              ]
+            },
+            "singleton": {
+              "type": "boolean"
+            },
+            "adminOnly": {
+              "type": "boolean"
+            },
+            "defaultSize": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "w",
+                "h"
+              ],
+              "properties": {
+                "w": {
+                  "type": "integer",
+                  "minimum": 200,
+                  "maximum": 4000
+                },
+                "h": {
+                  "type": "integer",
+                  "minimum": 150,
+                  "maximum": 3000
+                }
+              }
+            },
+            "minSize": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "w",
+                "h"
+              ],
+              "properties": {
+                "w": {
+                  "type": "integer",
+                  "minimum": 200,
+                  "maximum": 4000
+                },
+                "h": {
+                  "type": "integer",
+                  "minimum": 150,
+                  "maximum": 3000
+                }
+              }
+            },
+            "widgets": {
+              "description": "Desktop widgets the app brings (a module window only, not .html). Each is mounted from the window module's default export: widgets[name].mount(ctx, sdk). Its id on the desktop is \"<app id>:<name>\".",
+              "type": "array",
+              "maxItems": 4,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "title"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+                  },
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 40
+                  },
+                  "description": {
+                    "type": "string",
+                    "maxLength": 120
+                  },
+                  "addOnInstall": {
+                    "description": "Put this widget on every desktop when the app is first installed.",
+                    "type": "boolean"
+                  }
+                }
+              }
+            },
+            "opens": {
+              "description": "What the window opens. Files, offered in File Station's Open with: a kind (text, image, pdf) or an extension with its dot; the window is opened with the parameters {\"path\": \"<the file>\"}. Addresses: web (websites) and localhost (programs on this server, for administrators); links anywhere in RAST open in the window, with {\"url\": \"<the address>\"}. A RAST that does not know web and localhost refuses the manifest.",
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "string",
+                "pattern": "^(text|image|pdf|web|localhost|\\.[a-z0-9+_-]{1,15})$"
+              }
+            }
+          }
+        },
+        "site": {
+          "description": "Web addresses of the app's own: at the names an administrator chooses for them RAST serves the files of one folder of the package, to anyone and without a sign-in, and nothing else. A RAST that does not know the field refuses the manifest, so a package using it sets minRastVersion to the first RAST that does.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "folder",
+            "addresses"
+          ],
+          "properties": {
+            "folder": {
+              "description": "The folder whose files are served, apart from the window's folder; / answers with its index.html.",
+              "$ref": "#/$defs/relativePath"
+            },
+            "addresses": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 4,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "title"
+                ],
+                "properties": {
+                  "name": {
+                    "description": "Unique in the app.",
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+                  },
+                  "title": {
+                    "description": "What the address is for, shown to administrators.",
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 40
+                  }
+                }
+              }
+            }
+          }
+        },
+        "server": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "executable",
+            "hostApi",
+            "apiPrefix",
+            "eventPrefix"
+          ],
+          "properties": {
+            "executable": {
+              "$ref": "#/$defs/relativePath"
+            },
+            "hostApi": {
+              "description": "Host API version the server speaks.",
+              "enum": [
+                1
+              ]
+            },
+            "apiPrefix": {
+              "description": "/api/<name>: requests below it go to the server.",
+              "type": "string",
+              "pattern": "^/api/[a-z0-9][a-z0-9-]{0,31}$"
+            },
+            "eventPrefix": {
+              "description": "Prefix of the live event kinds and audit actions it may use, like \"ai.\".",
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}\\.$"
+            },
+            "webSockets": {
+              "description": "Exact paths below apiPrefix that take WebSocket connections from the RAST page: 1 to 4 paths, each of 1 to 4 segments of lower-case letters, digits, \".\", \"_\" and \"-\" (up to 64 characters each), no duplicates, no query. A RAST that does not know the field refuses the manifest, so a package using it sets minRastVersion to the first RAST that does.",
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 4,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^/api/[a-z0-9][a-z0-9-]{0,31}(/[a-z0-9._-]{1,64}){1,4}$"
+              }
+            },
+            "sessions": {
+              "description": "Programs RAST starts for one account at a time, each in units of its own: the app's server asks for a session, RAST runs the browser and the app's stream program beside it. Needs host API 13: a RAST that does not know the field refuses the manifest, so a package using it sets minRastVersion to the first RAST that does. An administrator must also allow it in Control Panel.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kinds",
+                "stream"
+              ],
+              "properties": {
+                "kinds": {
+                  "description": "The session kinds the app starts.",
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 1,
+                  "uniqueItems": true,
+                  "items": {
+                    "enum": [
+                      "browser"
+                    ]
+                  }
+                },
+                "stream": {
+                  "description": "The stream program inside the package, checked like executable.",
+                  "$ref": "#/$defs/relativePath"
+                }
+              }
+            },
+            "webApps": {
+              "description": "The app asks to see and deploy the server's web apps through the host API. Needs host API 14: a RAST that does not know the field refuses the manifest, so a package using it sets minRastVersion to the first RAST that does. An administrator must also allow it in Control Panel.",
+              "type": "boolean"
+            },
+            "engine": {
+              "description": "The app asks to run web apps through the app engine of the host API: make them, build and start them in containers, put them live and give them databases and domains. Needs host API 16: a RAST that does not know the field refuses the manifest, so a package using it sets minRastVersion to the first RAST that does. An administrator must also allow it in Control Panel.",
+              "type": "boolean"
+            }
+          }
+        }
+      }
     }
   },
   "$defs": {
@@ -449,6 +719,52 @@
       "type": "string",
       "maxLength": 255,
       "pattern": "^(?!/)(?!.*\\\\)(?!(.*/)?\\.{1,2}(/|$))(?!.*//).+$"
+    },
+    "plainPath": {
+      "description": "Relative path of [A-Za-z0-9._+-] components (no shell syntax), not inside .rast-mirror.",
+      "type": "string",
+      "maxLength": 200,
+      "pattern": "^(?!\\.rast-mirror(/|$))(?!(.*/)?\\.{1,2}(/|$))[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$"
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "runtime"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "runtime"
+        ],
+        "not": {
+          "required": [
+            "app"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "app"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "app"
+        ],
+        "not": {
+          "required": [
+            "runtime"
+          ]
+        }
+      }
+    }
+  ]
 }
