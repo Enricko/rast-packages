@@ -126,6 +126,19 @@ jobs:
           path: work
       - name: Download, verify and run upstream artifacts (${{ matrix.target }})
         run: ./bin/rast catalog verify --plan work/plan.json --target ${{ matrix.target }} --out results/upstream-${{ matrix.target }}.json
+      - name: Claim no attestation for packages without one
+        # The tool writes one text for every app. RAST Pro and RAST Deploy are
+        # built in a private repository and have no build attestation
+        # (githubAttestations is false), so App Center must not say they do.
+        run: |
+          set -euo pipefail
+          file=results/upstream-${{ matrix.target }}.json
+          jq --slurpfile config catalog.config.json '
+            ($config[0].packages | with_entries(select(.value.releaseRepos and (.value.githubAttestations | not)))) as $without
+            | map(if .verification and $without[.package] then
+                .verification |= sub("build-provenance attestation verified with gh attestation verify"; "no build attestation (built in a private repository)")
+              else . end)' "$file" > "$file.new"
+          mv "$file.new" "$file"
       - uses: actions/upload-artifact@v4
         with:
           name: results-upstream-${{ matrix.target }}

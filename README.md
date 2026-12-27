@@ -107,6 +107,12 @@ browser draws the pages, and the server passes their connections on. It needs RA
 0.15.2, the first with web addresses of an app's own (`app.site`), and is
 released like RAST AI, by the `web-browser` workflow.
 
+**RAST Pro** and **RAST Deploy** are paid apps under a commercial license, not
+this repository's AGPL. Their source is private; their packages are released
+in [Enricko/rast-pro-releases](https://github.com/Enricko/rast-pro-releases)
+and checked like RAST AI's, but without a build attestation. They open with a
+RAST Pro license.
+
 Two browsers before it are paused since 2026-12-10 and have no catalog entry:
 **RAST Web** ([`apps/rast-web`](apps/rast-web)), and the first RAST Browser
 ([`apps/rast-browser`](apps/rast-browser)), with Chrome on the server. Their
