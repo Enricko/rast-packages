@@ -1016,6 +1016,90 @@
           "status": "stable"
         }
       ]
+    },
+    "rast-pro": {
+      "name": "RAST Pro",
+      "description": "Manage this server's licenses for RAST Deploy, RAST Uptime & Alerts and RAST's other Pro apps. RAST Pro also runs the web apps of RAST Deploy.",
+      "homepage": "https://runrast.com/#pro",
+      "license": "LicenseRef-RAST-Pro",
+      "icon": "icons/rast-pro.svg",
+      "keepPatches": 2,
+      "githubAttestations": false,
+      "releaseRepos": [
+        "Enricko/rast-pro-releases"
+      ],
+      "minRastVersion": "0.15.2",
+      "app": {
+        "id": "pro",
+        "window": {
+          "entry": "ui/app.js",
+          "styles": [
+            "ui/app.css"
+          ],
+          "sdk": 1,
+          "singleton": true,
+          "adminOnly": true,
+          "defaultSize": {
+            "w": 900,
+            "h": 660
+          }
+        },
+        "server": {
+          "executable": "bin/rast-pro",
+          "hostApi": 1,
+          "apiPrefix": "/api/pro",
+          "eventPrefix": "pro.",
+          "engine": true,
+          "outlivesRast": true
+        }
+      },
+      "channels": [
+        {
+          "id": "stable",
+          "label": "RAST Pro",
+          "status": "stable"
+        }
+      ]
+    },
+    "rast-deploy": {
+      "name": "RAST Deploy",
+      "description": "Put websites and APIs live on this server, from a folder or a Git repository: releases to go back to, your own domains, and a database for each app. A RAST Pro app: RAST Pro holds the license and runs the web apps.",
+      "homepage": "https://runrast.com/#pro",
+      "license": "LicenseRef-RAST-Pro",
+      "icon": "icons/rast-deploy.svg",
+      "keepPatches": 2,
+      "githubAttestations": false,
+      "releaseRepos": [
+        "Enricko/rast-pro-releases"
+      ],
+      "minRastVersion": "0.15.2",
+      "app": {
+        "id": "deploy",
+        "window": {
+          "entry": "ui/app.js",
+          "styles": [
+            "ui/app.css"
+          ],
+          "sdk": 1,
+          "singleton": true,
+          "adminOnly": true,
+          "defaultSize": {
+            "w": 1080,
+            "h": 720
+          },
+          "minSize": {
+            "w": 560,
+            "h": 380
+          }
+        }
+      },
+      "channels": [
+        {
+          "id": "stable",
+          "label": "RAST Deploy",
+          "status": "stable"
+        }
+      ]
     }
   }
 }
