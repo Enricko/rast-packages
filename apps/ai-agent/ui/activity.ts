@@ -5,7 +5,8 @@ import type { AppContext } from "../../core/app";
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
 import { errorMessage, modal, promptDialog } from "../../core/ui";
-import { renderMarkdown } from "./markdown";
+import { growMarkdown } from "./markdown";
+import { reconcileChildren } from "./nodes";
 import { formatEstimate } from "./usage";
 import {
   ARTIFACT_KINDS,
@@ -20,12 +21,15 @@ import {
   type ArtifactHistoryItem,
   type ArtifactKind,
   type BackgroundJob,
+  type ContentBlock,
   type ConversationDetail,
   type DeltaEvent,
+  type Message,
   type MessageEvent,
   type PublicAgent,
   type PublicProvider,
   type SubagentSummary,
+  type ToolBlock,
   type TopRecommendation,
 } from "./model";
 import type { TabView } from "./panel";
@@ -1201,6 +1205,98 @@ export function createSubagentPanelView(
     metaEl.replaceChildren(...metaNodes);
   }
 
+  // What is drawn stays while it says the same: a piece of text costs the same
+  // in a long run as in a short one, and what the reader opened stays open.
+  const messageNodes = new WeakMap<Message, { el: HTMLElement; blocks: HTMLElement }>();
+  const blockNodes = new WeakMap<ContentBlock, { words: string; el: HTMLElement }>();
+
+  function messageNode(msg: Message): HTMLElement {
+    let node = messageNodes.get(msg);
+    if (msg.role === "user") {
+      if (!node) {
+        const text = h("div", { class: "ai-sub-msg-text" }, messageText(msg));
+        node = { el: h("div", { class: "ai-sub-msg is-user" }, h("div", { class: "ai-sub-msg-role small muted" }, "Task / Prompt"), text), blocks: text };
+        messageNodes.set(msg, node);
+      }
+      return node.el;
+    }
+    if (!node) {
+      const blocks = h("div", { class: "ai-sub-msg-blocks" });
+      node = { el: h("div", {}, blocks), blocks };
+      messageNodes.set(msg, node);
+    }
+    node.el.className = `ai-sub-msg is-assistant ${statusTone(msg.status)}`;
+    const blocks = msg.content.map(blockNode).filter((el): el is HTMLElement => el !== null);
+    if (msg.status === "streaming" && !msg.content.length) blocks.push(h("div", { class: "small muted" }, "Thinking…"));
+    if (msg.error) blocks.push(h("div", { class: "ai-act-error small" }, msg.error));
+    reconcileChildren(node.blocks, blocks);
+    return node.el;
+  }
+
+  /** A block's element. Words grow in place; a step that changes is a new object. */
+  function blockNode(block: ContentBlock): HTMLElement | null {
+    const drawn = blockNodes.get(block);
+    const words = block.type === "text" || block.type === "reasoning" ? block.text : "";
+    if (drawn && drawn.words === words) return drawn.el;
+    let el = drawn?.el;
+    if (block.type === "reasoning") {
+      if (!words.trim()) return null;
+      el ??= h("details", { class: "ai-sub-reasoning" }, h("summary", { class: "small muted" }, "Reasoning"), h("pre", { class: "ai-sub-reasoning-text" }));
+      el.querySelector("pre")!.textContent = words;
+    } else if (block.type === "text") {
+      if (!words) return null;
+      el ??= h("div", { class: "ai-md" });
+      growMarkdown(el, words);
+    } else if (block.type === "tool") {
+      el = toolNode(block);
+    } else {
+      return null;
+    }
+    blockNodes.set(block, { words, el });
+    return el;
+  }
+
+  function toolNode(block: ToolBlock): HTMLElement {
+    const info = TOOL_INFO[block.name];
+    const arg = toolArgument(block);
+    const card = h(
+      "div",
+      { class: `ai-sub-tool ${statusTone(block.status)}` },
+      h(
+        "div",
+        { class: "ai-sub-tool-head" },
+        iconSvg(info?.icon ?? "terminal", 12),
+        h("strong", {}, info?.label ?? block.name),
+        h("span", { class: `ai-act-badge ${statusTone(block.status)}` }, statusLabel(block.status)),
+        arg ? h("span", { class: "small muted ai-sub-tool-arg", title: arg }, arg) : null,
+      ),
+      block.error ? h("div", { class: "ai-act-error small" }, block.error) : null,
+      block.name === "artifact" && block.status === "done"
+        ? h(
+            "button",
+            {
+              class: "ai-act-art-chip",
+              type: "button",
+              onClick: () => cb.onOpenArtifact(summary.conversationId, block.id),
+            },
+            iconSvg("sparkle", 12),
+            h("span", {}, String((block.input as { title?: unknown })?.title ?? "Open artifact")),
+          )
+        : null,
+    );
+    if (block.status === "done" && block.output && block.name !== "artifact") {
+      card.append(
+        h(
+          "details",
+          { class: "ai-sub-tool-out" },
+          h("summary", { class: "small muted" }, "Output"),
+          h("pre", { class: "ai-act-log" }, block.output.slice(0, 4000)),
+        ),
+      );
+    }
+    return card;
+  }
+
   function renderMessages(stickBottom = false): void {
     renderMeta();
     if (!detail) {
@@ -1209,92 +1305,9 @@ export function createSubagentPanelView(
     }
     const prevTop = msgsEl.scrollTop;
     const wasAtBottom = msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight < 64;
-    const nodes: HTMLElement[] = [];
-    for (const msg of detail.messages) {
-      if (msg.role === "user") {
-        nodes.push(
-          h(
-            "div",
-            { class: "ai-sub-msg is-user" },
-            h("div", { class: "ai-sub-msg-role small muted" }, "Task / Prompt"),
-            h("div", { class: "ai-sub-msg-text" }, messageText(msg)),
-          ),
-        );
-        continue;
-      }
-      const msgNode = h("div", { class: `ai-sub-msg is-assistant ${statusTone(msg.status)}` });
-      const blocksWrap = h("div", { class: "ai-sub-msg-blocks" });
-
-      for (const block of msg.content) {
-        if (block.type === "reasoning" && block.text.trim()) {
-          const det = h(
-            "details",
-            { class: "ai-sub-reasoning" },
-            h("summary", { class: "small muted" }, "Reasoning"),
-            h("pre", { class: "ai-sub-reasoning-text" }, block.text),
-          );
-          blocksWrap.append(det);
-        } else if (block.type === "text" && block.text) {
-          const md = h("div", { class: "ai-md" });
-          renderMarkdown(md, block.text);
-          blocksWrap.append(md);
-        } else if (block.type === "tool") {
-          const info = TOOL_INFO[block.name];
-          const arg = toolArgument(block);
-          const card = h(
-            "div",
-            { class: `ai-sub-tool ${statusTone(block.status)}` },
-            h(
-              "div",
-              { class: "ai-sub-tool-head" },
-              iconSvg(info?.icon ?? "terminal", 12),
-              h("strong", {}, info?.label ?? block.name),
-              h("span", { class: `ai-act-badge ${statusTone(block.status)}` }, statusLabel(block.status)),
-              arg ? h("span", { class: "small muted ai-sub-tool-arg", title: arg }, arg) : null,
-            ),
-            block.error ? h("div", { class: "ai-act-error small" }, block.error) : null,
-            block.name === "artifact" && block.status === "done"
-              ? h(
-                  "button",
-                  {
-                    class: "ai-act-art-chip",
-                    type: "button",
-                    onClick: () => cb.onOpenArtifact(summary.conversationId, block.id),
-                  },
-                  iconSvg("sparkle", 12),
-                  h("span", {}, String((block.input as { title?: unknown })?.title ?? "Open artifact")),
-                )
-              : null,
-          );
-          if (block.status === "done" && block.output && block.name !== "artifact") {
-            card.append(
-              h(
-                "details",
-                { class: "ai-sub-tool-out" },
-                h("summary", { class: "small muted" }, "Output"),
-                h("pre", { class: "ai-act-log" }, block.output.slice(0, 4000)),
-              ),
-            );
-          }
-          blocksWrap.append(card);
-        }
-      }
-
-      if (msg.status === "streaming" && !msg.content.length) {
-        blocksWrap.append(h("div", { class: "small muted" }, "Thinking…"));
-      }
-      if (msg.error) {
-        blocksWrap.append(h("div", { class: "ai-act-error small" }, msg.error));
-      }
-      msgNode.append(blocksWrap);
-      nodes.push(msgNode);
-    }
-
-    if (!nodes.length) {
-      msgsEl.replaceChildren(h("p", { class: "small muted ai-act-empty" }, "Starting subagent…"));
-    } else {
-      msgsEl.replaceChildren(...nodes);
-    }
+    const nodes = detail.messages.map(messageNode);
+    if (!nodes.length) nodes.push(h("p", { class: "small muted ai-act-empty" }, "Starting subagent…"));
+    reconcileChildren(msgsEl, nodes);
     if (stickBottom && wasAtBottom) {
       msgsEl.scrollTop = msgsEl.scrollHeight;
     } else {

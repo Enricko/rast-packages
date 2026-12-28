@@ -7,6 +7,10 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+### Changed
+- **Long replies stay smooth while they are written** (`ui/index.ts`, `growMarkdown` in `ui/markdown.ts`): each piece of text draws the paragraph it belongs to and leaves the rest of the reply in place. Before, every piece turned all steps of the reply into JSON and drew its whole text again. After 60 steps a piece takes 4 ms instead of 15; on a computer four times slower that is 60 pictures a second instead of 17. Text selected in an earlier paragraph stays selected.
+- **A subagent's live panel** (`ui/activity.ts`) works the same way, and a step's output or reasoning that you opened there stays open while the subagent goes on.
+
 ## [1.24.0] - 2026-12-25
 
 Needs RAST 0.13.2 or later. 1.23.0 was a preview; what it brought is part of

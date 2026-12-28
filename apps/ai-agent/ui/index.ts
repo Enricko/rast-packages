@@ -64,7 +64,8 @@ import { createModelMenu } from "./modelmenu";
 import { createUsageBar } from "./usagebar";
 import { createWorkspaces, placeText } from "./workspaces";
 import { formatEstimate } from "./usage";
-import { renderMarkdown } from "./markdown";
+import { growMarkdown, renderMarkdown } from "./markdown";
+import { reconcileChildren } from "./nodes";
 import { showWhatsNew, updateBanner } from "./update";
 import {
   allowanceText,
@@ -2944,25 +2945,6 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   let renderedChatId: string | null = null;
   let preservingScroll = false;
 
-  /**
-   * Reconcile a parent element's children in place without detaching unchanged
-   * nodes. Unlike `replaceChildren`, keeping unchanged nodes attached preserves
-   * scroll positions inside `<pre class="ai-tool-code">`, text selections, and
-   * focus when siblings update or new messages arrive.
-   */
-  function reconcileChildren(parent: HTMLElement, next: HTMLElement[]): void {
-    const keep = new Set<Element>(next);
-    for (let i = parent.children.length - 1; i >= 0; i -= 1) {
-      const child = parent.children[i]!;
-      if (!keep.has(child)) child.remove();
-    }
-    for (let i = 0; i < next.length; i += 1) {
-      const want = next[i]!;
-      const cur = parent.children[i] ?? null;
-      if (cur !== want) parent.insertBefore(want, cur);
-    }
-  }
-
   function innerScrollKey(el: HTMLElement, fallbackIndex: number): string {
     const host = el.closest<HTMLElement>("[data-call],[data-key],[data-id]");
     const hostKey = host?.dataset.call || host?.dataset.key || host?.dataset.id || "";
@@ -3560,15 +3542,80 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     return out;
   }
 
+  /** A drawn reply: what it showed besides its blocks, the blocks, and how
+   * far the words in them were. */
+  const drawnReplies = new WeakMap<HTMLElement, { key: string; blocks: ContentBlock[]; words: string[] }>();
+  const wordsOf = (block: ContentBlock): string => (block.type === "text" || block.type === "reasoning" ? block.text : "");
+  const replyKey = (message: Message): string =>
+    [message.status, message.createdAt, JSON.stringify(message.retry ?? null), current?.readOnly ?? false, replyActivity(message) ?? ""].join("|");
+
+  /** A step as text, made once: a step that changes comes as a new object
+   * (only words grow in place, see `addToStep`). */
+  const stepText = new WeakMap<ContentBlock, string>();
+  function blockText(block: ContentBlock): string {
+    if (block.type === "text" || block.type === "reasoning") return `${block.type}|${block.text}`;
+    let text = stepText.get(block);
+    if (text === undefined) stepText.set(block, (text = JSON.stringify(block)));
+    return text;
+  }
+
+  function partSignature(message: Message, block: ContentBlock, live: boolean): string {
+    // Only include message.status in the signature when the block is live or
+    // awaiting approval; settled earlier blocks keep identical signatures so
+    // their DOM nodes and inner <pre> scroll positions stay untouched.
+    const statusKey = live || (block.type === "tool" && block.status === "pending") ? message.status : "settled";
+    return `${live}|${statusKey}|${current?.readOnly ?? false}|${blockText(block)}`;
+  }
+
+  /** The words of a reply, with the caret after them while it is written. */
+  function drawWords(md: HTMLElement, text: string, live: boolean): void {
+    md.querySelector(".ai-caret")?.remove();
+    growMarkdown(md, text, {
+      onCopy: (code) => void copyText(code).then((ok) => ok && ctx.toast.success("Code copied.")),
+    });
+    if (live) caretInto(md);
+  }
+
+  /** While only the words of a reply grow, they alone are drawn: a piece of
+   * text costs the same after a hundred steps as after one. Returns whether
+   * that was all there was to do. */
+  function growReply(body: HTMLElement, message: Message): boolean {
+    const drawn = drawnReplies.get(body);
+    const parts = shownParts.get(body);
+    const blocks = message.content;
+    if (!drawn || !parts || message.status !== "streaming") return false;
+    if (drawn.key !== replyKey(message) || drawn.blocks.length !== blocks.length) return false;
+    const grew: number[] = [];
+    for (let i = 0; i < blocks.length; i += 1) {
+      if (drawn.blocks[i] !== blocks[i]) return false;
+      if (drawn.words[i] === wordsOf(blocks[i]!)) continue;
+      // Words that begin only now have no place yet.
+      if (!parts.has(i)) return false;
+      grew.push(i);
+    }
+    for (const i of grew) {
+      const block = blocks[i]!;
+      const part = parts.get(i)!;
+      const live = i === blocks.length - 1;
+      const text = wordsOf(block);
+      if (block.type === "text") drawWords(part.el, text, live);
+      else part.el.querySelector(".ai-thinking-text")!.textContent = text;
+      part.sig = partSignature(message, block, live);
+      drawn.words[i] = text;
+    }
+    return true;
+  }
+
   function fillReply(body: HTMLElement, message: Message): void {
+    if (growReply(body, message)) return;
     const innerScrolls = captureInnerScrolls(body);
     const text = messageText(message);
     const streaming = message.status === "streaming";
     const before = shownParts.get(body) ?? new Map<number, { sig: string; el: HTMLElement }>();
     const now = new Map<number, { sig: string; el: HTMLElement }>();
-    const reuse = (index: number, sig: string, make: () => HTMLElement): HTMLElement => {
+    const reuse = (index: number, sig: string, make: (old?: HTMLElement) => HTMLElement): HTMLElement => {
       const old = before.get(index);
-      const el = old && old.sig === sig ? old.el : make();
+      const el = old && old.sig === sig ? old.el : make(old?.el);
       now.set(index, { sig, el });
       return el;
     };
@@ -3582,11 +3629,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     const last = blocks.length - 1;
     blocks.forEach((block, index) => {
       const live = streaming && index === last;
-      // Only include message.status in the signature when the block is live or
-      // awaiting approval; settled earlier blocks keep identical signatures so
-      // their DOM nodes and inner <pre> scroll positions stay untouched.
-      const statusKey = live || (block.type === "tool" && block.status === "pending") ? message.status : "settled";
-      const sig = `${live}|${statusKey}|${current?.readOnly ?? false}|${JSON.stringify(block)}`;
+      const sig = partSignature(message, block, live);
       if (block.type === "reasoning") {
         if (!block.text) return;
         const key = `reasoning:${index}`;
@@ -3620,12 +3663,9 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       } else if (block.type === "text") {
         if (!block.text) return;
         parts.push(
-          reuse(index, sig, () => {
-            const md = h("div", { class: "ai-md" });
-            renderMarkdown(md, block.text, {
-              onCopy: (code) => void copyText(code).then((ok) => ok && ctx.toast.success("Code copied.")),
-            });
-            if (live) caretInto(md);
+          reuse(index, sig, (old) => {
+            const md = old?.classList.contains("ai-md") ? old : h("div", { class: "ai-md" });
+            drawWords(md, block.text, live);
             return md;
           }),
         );
@@ -3731,6 +3771,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     const same = shown.length === body.children.length && shown.every((part, i) => body.children[i] === part);
     if (!same) reconcileChildren(body, shown);
     restoreInnerScrolls(body, innerScrolls);
+    drawnReplies.set(body, { key: replyKey(message), blocks: [...blocks], words: blocks.map(wordsOf) });
   }
 
   /** Suggested prompts: a click sends one (or, with a draft in the box,
