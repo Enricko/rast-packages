@@ -573,3 +573,53 @@ export function renderMarkdown(target: HTMLElement, source: string, options: Ren
   blockNodes(parseMarkdown(source), fragment, options);
   target.replaceChildren(...Array.from(fragment.childNodes));
 }
+
+/** What is drawn in a target that grows: each block and its nodes. */
+const grown = new WeakMap<HTMLElement, Array<{ block: Block; nodes: ChildNode[] }>>();
+
+/** Whether two parsed pieces say the same. */
+function alike(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((key) => alike((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]));
+}
+
+/** Add to a code block that is still being written what came since. */
+function growCode(drawn: { block: Block; nodes: ChildNode[] }, next: Block | undefined): boolean {
+  const { block, nodes } = drawn;
+  if (block.t !== "code" || next?.t !== "code" || !block.open || !next.open || block.lang !== next.lang) return false;
+  // One line has no count beside its language yet.
+  if (!block.v.includes("\n") || !next.v.startsWith(block.v)) return false;
+  const wrap = nodes[0] as HTMLElement;
+  const text = wrap.querySelector("pre code")?.firstChild as Text | null;
+  const count = wrap.querySelector(".md-code-lines");
+  if (!text || !count) return false;
+  text.appendData(next.v.slice(block.v.length));
+  count.textContent = `${next.v.split("\n").length} lines`;
+  drawn.block = next;
+  return true;
+}
+
+/**
+ * Render Markdown that is still being written into `target`, which only this
+ * function fills. Blocks that say the same as before keep their nodes: a long
+ * reply costs what its last paragraph costs, and a selection or a scrolled
+ * code block above stays as it is.
+ */
+export function growMarkdown(target: HTMLElement, source: string, options: RenderOptions = {}): void {
+  const drawn = grown.get(target) ?? [];
+  const blocks = parseMarkdown(source);
+  let same = 0;
+  while (same < drawn.length && same < blocks.length && alike(drawn[same]!.block, blocks[same])) same += 1;
+  if (same < drawn.length && growCode(drawn[same]!, blocks[same])) same += 1;
+  for (const old of drawn.splice(same)) for (const node of old.nodes) node.remove();
+  for (const block of blocks.slice(same)) {
+    const holder = document.createElement("div");
+    blockNodes([block], holder, options);
+    const nodes = Array.from(holder.childNodes);
+    target.append(...nodes);
+    drawn.push({ block, nodes });
+  }
+  grown.set(target, drawn);
+}
