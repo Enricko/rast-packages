@@ -4695,6 +4695,9 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     trajectoryView.dispose();
     statisticsView.dispose();
     usage.dispose();
+    // The open tabs of the side panel end too: live agents count seconds, a
+    // page or a video goes on loading.
+    panel.closeAll();
     pastePopover?.close();
     mentions.close();
     slash.close();
