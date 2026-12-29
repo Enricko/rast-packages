@@ -3914,6 +3914,143 @@ async fn ai_replies_try_again_after_passing_failures() {
     assert_eq!(requests, 11, "the first request and 10 tries again");
 }
 
+/// A reply that failed or was stopped goes on where it was, with the model
+/// the chat has now; a complete one does not, nor does another account's.
+#[tokio::test]
+async fn ai_replies_go_on_after_failing_with_another_model() {
+    let server = TestServer::start_retrying_after(std::time::Duration::from_millis(20)).await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("bob", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let bob = server.login("bob", USER_PASSWORD).await;
+    install_ai_agent_app(&server, &admin, None).await;
+    let (addr, log) = fake_provider();
+    let post = |path: String, body: Option<Value>, who: &Session| {
+        let headers = who.headers_with_csrf();
+        let server = &server;
+        async move {
+            let (status, _, body) = server.request("POST", &path, body, headers).await;
+            (status, body)
+        }
+    };
+    let mut providers = Vec::new();
+    for (name, key, models) in [
+        ("Used up", "sk-limited-0000", json!(["fake-1"])),
+        ("Working", "sk-test-secret-1234", json!(["fake-2", "slow"])),
+    ] {
+        let (status, body) = post(
+            "/api/ai/providers".into(),
+            Some(json!({"kind": "custom", "name": name, "baseUrl": format!("http://{addr}/v1"), "apiKey": key, "models": models})),
+            &admin,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        providers.push(body["provider"]["id"].as_str().unwrap().to_string());
+    }
+    let (status, body) = post(
+        "/api/ai/conversations".into(),
+        Some(json!({"providerId": providers[0], "model": "fake-1"})),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["conversation"]["id"].as_str().unwrap().to_string();
+    let go_on = format!("/api/ai/conversations/{id}/continue");
+    let (status, body) = post(go_on.clone(), None, &admin).await;
+    assert_eq!(status, StatusCode::CONFLICT, "an empty chat: {body}");
+
+    // Its limit is used up: the reply fails.
+    let (status, body) = post(
+        format!("/api/ai/conversations/{id}/messages"),
+        Some(json!({"text": "hello"})),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let failed = ai_until(&server, &admin, &id, "failed", |m| m["status"] == "error").await;
+    assert!(
+        failed["error"].as_str().unwrap().contains("usage limit"),
+        "{failed}"
+    );
+
+    // With another model it goes on: the same reply, the same question.
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/ai/conversations/{id}"),
+            Some(json!({"providerId": providers[1], "model": "fake-2"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post(go_on.clone(), None, &bob).await;
+    assert_ne!(status, StatusCode::OK, "another account's chat: {body}");
+    let (status, body) = post(go_on.clone(), None, &admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["message"]["status"], "streaming", "{body}");
+    assert_eq!(body["message"]["error"], "", "{body}");
+    assert_eq!(body["conversation"]["running"], true, "{body}");
+    let done = ai_finished(&server, &admin, &id).await;
+    let messages = done["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "no message is added: {done}");
+    let reply = &messages[1];
+    assert_eq!(reply["id"], failed["id"], "{reply}");
+    assert_eq!(reply["status"], "done", "{reply}");
+    assert_eq!(reply["model"], "fake-2", "{reply}");
+    assert_eq!(ai_text(reply), "Ahoy there!", "{reply}");
+    let asked: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(line, _, body)| line.starts_with("POST") && body["model"] == "fake-2")
+        .map(|(_, _, body)| {
+            body["messages"].as_array().unwrap().last().unwrap()["content"].to_string()
+        })
+        .collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("hello"), "{asked:?}");
+    let (status, body) = post(go_on.clone(), None, &admin).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a complete reply: {body}");
+
+    // A stopped one is written anew.
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/ai/conversations/{id}"),
+            Some(json!({"providerId": providers[1], "model": "slow"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post(
+        format!("/api/ai/conversations/{id}/messages"),
+        Some(json!({"text": "tell me a story"})),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    ai_until(&server, &admin, &id, "its first words", |m| {
+        m["content"].to_string().contains("Once")
+    })
+    .await;
+    let (status, body) = post(go_on.clone(), None, &admin).await;
+    assert_eq!(status, StatusCode::CONFLICT, "still written: {body}");
+    let (status, body) = post(format!("/api/ai/conversations/{id}/stop"), None, &admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    ai_until(&server, &admin, &id, "stopped", |m| {
+        m["status"] == "stopped"
+    })
+    .await;
+    let (status, body) = post(go_on, None, &admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["message"]["content"], json!([]), "{body}");
+    let done = ai_finished(&server, &admin, &id).await;
+    let reply = done["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(ai_text(&reply), "Once upon a time", "{reply}");
+}
+
 /// The viewer beside the chat: media on the web comes through the server
 /// from public places only; a PDF sent in the chat opens inline, sandboxed.
 #[tokio::test]

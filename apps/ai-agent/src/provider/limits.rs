@@ -257,6 +257,11 @@ fn unified_name(key: &str) -> String {
     }
 }
 
+/// A gateway's 5xx for the limit of a provider behind it is one when it says
+/// so, or when the reset it names is further away than this: a shorter rest
+/// is waited for by trying again.
+const SHORT_REST_MS: i64 = 60_000;
+
 /// Whether a refusal means the account reached a limit, and until when.
 pub fn limit(status: u16, headers: &Headers, body: &str, now_ms: i64) -> Option<Limit> {
     let json: Option<Value> = serde_json::from_str(body).ok();
@@ -273,6 +278,14 @@ pub fn limit(status: u16, headers: &Headers, body: &str, now_ms: i64) -> Option<
     let limited = match status {
         429 | 402 => true,
         400 | 403 => quota_words.iter().any(|w| lower.contains(w)),
+        // 9router: 503 with "[codex/…] [429]: The usage limit has been
+        // reached (reset after 10m 30s)".
+        500..=599 => {
+            lower.contains("usage limit")
+                || lower.contains("usage_limit")
+                || (lower.contains("[429]")
+                    && reset_from_text(body, now_ms).is_some_and(|t| t - now_ms > SHORT_REST_MS))
+        }
         _ => false,
     };
     if !limited {
@@ -288,6 +301,7 @@ pub fn limit(status: u16, headers: &Headers, body: &str, now_ms: i64) -> Option<
         || lower.contains("resource_exhausted")
         || lower.contains("insufficient_quota")
         || lower.contains("quota")
+        || lower.contains("usage limit")
     {
         USAGE_LIMIT.to_string()
     } else {
@@ -360,7 +374,8 @@ fn reset_from_json(value: &Value, now_ms: i64) -> Option<i64> {
     best
 }
 
-/// "… reset after 3h12m4s", "Please retry in 41.2s", "resets in 2h".
+/// "… reset after 3h12m4s", "(reset after 10m 30s)", "Please retry in 41.2s",
+/// "resets in 2 hours".
 fn reset_from_text(text: &str, now_ms: i64) -> Option<i64> {
     let lower = text.to_ascii_lowercase();
     for marker in [
@@ -371,18 +386,57 @@ fn reset_from_text(text: &str, now_ms: i64) -> Option<i64> {
         "try again in ",
     ] {
         if let Some(at) = lower.find(marker) {
-            let rest = &lower[at + marker.len()..];
-            let token: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '.')
-                .collect();
-            // The sentence's full stop is not part of the duration.
-            if let Some(ms) = parse_duration(token.trim_end_matches('.')) {
+            if let Some(ms) = leading_duration(&lower[at + marker.len()..]) {
                 return Some(now_ms + ms);
             }
         }
     }
     None
+}
+
+/// The time a text (in lower case) starts with, in one word or several:
+/// "3h12m", "10m 30s", "5 minutes", "1 hour 20 minutes".
+fn leading_duration(text: &str) -> Option<i64> {
+    let mut total: Option<i64> = None;
+    let mut words = text.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        let token: String = word
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '.')
+            .collect();
+        // A sentence's full stop is not part of the time, and ends it.
+        let token_end = token.trim_end_matches('.');
+        let bare = token_end.parse::<f64>().ok();
+        let unit = bare.and_then(|_| words.peek()).and_then(|next| {
+            match next.trim_end_matches(|c: char| !c.is_ascii_alphabetic()) {
+                "ms" | "millisecond" | "milliseconds" => Some(1.0),
+                "s" | "sec" | "secs" | "second" | "seconds" => Some(1_000.0),
+                "m" | "min" | "mins" | "minute" | "minutes" => Some(60_000.0),
+                "h" | "hr" | "hrs" | "hour" | "hours" => Some(3_600_000.0),
+                "d" | "day" | "days" => Some(86_400_000.0),
+                _ => None,
+            }
+        });
+        let ms = match (bare, unit) {
+            (Some(number), Some(unit)) => (number * unit) as i64,
+            // A number alone is a time (in seconds) only at the start.
+            (Some(_), None) if total.is_some() => break,
+            _ => match parse_duration(token_end) {
+                Some(ms) => ms,
+                None => break,
+            },
+        };
+        total = Some(total.unwrap_or(0) + ms);
+        let ends = if unit.is_some() {
+            words.next().unwrap_or("")
+        } else {
+            word
+        };
+        if !ends.ends_with(|c: char| c.is_ascii_alphanumeric()) {
+            break;
+        }
+    }
+    total
 }
 
 /// Go-style durations: "1s", "6m0s", "20ms", "3h12m4.5s", "1234s".
@@ -564,12 +618,50 @@ mod tests {
         // Only the message text.
         let text = limit(429, &h(&[]), "Your quota will reset after 2h30m.", NOW).unwrap();
         assert_eq!(text.until, Some(NOW + 9_000_000));
+        // Times in several words.
+        for (said, ms) in [
+            ("resets in 2 hours", 7_200_000),
+            ("try again in 5 minutes.", 300_000),
+            ("reset after 1 hour 20 minutes, or upgrade", 4_800_000),
+            ("Please retry in 41.2s.", 41_200),
+            ("retry in 30", 30_000),
+            ("reset after 10m 30s) (tried again 10 times", 630_000),
+        ] {
+            assert_eq!(
+                limit(429, &h(&[]), said, NOW).unwrap().until,
+                Some(NOW + ms),
+                "{said}"
+            );
+        }
         // Retry-After in seconds; out of credits.
         let paid = limit(402, &h(&[("retry-after", "30")]), "{}", NOW).unwrap();
         assert_eq!(paid.until, Some(NOW + 30_000));
         assert_eq!(paid.reason, "Out of credits");
         // Unknown reset: the caller picks a short rest.
         assert_eq!(limit(429, &h(&[]), "slow down", NOW).unwrap().until, None);
+        // A gateway's 503 for the limit of the provider behind it.
+        let behind = limit(
+            503,
+            &h(&[]),
+            r#"{"error":{"message":"[codex/gpt-6.3-astra] [429]: The usage limit has been reached (reset after 10m 30s)"}}"#,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(behind.until, Some(NOW + 630_000));
+        assert_eq!(behind.reason, "Usage limit reached");
+        let long = "[x] [429]: Too many requests (reset after 5m)";
+        assert_eq!(
+            limit(503, &h(&[]), long, NOW).unwrap().until,
+            Some(NOW + 300_000)
+        );
+        // A short rest, or a busy server: worth trying again.
+        for passing in [
+            "[x] [429]: Too many requests (reset after 20s)",
+            "[x] [429]: Too many requests",
+            r#"{"error":{"message":"The server is busy","type":"server_error"}}"#,
+        ] {
+            assert!(limit(503, &h(&[]), passing, NOW).is_none(), "{passing}");
+        }
         // Other refusals are not limits.
         assert!(limit(400, &h(&[]), r#"{"error":"bad model"}"#, NOW).is_none());
         assert!(limit(401, &h(&[]), "unauthorized", NOW).is_none());

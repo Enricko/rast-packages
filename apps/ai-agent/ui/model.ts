@@ -148,6 +148,18 @@ export interface Retry {
   error: string;
 }
 
+/** What a failed reply says: what happened, then the provider's own words. */
+export function replyError(error: string | null | undefined): { title: string; detail: string } {
+  const text = (error ?? "").trim();
+  if (!text) return { title: "The reply failed", detail: "" };
+  const sentence = (words: string): string => words.charAt(0).toUpperCase() + words.slice(1);
+  const refused = /^(.{3,200}?) \(HTTP (\d{3})\)(?:: ([\s\S]+))?$/.exec(text);
+  if (refused) return { title: sentence(refused[1]!), detail: refused[3] ?? `HTTP ${refused[2]}` };
+  // "cannot reach the provider at https://…: io: …"
+  const at = text.length > 90 ? text.indexOf(": ") : -1;
+  return at > 0 ? { title: sentence(text.slice(0, at)), detail: text.slice(at + 2) } : { title: sentence(text), detail: "" };
+}
+
 /** "Retrying 1/10 in 30s" */
 export function retryLabel(retry: Pick<Retry, "attempt" | "of">, msLeft: number): string {
   return `Retrying ${retry.attempt}/${retry.of} in ${Math.max(0, Math.ceil(msLeft / 1000))}s`;

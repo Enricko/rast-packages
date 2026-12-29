@@ -7,7 +7,12 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+### Added
+- **Continue after a failed reply** (`POST /api/ai/conversations/{id}/continue`): a reply that failed or was stopped goes on where it was. The files it read, the commands it ran and what it wrote before that stay, so the work goes on without a new message. **Choose another model** beside it opens the model list, and the reply goes on with the model you pick.
+
 ### Changed
+- **A failed reply says what happened in plain words**, with the provider's own message under it. An answer that a gateway wraps in JSON, or a proxy's error page, is shown as its message.
+- **A limit behind a gateway is noticed at once** (`provider/limits.rs`): 9router answers 503 when the plan behind it has reached its limit. RAST AI used to try again for five minutes; now the next account takes over, or the reply says until when the limit lasts. Reset times written as "10m 30s" or "2 hours" are read in full.
 - **Long replies stay smooth while they are written** (`ui/index.ts`, `growMarkdown` in `ui/markdown.ts`): each piece of text draws the paragraph it belongs to and leaves the rest of the reply in place. Before, every piece turned all steps of the reply into JSON and drew its whole text again. After 60 steps a piece takes 4 ms instead of 15; on a computer four times slower that is 60 pictures a second instead of 17. Text selected in an earlier paragraph stays selected.
 - **A subagent's live panel** (`ui/activity.ts`) works the same way, and a step's output or reasoning that you opened there stays open while the subagent goes on.
 

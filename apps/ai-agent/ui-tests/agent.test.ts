@@ -79,6 +79,7 @@ import {
   countedBars,
   leftTone,
   parseTokens,
+  replyError,
   retryLabel,
   type QuotaAccount,
   resetIn,
@@ -1251,4 +1252,22 @@ test("a workspace says what its chats can search", () => {
   assert.equal(documentsLine(found), "1 document ready to search");
   assert.equal(documentsLine({ ...found, ready: 1200, waiting: 3 }), "Reading documents: 3 to go, 1,200 ready");
   assert.match(documentsLine({ ...found, ready: 0 }), /^Add PDF/);
+});
+
+test("a failed reply says what happened, then the provider's words", () => {
+  assert.deepEqual(replyError("the provider's rate limit or credit is used up (HTTP 429): Free usage limit reached"), {
+    title: "The provider's rate limit or credit is used up",
+    detail: "Free usage limit reached",
+  });
+  assert.deepEqual(replyError("the provider had an error (HTTP 502)"), { title: "The provider had an error", detail: "HTTP 502" });
+  assert.deepEqual(replyError("cannot reach the provider at https://ai.example.com/v1: io: failed to lookup address information (tried again 10 times, 30 seconds apart)"), {
+    title: "Cannot reach the provider at https://ai.example.com/v1",
+    detail: "io: failed to lookup address information (tried again 10 times, 30 seconds apart)",
+  });
+  assert.deepEqual(replyError("Interrupted: RAST restarted while this reply was written."), {
+    title: "Interrupted: RAST restarted while this reply was written.",
+    detail: "",
+  });
+  assert.deepEqual(replyError(""), { title: "The reply failed", detail: "" });
+  assert.deepEqual(replyError(null), { title: "The reply failed", detail: "" });
 });
