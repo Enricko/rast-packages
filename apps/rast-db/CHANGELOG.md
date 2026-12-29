@@ -1,5 +1,15 @@
 # RAST DB Studio changelog
 
+## Unreleased
+
+- **On a phone** the explorer lies over the page while it is needed and goes
+  once a table is open; before, it left the table a narrow strip. The search
+  has a row of its own.
+- **Mistakes in SQL** are told in the database's own words, with PostgreSQL's
+  detail and hint, and **Go to line** marks the place in the editor.
+- Opening a table with a double-click no longer marks the whole page, and the
+  table list shows sizes only where the database knows them.
+
 ## 0.5.0
 
 - **Visual Query Builder**: build dialect-aware SELECT queries for PostgreSQL,

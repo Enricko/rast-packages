@@ -215,9 +215,25 @@ const REFUSED_THERE: StatusCode = StatusCode::FAILED_DEPENDENCY;
 fn refuse(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
     (
         status,
-        Json(json!({ "error": { "code": code, "message": message.into() } })),
+        Json(json!({ "error": { "code": code, "message": own_words(&message.into()) } })),
     )
         .into_response()
+}
+
+/// Without what the driver puts in front of the database's own words:
+/// "error returned from database: ", and SQLite's "(code: 1) ".
+fn own_words(message: &str) -> String {
+    const DRIVER: &str = "error returned from database: ";
+    let Some(at) = message.find(DRIVER) else {
+        return message.to_string();
+    };
+    let said = &message[at + DRIVER.len()..];
+    let said = said
+        .strip_prefix("(code: ")
+        .and_then(|rest| rest.split_once(") "))
+        .filter(|(code, _)| code.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(said, |(_, said)| said);
+    format!("{}{said}", &message[..at])
 }
 
 fn bad(code: &str, msg: impl Into<String>) -> Response {
