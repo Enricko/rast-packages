@@ -1,5 +1,14 @@
 # RAST Browser changelog
 
+## Unreleased
+
+- **The address bar suggests** open tabs, favorites, programs on this server
+  and pages you visited, while you type. The arrow keys choose, Shift+Delete
+  takes a visited page out. Visited pages are kept on the device alone, and
+  *Settings → Forget* clears them with the other browsing data.
+- **Reopen closed tab**, in the menus and with Ctrl+Shift+T where the device's
+  own browser leaves it to RAST.
+
 ## 0.1.0
 
 - Websites in a RAST window: tabs, an address bar that searches (Bing,

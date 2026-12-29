@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { APPS_FOLDER, isApk, mayBringApps, pathsOf, putApk, RAST_FILES } from "../src/apps/android/apks";
 import { COMMANDS, createCommands } from "../src/apps/android/commands";
 import { memoryLabel, modelLabel, readPlace, SHORTCUTS } from "../src/apps/android/data";
 import { TOOL_ICONS } from "../src/apps/android/icons";
@@ -135,4 +136,38 @@ test("a tablet or a tall phone fits the window", () => {
     assert.ok(fit.frame.width <= view.width - 2 * MARGIN + 1 && fit.frame.height <= view.height - 2 * MARGIN + 1, JSON.stringify(fit));
     assert.ok(Math.abs(fit.screen.width / fit.screen.height - phone.width / phone.height) < 0.01);
   }
+});
+
+test("apps dropped on the phone", () => {
+  assert.equal(mayBringApps(["text/plain", RAST_FILES]), true);
+  assert.equal(mayBringApps(["Files"]), true);
+  assert.equal(mayBringApps(["text/plain"]), false);
+  assert.deepEqual(pathsOf('["/Downloads/shop.apk","relative.apk",7]'), ["/Downloads/shop.apk"]);
+  assert.deepEqual(pathsOf("{"), []);
+  assert.deepEqual(["a.APK", "a.apk.zip", "apk"].map(isApk), [true, false, false]);
+});
+
+test("the computer's app is uploaded in pieces that a tunnel takes", async () => {
+  const asked: string[] = [];
+  const parts: number[] = [];
+  const api = {
+    post: async (path: string, body?: unknown) => {
+      asked.push(`${path} ${JSON.stringify(body ?? null)}`);
+      if (path.endsWith("mkdir")) throw new Error("it is there");
+      return path.endsWith("init") ? { uploadId: "u 1", chunkSize: 64 << 20 } : { path: `${APPS_FOLDER}/shop.apk` };
+    },
+    uploadRaw: async (path: string, part: Blob, how: { onProgress?: (loaded: number, total: number) => void }) => {
+      asked.push(`${path} ${part.size}`);
+      how.onProgress?.(part.size, part.size);
+    },
+  } as unknown as Parameters<typeof putApk>[0];
+  const file = new File([new Uint8Array(20 << 20)], "shop.apk");
+  assert.equal(await putApk(api, file, (part) => parts.push(part)), "/Android/Apps/shop.apk");
+  assert.deepEqual(asked.slice(2), [
+    `/api/files/upload/init ${JSON.stringify({ dir: APPS_FOLDER, name: "shop.apk", size: 20 << 20, overwrite: true })}`,
+    `/api/files/upload/chunk?uploadId=u%201&offset=0 ${16 << 20}`,
+    `/api/files/upload/chunk?uploadId=u%201&offset=${16 << 20} ${4 << 20}`,
+    "/api/files/upload/complete?uploadId=u%201 null",
+  ]);
+  assert.deepEqual(parts, [0.8, 1]);
 });

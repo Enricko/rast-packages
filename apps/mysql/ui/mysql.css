@@ -47,6 +47,7 @@
 
 .mysql-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -86,4 +87,16 @@
   padding: 4px 6px;
   border-radius: 4px;
   background: var(--surface-2, #f3f3f3);
+}
+
+/* A phone, or a window as narrow: what a row is for stands above it. */
+@container win (max-width: 560px) {
+  .mysql-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .mysql-label {
+    grid-column: 1 / -1;
+    margin-bottom: -4px;
+  }
 }

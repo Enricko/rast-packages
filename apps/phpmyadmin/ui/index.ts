@@ -11,7 +11,7 @@ import type { AppContext, AppInstance } from "../../core/app";
 import { segmented } from "../../core/components";
 import { h } from "../../core/dom";
 import { errorMessage } from "../../core/ui";
-import { afterFailure, afterStart, asked, choices, phpMyAdminVersion, pickServer, type MysqlStatus, type Next, type ServerId, type Started, type Status } from "./start";
+import { AGAIN_AFTER_MS, afterFailure, afterStart, asked, choices, isGone, pageBefore, phpMyAdminVersion, pickServer, type MysqlStatus, type Next, type ServerId, type Started, type Status } from "./start";
 
 /** The server shown last, in this browser. */
 const LAST = "rast.phpmyadmin.server";
@@ -40,6 +40,10 @@ export function mountPhpMyAdmin(ctx: AppContext): AppInstance {
   let turn = 0;
   let server: ServerId | null = null;
   let database: string | undefined;
+  /** phpMyAdmin ended while its window was open: when it was started again,
+   * and the page to go back to. */
+  let startedAgain = -AGAIN_AFTER_MS;
+  let before: string | null = null;
 
   ctx.root.classList.add("pma");
   const bar = h("div", { class: "pma-bar", hidden: true });
@@ -66,7 +70,8 @@ export function mountPhpMyAdmin(ctx: AppContext): AppInstance {
     if (next.kind === "show") {
       status.hidden = true;
       frame.hidden = false;
-      frame.src = next.url;
+      frame.src = before ?? next.url;
+      before = null;
       return;
     }
     if (next.kind === "wait") {
@@ -108,12 +113,29 @@ export function mountPhpMyAdmin(ctx: AppContext): AppInstance {
     bar.replaceChildren(control.el, h("span", { class: "pma-note" }, version ? `${note} · ${version}` : note));
   }
 
-  async function open(wanted: { server?: ServerId; database?: string }): Promise<void> {
+  // After a restart of the server, or a long pause, RAST answers in its place.
+  frame.addEventListener("load", () => {
+    const page = frame.hidden ? null : frame.contentDocument;
+    if (!isGone(page?.title)) return;
+    const at = frame.contentWindow?.location;
+    before = at ? pageBefore(at.pathname, at.search) : null;
+    if (performance.now() - startedAgain < AGAIN_AFTER_MS) {
+      follow({ kind: "stop", message: "phpMyAdmin stopped.", appCenter: false }, turn);
+      frame.hidden = true;
+      status.hidden = false;
+      return;
+    }
+    startedAgain = performance.now();
+    void open({ server: server ?? undefined, database }, true);
+  });
+
+  async function open(wanted: { server?: ServerId; database?: string }, back = false): Promise<void> {
+    if (!back) before = null;
     const mine = ++turn;
     if (timer) clearTimeout(timer);
     timer = null;
     tries = 0;
-    busy("Starting phpMyAdmin…");
+    busy(back ? "phpMyAdmin stopped. Starting it again…" : "Starting phpMyAdmin…");
     const status = await ctx.api.get<Status>("/api/phpmyadmin/status").catch(() => null);
     if (disposed || mine !== turn) return;
     server = pickServer(status?.servers, wanted.server, lastServer());

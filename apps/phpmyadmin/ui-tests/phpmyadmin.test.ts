@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { afterFailure, afterStart, asked, choices, MYSQL_TRIES, pageOf, phpMyAdminVersion, pickServer, type Server } from "../src/apps/phpmyadmin/start";
+import { afterFailure, afterStart, asked, choices, isGone, MYSQL_TRIES, pageBefore, pageOf, phpMyAdminVersion, pickServer, type Server } from "../src/apps/phpmyadmin/start";
 
 const own: Server = { id: "account", name: "Your own MySQL" };
 const shared: Server = { id: "server", name: "This server's MySQL", version: "8.4.13.1" };
@@ -76,4 +76,13 @@ test("phpMyAdmin's version is the package's without RAST's build number", () => 
   assert.equal(phpMyAdminVersion("5.2.3"), "5.2.3");
   assert.equal(phpMyAdminVersion("5.2.3.1"), "5.2.3");
   assert.equal(phpMyAdminVersion(undefined), "");
+});
+
+test("RAST's page in place of phpMyAdmin is known, and the page before it", () => {
+  assert.equal(isGone("phpMyAdmin is not running"), true);
+  assert.equal(isGone("phpMyAdmin did not answer"), true);
+  assert.equal(isGone("localhost / shop | phpMyAdmin 5.2.3"), false);
+  assert.equal(isGone(undefined), false);
+  assert.equal(pageBefore("/phpmyadmin/index.php", "?route=/sql&db=shop"), "/phpmyadmin/index.php?route=/sql&db=shop");
+  assert.equal(pageBefore("/login", ""), null);
 });

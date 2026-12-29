@@ -17,7 +17,9 @@ RAST runs `bin/rast-phpmyadmin serve <socket>` in a container of the account's, 
 RAST runs VS Code (the account's home folder, no capabilities, a read-only
 system, no network unless the account is an administrator's, the limits of
 Control Panel → App resources), and shows it at `/phpmyadmin/` behind RAST's
-sign-in. When the account's last phpMyAdmin window closes, RAST stops it; the
+sign-in. Should it end while a window is open (the server restarted), the
+window starts it again and goes back to the page that was asked for. When the
+account's last phpMyAdmin window closes, RAST stops it; the
 MySQL server keeps running.
 
 - phpMyAdmin runs in PHP's own web server, on a free port of the container's

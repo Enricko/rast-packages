@@ -434,3 +434,73 @@
     transition: background-color 0.12s ease-out;
   }
 }
+
+/* What the address bar offers while somebody types */
+.rwb-bar {
+  position: relative;
+}
+.rwb-offers {
+  position: absolute;
+  z-index: 6;
+  top: calc(100% + 5px);
+  right: -1px;
+  left: -1px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow-popover);
+}
+.rwb-offers[hidden] {
+  display: none;
+}
+.rwb-offer {
+  display: grid;
+  grid-template-columns: 16px minmax(0, auto) minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  padding: 0 10px 0 7px;
+  border-radius: 7px;
+  color: var(--text-dim);
+  font-size: 13px;
+  cursor: pointer;
+}
+.rwb-offer:hover {
+  background: var(--surface-2);
+}
+.rwb-offer.on {
+  background: var(--accent-soft);
+}
+.rwb-offer-title,
+.rwb-offer-url {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rwb-offer-title {
+  color: var(--text);
+}
+@container win (max-width: 520px) {
+  .rwb-local > span:last-child {
+    display: none;
+  }
+  /* Somebody types: the address has the width to itself. */
+  .rwb-toolbar:has(.rwb-address:focus) > .rwb-icon,
+  .rwb-toolbar:has(.rwb-address:focus) > .rwb-local {
+    display: none;
+  }
+  .rwb-offer {
+    grid-template-columns: 16px minmax(0, 1fr);
+    row-gap: 0;
+    padding-block: 5px;
+  }
+  .rwb-offer > .icon,
+  .rwb-offer > svg {
+    grid-row: 1 / 3;
+  }
+  .rwb-offer-url {
+    grid-column: 2;
+    font-size: 12px;
+  }
+}

@@ -104,6 +104,20 @@ export function afterFailure(message: string, mysql: MysqlStatus | null, tries: 
   return { kind: "stop", message, appCenter: /App Center/.test(message) };
 }
 
+/** How soon after one new start the window waits for the person before it
+ * starts phpMyAdmin again. */
+export const AGAIN_AFTER_MS = 20_000;
+
+/** The frame shows RAST's own page: phpMyAdmin ended behind it. */
+export function isGone(title: string | null | undefined): boolean {
+  return /^phpMyAdmin (is not running|did not answer)$/.test(title ?? "");
+}
+
+/** The page to go back to once it runs again: the one that was asked for. */
+export function pageBefore(pathname: string, search: string): string | null {
+  return pathname.startsWith(URL_PREFIX) ? pathname + search : null;
+}
+
 /** phpMyAdmin's version without RAST's build number (5.2.3.1 is 5.2.3). */
 export function phpMyAdminVersion(version: string | null | undefined): string {
   return (version ?? "").split(".").slice(0, 3).join(".");

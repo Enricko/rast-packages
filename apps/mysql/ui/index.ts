@@ -13,28 +13,33 @@ import { examples, inHome, LABELS, mysqlVersion, shown, type Status } from "./co
 const PREPARING_RETRY_MS = 5000;
 /** How often the window looks again while MySQL starts. */
 const STARTING_RETRY_MS = 3000;
+/** And else: MySQL is switched in other windows too, and by a restart. */
+const LOOK_AGAIN_MS = 15_000;
 
 export function mountMysql(ctx: AppContext): AppInstance {
   let disposed = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let status: Status = {};
+  /** The answer that is drawn: the same one again leaves marked text alone. */
+  let drawn = "";
 
   ctx.root.classList.add("mysql");
   const pill = h("span", { class: "mysql-pill" }, "…");
   const title = h("h2", { class: "mysql-title" }, "MySQL");
   const toggle = h("button", { class: "btn mysql-toggle", type: "button", disabled: true }, "Switch on");
   const admin = h("button", { class: "btn mysql-admin", type: "button", hidden: true }, "Open phpMyAdmin");
+  const studio = h("button", { class: "btn mysql-admin", type: "button", hidden: true }, "Open DB Studio");
   const note = h("p", { class: "mysql-note" });
   const details = h("div", { class: "mysql-details", hidden: true });
   ctx.root.append(
-    h("header", { class: "mysql-head" }, h("div", {}, title, pill), h("div", { class: "mysql-actions" }, admin, toggle)),
+    h("header", { class: "mysql-head" }, h("div", {}, title, pill), h("div", { class: "mysql-actions" }, studio, admin, toggle)),
     note,
     details,
   );
 
   function later(ms: number): void {
     if (timer) clearTimeout(timer);
-    timer = setTimeout(() => void refresh(), ms);
+    timer = setTimeout(() => void (document.visibilityState === "visible" ? refresh() : later(ms)), ms);
   }
 
   function row(label: string, value: string, copy = true): HTMLElement {
@@ -54,7 +59,10 @@ export function mountMysql(ctx: AppContext): AppInstance {
     title.textContent = version ? `MySQL ${version}` : "MySQL";
     toggle.disabled = !status.installed;
     toggle.textContent = status.on ? "Switch off" : "Switch on";
-    admin.hidden = !ctx.desktop.apps().some((app) => app.id === "phpmyadmin");
+    toggle.classList.toggle("btn-primary", !status.on);
+    const has = (id: string): boolean => ctx.desktop.apps().some((app) => app.id === id);
+    admin.hidden = !has("phpmyadmin");
+    studio.hidden = !has("db") || !status.installed;
     if (!status.installed) {
       note.textContent = "MySQL is not installed; install it from App Center.";
       details.hidden = true;
@@ -88,15 +96,21 @@ export function mountMysql(ctx: AppContext): AppInstance {
     try {
       status = await ctx.api.get<Status>("/api/mysql/status");
     } catch (error) {
-      if (!disposed) note.textContent = errorMessage(error);
+      if (disposed) return;
+      drawn = "";
+      note.textContent = errorMessage(error);
+      later(LOOK_AGAIN_MS);
       return;
     }
     if (disposed) return;
-    render();
-    if (shown(status) === "starting") later(STARTING_RETRY_MS);
+    const now = JSON.stringify(status);
+    if (now !== drawn || toggle.disabled) render();
+    drawn = now;
+    later(shown(status) === "starting" ? STARTING_RETRY_MS : LOOK_AGAIN_MS);
   }
 
   async function switchOn(): Promise<void> {
+    if (timer) clearTimeout(timer);
     toggle.disabled = true;
     pill.textContent = LABELS.starting;
     pill.dataset.state = "starting";
@@ -119,6 +133,7 @@ export function mountMysql(ctx: AppContext): AppInstance {
 
   async function switchOff(): Promise<void> {
     const ok = await confirmDialog({
+      within: ctx.root,
       title: "Switch MySQL off?",
       message: "Programs that use your databases cannot reach them until you switch MySQL on again. Your databases stay.",
       confirmLabel: "Switch off",
@@ -135,6 +150,7 @@ export function mountMysql(ctx: AppContext): AppInstance {
 
   toggle.addEventListener("click", () => void (status.on ? switchOff() : switchOn()));
   admin.addEventListener("click", () => ctx.openApp("phpmyadmin"));
+  studio.addEventListener("click", () => ctx.openApp("db"));
   ctx.onDispose(() => {
     disposed = true;
     if (timer) clearTimeout(timer);

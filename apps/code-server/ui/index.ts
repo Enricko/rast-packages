@@ -15,7 +15,7 @@ import { h } from "../../core/dom";
 import { errorMessage, pickFiles, pickFolder, pickSave } from "../../core/ui";
 import { createBridge, type PickAsk } from "./bridge";
 import { browserState } from "./state";
-import { editorUrl, folderOf, lineOf, placeOf, rastPath, targetOf, workspacePath, workspaceUrl } from "./paths";
+import { AGAIN_AFTER_MS, editorUrl, folderOf, isGone, lineOf, placeOf, rastPath, targetOf, workspacePath, workspaceUrl } from "./paths";
 
 interface Started {
   state: "running" | "preparing";
@@ -47,6 +47,8 @@ export function mountVsCode(ctx: AppContext): AppInstance {
   /** Its workspace file, when it shows shared folders. */
   let workspace: string | null = null;
   let running = false;
+  /** When VS Code was started again after it had ended. */
+  let startedAgain = -AGAIN_AFTER_MS;
   /** A file to show when VS Code is there. */
   let file: { path: string; line?: number } | null = null;
   const state = browserState(
@@ -182,10 +184,24 @@ export function mountVsCode(ctx: AppContext): AppInstance {
     button.hidden = !canRetry;
   }
 
-  async function open(): Promise<void> {
+  // After a restart of the server VS Code asks to reload its page, where RAST
+  // answers in its place as long as VS Code does not run.
+  frame.addEventListener("load", () => {
+    if (disposed || frame.hidden || !isGone(frame.contentDocument?.title)) return;
+    place = current();
+    frame.hidden = true;
+    if (performance.now() - startedAgain < AGAIN_AFTER_MS) {
+      show("VS Code stopped.", true, false);
+      return;
+    }
+    startedAgain = performance.now();
+    void open("VS Code stopped. Starting it again…");
+  });
+
+  async function open(message = "Starting VS Code…"): Promise<void> {
     if (retry) clearTimeout(retry);
     retry = null;
-    show("Starting VS Code…", false, true);
+    show(message, false, true);
     let started: Started;
     try {
       started = await ctx.api.post<Started>("/api/code/start");

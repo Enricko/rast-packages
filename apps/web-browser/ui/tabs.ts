@@ -58,10 +58,14 @@ const EMPTY: TabState = { url: "", title: "", icon: null, loading: false, back: 
 const KEPT = 3500;
 /** Tabs a window holds at most, when pages open them. */
 const MOST = 60;
+/** Closed tabs that can be opened again. */
+const CLOSED = 10;
 
 export class Tabs {
   list: Tab[] = [];
   active = "";
+  /** The tabs closed last, the latest at the end. */
+  closed: Array<{ url: string; title: string; at: number }> = [];
   private next = 1;
   /** Shown now at each place, so that nothing is said twice. */
   private shown: Record<Place, string | null> = { web: null, local: null };
@@ -205,6 +209,8 @@ export class Tabs {
     const tab = this.get(id);
     if (!tab) return;
     const at = this.list.indexOf(tab);
+    const { url, title } = this.view(tab);
+    if (isWeb(url)) this.closed = [...this.closed, { url, title, at }].slice(-CLOSED);
     this.list.splice(at, 1);
     for (const step of tab.trail) this.outlet.tell(step.place, { do: "close", tab: step.tab });
     if (this.list.length === 0) {
@@ -214,6 +220,18 @@ export class Tabs {
     const beside = (tab.from && this.get(tab.from)) || this.list[Math.min(at, this.list.length - 1)];
     if (this.active === id && beside) this.active = beside.id;
     this.show();
+  }
+
+  /** The tab closed last, back at its place. */
+  reopen(): void {
+    const last = this.closed.pop();
+    if (!last) return;
+    // The empty tab that took the last one's place goes for it.
+    const [only] = this.list;
+    if (this.list.length === 1 && only && !only.asleep && only.trail.length === 0) this.list = [];
+    const tab: Tab = { id: `w${this.next++}`, trail: [], at: -1, asleep: { url: last.url, title: last.title } };
+    this.list.splice(Math.min(last.at, this.list.length), 0, tab);
+    this.choose(tab.id);
   }
 
   /** Somebody is here: the tab in front opens. */
