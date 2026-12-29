@@ -20,17 +20,7 @@ import {
   whereClause,
 } from "../src/apps/rast-db/table-sql";
 import { computeColumnStats, detectChartSpec, formatSql, parseJsonSafe } from "../src/apps/rast-db/workbench-utils";
-import {
-  changesData,
-  completionPlace,
-  splitStatements,
-  statementAt,
-  stripComments,
-  suggest,
-  tableAliases,
-  tokenize,
-  type MapTable,
-} from "../src/apps/rast-db/sqltext";
+import { changesData, completionPlace, errorSpot, type MapTable, splitStatements, statementAt, stripComments, suggest, tableAliases, tokenize } from "../src/apps/rast-db/sqltext";
 
 test("a script splits at semicolons outside strings, comments and dollar quotes", () => {
   const sql = "SELECT 'a;b';\n-- c;d\nSELECT \"x;y\" FROM t; /* e; */ SELECT 1";
@@ -621,4 +611,24 @@ test("a restore under way says how far it is", () => {
   assert.equal(tookText(750), "13 min");
   assert.equal(tookText(7500), "2 h 5 min");
   assert.equal(tookText(7200), "2 h");
+});
+
+test("a mistake is found in the text that ran", () => {
+  const sql = "select id,\n  statu\nfrom orders where";
+  // PostgreSQL: the place under its message.
+  assert.deepEqual(errorSpot('column "statu" does not exist\nHint: Perhaps "status".\nLine 2, column 3', sql), {
+    message: 'column "statu" does not exist\nHint: Perhaps "status".',
+    at: 13,
+    length: 5,
+  });
+  // Columns count characters, an emoji is one of them.
+  assert.equal(errorSpot("oops\nLine 1, column 13", "select '\u{1F600}', nope")?.at, 13);
+  // MySQL: the rest of the text from the mistake on.
+  const mysql = errorSpot("You have an error in your SQL syntax; check the manual for the right syntax to use near 'frm orders' at line 2 (1064)", "select *\nfrm orders");
+  assert.deepEqual([mysql?.at, mysql?.length], [9, 3]);
+  // SQLite: the word.
+  assert.equal(errorSpot("no such column: statu", sql)?.at, 13);
+  assert.equal(errorSpot('near "frm": syntax error', "select * frm orders")?.at, 9);
+  assert.equal(errorSpot("no such table: order", "select * from orders"), null, "part of another word");
+  assert.equal(errorSpot("incomplete input", sql), null);
 });

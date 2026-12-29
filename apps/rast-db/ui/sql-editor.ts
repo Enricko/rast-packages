@@ -12,7 +12,7 @@ import { formatCount } from "../../core/format";
 import { confirmDialog, promptDialog } from "../../core/ui";
 import type { Connection, DbApi, ResultSet, ScriptResult } from "./api";
 import { cellText, downloadText, ENGINES, errorText, icon, resultGrid, toCsv, toTsv } from "./common";
-import { changesData, completionPlace, statementAt, splitStatements, suggest, tokenize, type MapTable, type Suggestion } from "./sqltext";
+import { changesData, completionPlace, errorSpot, type MapTable, splitStatements, statementAt, suggest, type Suggestion, tokenize } from "./sqltext";
 import { toMarkdownTable } from "./table-sql";
 import { detectChartSpec, formatSql } from "./workbench-utils";
 
@@ -497,12 +497,14 @@ export function sqlEditor(options: SqlEditorOptions): SqlEditor {
     }
   });
 
-  const target = (mode: "statement" | "script"): string => {
+  /** What to run, and where it starts in the editor. */
+  const span = (mode: "statement" | "script"): { text: string; start: number } => {
     const selected = code.value.slice(code.selectionStart, code.selectionEnd);
-    if (selected.trim()) return selected;
-    if (mode === "script") return code.value;
-    return statementAt(code.value, code.selectionStart, dialect)?.text ?? "";
+    if (selected.trim()) return { text: selected, start: code.selectionStart };
+    if (mode === "script") return { text: code.value, start: 0 };
+    return statementAt(code.value, code.selectionStart, dialect) ?? { text: "", start: 0 };
   };
+  const target = (mode: "statement" | "script"): string => span(mode).text;
 
   const timer = (): (() => void) => {
     const started = Date.now();
@@ -522,7 +524,7 @@ export function sqlEditor(options: SqlEditorOptions): SqlEditor {
 
   async function run(mode: "statement" | "script"): Promise<void> {
     if (running) return;
-    const sql = target(mode);
+    const { text: sql, start } = span(mode);
     if (!sql.trim()) {
       ctx.toast.info("Write a statement first");
       return;
@@ -546,7 +548,7 @@ export function sqlEditor(options: SqlEditorOptions): SqlEditor {
       clock.textContent = `${answer.statements} stmt${answer.statements === 1 ? "" : "s"} · ${answer.elapsedMs} ms`;
       if (writes) forgetMaps(`${conn.id}:`);
     } catch (error) {
-      showError(errorText(error));
+      showError(errorText(error), { text: sql, start });
       clock.textContent = "";
     } finally {
       stop();
@@ -571,9 +573,38 @@ export function sqlEditor(options: SqlEditorOptions): SqlEditor {
     }
   }
 
-  function showError(message: string): void {
+  function showError(message: string, ran?: { text: string; start: number }): void {
     resultTabs.replaceChildren(h("button", { class: "rdb-strip-tab active", type: "button" }, "Error"));
-    resultBody.replaceChildren(h("pre", { class: "rdb-error-box" }, message));
+    const spot = ran ? errorSpot(message, ran.text) : null;
+    const at = spot && ran ? ran.start + spot.at : 0;
+    // The text ran as it stood; once it was edited the place says nothing.
+    const still = code.value;
+    const line = still.slice(0, at).split("\n").length;
+    resultBody.replaceChildren(
+      h(
+        "div",
+        { class: "rdb-error-box", role: "alert" },
+        h("pre", {}, spot?.message ?? message),
+        spot
+          ? h(
+              "button",
+              {
+                class: "btn btn-sm",
+                type: "button",
+                title: "Mark it in the editor",
+                onClick: () => {
+                  if (code.value !== still) return;
+                  code.focus();
+                  code.setSelectionRange(at, at + spot.length);
+                  const height = Number.parseFloat(getComputedStyle(code).lineHeight) || 20;
+                  code.scrollTop = Math.max(0, (line - 3) * height);
+                },
+              },
+              `Go to line ${line}`,
+            )
+          : null,
+      ),
+    );
   }
 
   function resultLabel(r: ResultSet, i: number): string {

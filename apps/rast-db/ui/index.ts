@@ -138,6 +138,11 @@ export function mountDb(ctx: AppContext): AppInstance {
   let tabSeq = 0;
   let loaded = false;
   let treeShown = true;
+  /** A narrow window (a phone): the tree lies over the page while it is
+   * needed, and goes once something was opened. */
+  let narrow = false;
+  let treeOver = false;
+  const treeVisible = (): boolean => (narrow ? treeOver : treeShown);
   let savedQueries: SavedQuery[] = loadSavedQueries();
   let savedOpen = true;
 
@@ -191,7 +196,7 @@ export function mountDb(ctx: AppContext): AppInstance {
   const tabRow = h("div", { class: "rdb-tab-row" }, tabBar, addTabBtn, splitTabBtn);
   const body = h("div", { class: "rdb-body" });
   const main = h("section", { class: "rdb-main" }, tabRow, body);
-  const railExplorer = h("button", { class: "rdb-rail-btn is-on", type: "button", title: "Explorer (Ctrl+B)", ariaLabel: "Toggle Explorer", onClick: () => showTree(!treeShown) }, iconEl("layers", 17));
+  const railExplorer = h("button", { class: "rdb-rail-btn is-on", type: "button", title: "Explorer (Ctrl+B)", ariaLabel: "Toggle Explorer", onClick: () => showTree(!treeVisible()) }, iconEl("layers", 17));
   const railSql = h("button", { class: "rdb-rail-btn", type: "button", title: "New SQL editor (Ctrl+])", ariaLabel: "New SQL editor", onClick: () => newEditor() }, iconEl("terminal", 17));
   const railBuilder = h("button", { class: "rdb-rail-btn", type: "button", title: "Visual Query Builder", ariaLabel: "Visual Query Builder", onClick: () => newQueryBuilder() }, iconEl("filter", 17));
   const railSearch = h(
@@ -237,6 +242,25 @@ export function mountDb(ctx: AppContext): AppInstance {
   const statusBar = h("footer", { class: "rdb-statusbar", ariaLabel: "Workbench status" }, statusContext, statusSplit, h("span", { class: "rdb-grow" }), versionTag);
   railExplorer.setAttribute("aria-pressed", "true");
   ctx.root.append(bar, frame, statusBar);
+  const width = new ResizeObserver(() => {
+    const now = ctx.root.clientWidth > 0 && ctx.root.clientWidth <= 640;
+    if (now === narrow) return;
+    narrow = now;
+    ctx.root.classList.toggle("is-narrow", now);
+    treeOver = false;
+    showTree(treeVisible());
+  });
+  width.observe(ctx.root);
+  // The second click of a double-click on a table's name lands on the page
+  // that the first one opened: it marks nothing there.
+  let opened = 0;
+  ctx.root.addEventListener("mousedown", (event) => {
+    if (event.detail > 1 && performance.now() - opened < 600) event.preventDefault();
+  });
+  // A tap beside the tree, or something opened from it, puts it away.
+  main.addEventListener("pointerdown", () => {
+    if (narrow && treeOver) showTree(false);
+  });
 
   function updateStatusBar(): void {
     const t = tabs.find((x) => x.key === active);
@@ -448,7 +472,7 @@ export function mountDb(ctx: AppContext): AppInstance {
       openJump();
     } else if (mod && (event.key === "b" || event.key === "B") && !(event.target instanceof HTMLTextAreaElement)) {
       event.preventDefault();
-      showTree(!treeShown);
+      showTree(!treeVisible());
     } else if (mod && event.key === "\\") {
       event.preventDefault();
       toggleSplit();
@@ -848,7 +872,8 @@ export function mountDb(ctx: AppContext): AppInstance {
   }
 
   function showTree(on: boolean): void {
-    treeShown = on;
+    if (narrow) treeOver = on;
+    else treeShown = on;
     frame.classList.toggle("tree-shown", on);
     railExplorer.classList.toggle("is-on", on);
     railExplorer.setAttribute("aria-pressed", String(on));
@@ -857,7 +882,7 @@ export function mountDb(ctx: AppContext): AppInstance {
   }
 
   function renderTree(): void {
-    if (disposed || !treeShown) return;
+    if (disposed || !treeVisible()) return;
     const p = current;
     const place = here();
     const rows: HTMLElement[] = [];
@@ -1295,7 +1320,7 @@ export function mountDb(ctx: AppContext): AppInstance {
       "separator",
       { label: "Backups", icon: "backup", onClick: () => openTab({ place: p, kind: "backups" }) },
       { label: "SQL history", icon: "clock", onClick: () => openTab({ place: p, kind: "history" }) },
-      { label: treeShown ? "Hide the tree" : "Show the tree", icon: "layers", onClick: () => showTree(!treeShown) },
+      { label: treeVisible() ? "Hide the tree" : "Show the tree", icon: "layers", onClick: () => showTree(!treeVisible()) },
       "separator",
       { label: "Refresh", icon: "refresh", onClick: () => resync(p) },
     ], { anchor: moreButton });
@@ -1980,6 +2005,8 @@ export function mountDb(ctx: AppContext): AppInstance {
 
   /** Show tab `key`, or with "" the active one again (the part's home when none). */
   function activate(key: string): void {
+    opened = performance.now();
+    if (narrow && treeOver) showTree(false);
     if (key && split) {
       if (key === split.secondary) {
         split.focus = "secondary";
@@ -2349,13 +2376,15 @@ export function mountDb(ctx: AppContext): AppInstance {
         return;
       }
       const showSchema = new Set(items.map((t) => t.schema)).size > 1;
+      // SQLite keeps no size per table.
+      const sized = items.some((t) => t.sizeBytes);
       listBody.replaceChildren(h("table", { class: "rdb-list" },
-        h("thead", {}, h("tr", {}, h("th", {}, "Table"), h("th", { class: "num" }, "Rows"), h("th", { class: "num" }, "Size"))),
+        h("thead", {}, h("tr", {}, h("th", {}, "Table"), h("th", { class: "num" }, "Rows"), sized ? h("th", { class: "num" }, "Size") : null)),
         h("tbody", {}, ...shown.map((t) => {
           const tr = h("tr", { tabIndex: 0, onClick: () => openTable(p, c.id, db, t) },
             h("td", {}, h("span", { class: "rdb-list-name" }, iconEl(t.kind === "view" ? "eye" : "grid"), showSchema ? h("span", { class: "rdb-muted" }, `${t.schema}.`) : "", t.name, t.kind === "view" ? h("span", { class: "rdb-tag" }, "view") : "")),
             h("td", { class: "num" }, t.rowCount !== null ? formatCount(t.rowCount) : ""),
-            h("td", { class: "num" }, t.sizeBytes ? formatBytes(t.sizeBytes) : ""),
+            sized ? h("td", { class: "num" }, t.sizeBytes ? formatBytes(t.sizeBytes) : "") : null,
           );
           tr.addEventListener("keydown", (e) => {
             if (e.key === "Enter") openTable(p, c.id, db, t);
@@ -2796,6 +2825,7 @@ export function mountDb(ctx: AppContext): AppInstance {
   return {
     destroy: () => {
       disposed = true;
+      width.disconnect();
       for (const t of tabs) t.destroy?.();
       mineEvents?.close();
       offChanged();

@@ -517,6 +517,8 @@ input.rdb-search { width: 220px; }
   font-size: var(--font-size-sm);
   white-space: pre-wrap;
 }
+.rdb-error-box > pre { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.rdb-error-box > .btn { margin-top: 8px; font-family: var(--font-sans); }
 .rdb-plan {
   margin: 0;
   padding: 10px 12px;
@@ -1625,3 +1627,25 @@ input.rdb-search { width: 220px; }
   .rdb-data-split { flex-direction: column; }
   .rdb-val-panel { flex: 0 0 200px; }
 }
+
+/* --- A phone, or a window as narrow: the tree lies over the page while it
+   is needed, and the search has a row of its own (index.ts sets the class). */
+.rdb.is-narrow .rdb-bar { grid-template-columns: minmax(0, 1fr) auto; row-gap: 6px; height: auto; padding: 6px 8px; }
+.rdb.is-narrow .rdb-jump { grid-row: 2; grid-column: 1 / -1; }
+.rdb.is-narrow .rdb-jump-key { display: none; }
+.rdb.is-narrow .rdb-jump-input { padding-right: 10px; }
+.rdb.is-narrow .rdb-place { padding: 4px 8px; }
+.rdb.is-narrow .rdb-frame { position: relative; }
+.rdb.is-narrow .rdb-rail { flex-basis: 40px; }
+.rdb.is-narrow .rdb-side {
+  position: absolute;
+  z-index: 20;
+  top: 0;
+  bottom: 0;
+  left: 40px;
+  width: min(300px, calc(100% - 48px)) !important;
+  border-right: 1px solid var(--border);
+  box-shadow: var(--shadow-popover);
+}
+.rdb.is-narrow .rdb-splitter { display: none; }
+.rdb.is-narrow .rdb-home { padding: 18px 14px; }

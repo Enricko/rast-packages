@@ -364,3 +364,51 @@ export function changesData(statement: string, dialect: Dialect): boolean {
   // WITH … INSERT / UPDATE / DELETE writes too.
   return first === "WITH" && /\b(INSERT|UPDATE|DELETE|MERGE)\b/i.test(text.replace(/'(?:[^']|'')*'/g, "''"));
 }
+
+/** Where a mistake is in the text that ran, as far as the database says. */
+export interface ErrorSpot {
+  /** What was said, without the place. */
+  message: string;
+  at: number;
+  length: number;
+}
+
+/**
+ * PostgreSQL names the character ("Line 3, column 8" under its message),
+ * MySQL the line and the text from the mistake on, SQLite the word.
+ */
+export function errorSpot(message: string, sql: string): ErrorSpot | null {
+  const lineStart = (line: number): number => {
+    let at = 0;
+    for (let i = 1; i < line; i++) {
+      const next = sql.indexOf("\n", at);
+      if (next < 0) return -1;
+      at = next + 1;
+    }
+    return at;
+  };
+  const wordAt = (at: number): number => /^(?:[\w$]+|"[^"]*"|`[^`]*`|\S)/.exec(sql.slice(at))?.[0].length ?? 0;
+  const place = /\n?Line (\d+), column (\d+)$/.exec(message);
+  if (place) {
+    const start = lineStart(Number(place[1]));
+    if (start < 0) return null;
+    // Columns are characters; an emoji is two of the text's units.
+    const at = start + [...sql.slice(start)].slice(0, Number(place[2]) - 1).join("").length;
+    return { message: message.slice(0, place.index), at: Math.min(at, sql.length), length: wordAt(at) };
+  }
+  const mysql = /near '([\s\S]*?)' at line (\d+)/.exec(message);
+  if (mysql) {
+    const start = lineStart(Number(mysql[2]));
+    if (start < 0) return null;
+    const found = mysql[1] ? sql.indexOf(mysql[1], start) : -1;
+    const at = found >= 0 ? found : start;
+    return { message, at, length: wordAt(at) };
+  }
+  const word = /^near "([\s\S]+?)": syntax error/.exec(message)?.[1] ?? /^no such (?:column|table|function): (?:\w+\.)?([\w$]+)/.exec(message)?.[1];
+  if (word) {
+    const plain = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const found = new RegExp(`(?<![\\w$])${plain}(?![\\w$])`, "i").exec(sql);
+    if (found) return { message, at: found.index, length: word.length };
+  }
+  return null;
+}
