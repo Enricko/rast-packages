@@ -20,6 +20,8 @@ It looks and works like the emulator in Android Studio:
   down, rotate left and right, take a screenshot, zoom in, zoom out and fit,
   back, home and overview, install an `.apk`, and the extended controls.
   Screenshots go to `~/Pictures/Android Emulator` in the person's files.
+- **An `.apk` dropped on the phone** is installed: from File Station, or from
+  the computer (it goes to `~/Android/Apps` first).
 - **Extended controls** (the `⋯` button, or Ctrl+Shift+A):
   - *Location*: a latitude and longitude, a few known places, or this
     computer's own location (`geo fix`).

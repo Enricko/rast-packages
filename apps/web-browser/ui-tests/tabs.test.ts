@@ -47,6 +47,34 @@ describe("the window's tabs", () => {
     assert.deepEqual(news(), ["web back w1.2"]);
   });
 
+  it("come back at their place after they were closed", async () => {
+    const { tabs, news, state, view } = start();
+    tabs.restore({ tabs: [["https://a.example/", "A"], ["https://b.example/", "B"], ["https://c.example/", "C"]], active: 1 });
+    news();
+    tabs.close(tabs.list[1]!.id);
+    tabs.close(tabs.list[0]!.id);
+    assert.deepEqual(tabs.closed.map(({ title }) => title), ["b.example", "A"], "the one in front was loading");
+    tabs.reopen();
+    assert.equal(view().url, "https://a.example/");
+    tabs.reopen();
+    assert.deepEqual(tabs.list.map((tab) => tabs.view(tab).url), ["https://a.example/", "https://b.example/", "https://c.example/"]);
+    assert.equal(view().url, "https://b.example/");
+    tabs.reopen();
+    assert.equal(tabs.list.length, 3, "nothing is left to open again");
+    // The last tab of a window: the empty one that took its place goes.
+    for (const tab of [...tabs.list]) tabs.close(tab.id);
+    assert.equal(tabs.list.length, 1);
+    tabs.reopen();
+    assert.equal(tabs.list.length, 1);
+    assert.equal(view().url, "https://c.example/");
+    // An empty tab, and a window that a website closed itself, are not kept.
+    tabs.closed = [];
+    tabs.open(null);
+    tabs.close(tabs.active);
+    assert.equal(tabs.closed.length, 0);
+    void state;
+  });
+
   it("take links from elsewhere in RAST", () => {
     const { tabs, news, view, people } = start();
     tabs.restore(undefined);

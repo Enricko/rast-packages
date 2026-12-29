@@ -194,6 +194,58 @@
   pointer-events: none;
 }
 
+/* What goes on beside the phone: an app that is installed. */
+.phone-busy {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  max-width: calc(100% - 24px);
+  padding: 7px 13px;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 78%);
+  color: #fff;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.phone-busy > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.phone-busy > .phone-spinner {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  border-color: rgb(255 255 255 / 75%);
+  border-right-color: transparent;
+}
+
+.phone-drop {
+  position: absolute;
+  inset: 6px;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--accent, #2563eb);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--surface, #fff) 82%, transparent);
+  color: var(--text, #111);
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.phone-busy[hidden],
+.phone-drop[hidden] {
+  display: none;
+}
+
 /* --------------------------------------------------------- the toolbar */
 
 /* The emulator's side toolbar, as in Android Studio. */

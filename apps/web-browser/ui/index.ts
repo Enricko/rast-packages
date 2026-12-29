@@ -7,7 +7,7 @@ import type { AppContext, AppInstance } from "../../core/app";
 import { clear, h } from "../../core/dom";
 import { iconEl } from "../../core/icons";
 import { getRealtime } from "../../core/realtime";
-import { confirmDialog, contextMenu, copyText, modal, promptDialog } from "../../core/ui";
+import { confirmDialog, contextMenu, copyText, modal, promptDialog, type ContextMenuItem } from "../../core/ui";
 import { destination, SEARCHES, shown, type Search } from "./address";
 import * as api from "./api";
 import { placeOf, type FromPage, type Place } from "./messages";
@@ -15,6 +15,7 @@ import { PlacePage } from "./place";
 import { Relay } from "./relay";
 import { chooseAddresses, lookAtAddresses } from "./setup";
 import { startPage } from "./start";
+import { suggest, Visits, type Suggestion } from "./suggest";
 import { isWeb, Tabs, type Tab, type TabView } from "./tabs";
 
 /** Programs on localhost are looked for this often while the start page shows. */
@@ -56,6 +57,15 @@ class Presence {
   }
 }
 
+/** Where this device keeps the pages visited; none in a closed-off page. */
+function deviceStore(): Storage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
 /** Open a page in the person's own browser, which RAST is open in. The mark keeps the desktop from sending the link here. */
 function openOutside(url: string): void {
   const link = h("a", { href: url, target: "_blank", rel: "noopener noreferrer", dataset: { browser: "own" } });
@@ -79,6 +89,9 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   const pages: Partial<Record<Place, PlacePage>> = {};
   const states: Partial<Record<Place, PlaceState>> = {};
   const relays: Partial<Record<Place, Relay>> = {};
+  const visits = new Visits(`rast.webbrowser.visits.${ctx.store.get().user?.id ?? 0}`, deviceStore());
+  /** The page each tab was noted at, so that it counts once. */
+  const noted = new Map<string, string>();
 
   // ------------------------------------------------------------- layout
   const iconButton = (icon: string, label: string, onClick: (event: MouseEvent) => void): HTMLButtonElement =>
@@ -105,10 +118,14 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     autocomplete: "off",
     placeholder: "Search or type an address",
     ariaLabel: "Address",
+    role: "combobox",
   });
+  address.setAttribute("aria-autocomplete", "list");
+  address.setAttribute("aria-expanded", "false");
+  const offers = h("div", { class: "rwb-offers", role: "listbox", ariaLabel: "Suggestions", hidden: true });
   const star = iconButton("star", "Add to favorites", withFront((tab) => void toggleFavorite(tabs.view(tab))));
   star.classList.add("rwb-star");
-  const bar = h("form", { class: "rwb-bar", role: "search" }, kind, address, star);
+  const bar = h("form", { class: "rwb-bar", role: "search" }, kind, address, star, offers);
   const local = h(
     "button",
     { class: "rwb-local", type: "button", title: "Programs on this server's localhost", onClick: () => void showLocal() },
@@ -190,6 +207,85 @@ export function mountBrowser(ctx: AppContext): AppInstance {
       });
     },
   });
+
+  // --------------------------------------------------------- suggestions
+  let offered: Suggestion[] = [];
+  /** The one the arrow keys are at; -1: what is typed. */
+  let picked = -1;
+  let typed = "";
+
+  const OFFER_ICON: Record<Suggestion["kind"], string> = { tab: "layers", favorite: "star", local: "terminal", visited: "clock" };
+
+  const pick = (at: number): void => {
+    picked = at;
+    [...offers.children].forEach((row, index) => {
+      row.classList.toggle("on", index === at);
+      row.setAttribute("aria-selected", String(index === at));
+    });
+    address.value = at < 0 ? typed : shown(offered[at]!.url);
+    const row = offers.children[at];
+    if (row) address.setAttribute("aria-activedescendant", row.id);
+    else address.removeAttribute("aria-activedescendant");
+  };
+
+  const offer = (next: Suggestion[]): void => {
+    offered = next;
+    picked = -1;
+    offers.hidden = next.length === 0;
+    address.setAttribute("aria-expanded", String(next.length > 0));
+    address.removeAttribute("aria-activedescendant");
+    offers.replaceChildren(
+      ...next.map((one, index) =>
+        h(
+          "div",
+          {
+            class: "rwb-offer",
+            role: "option",
+            id: `${ctx.window.id}-offer-${index}`,
+            ariaSelected: false,
+            // The address bar keeps the keyboard until the choice is made.
+            onPointerDown: (event) => event.preventDefault(),
+            onClick: () => choose(one),
+          },
+          iconEl(OFFER_ICON[one.kind], 14),
+          h("span", { class: "rwb-offer-title" }, one.title || shown(one.url)),
+          h("span", { class: "rwb-offer-url" }, one.kind === "tab" ? "Switch to this tab" : shown(one.url)),
+        ),
+      ),
+    );
+  };
+
+  const choose = (one: Suggestion): void => {
+    offer([]);
+    if (one.tab && tabs.list.some((tab) => tab.id === one.tab)) {
+      typing = false;
+      address.blur();
+      tabs.choose(one.tab);
+    } else lead(one.url);
+  };
+
+  const lookUp = (): void => {
+    typed = address.value;
+    const open = tabs.list
+      .filter((tab) => tab.id !== tabs.active)
+      .map((tab) => tabs.view(tab))
+      .filter(({ url }) => url)
+      .map(({ id, title, url }): Suggestion => ({ kind: "tab", title, url, tab: id }));
+    offer(suggest(typed, { tabs: open, favorites: settings.favorites, ports: admin ? (ports ?? []) : [], visits: visits.list }, Date.now()));
+  };
+
+  /** Pages that opened in a tab are offered another time. */
+  const noteVisits = (): void => {
+    for (const tab of tabs.list) {
+      const { id, url, title, loading } = tabs.view(tab);
+      if (!url || loading || tab.asleep || !isWeb(url)) continue;
+      const now = `${url} ${title}`;
+      const before = noted.get(id);
+      if (before === now) continue;
+      noted.set(id, now);
+      visits.note(url, title, Date.now(), !before?.startsWith(`${url} `));
+    }
+  };
 
   /** Lead the tab in front to an address the person chose. */
   const lead = (url: string): void => {
@@ -402,6 +498,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     drawTabs();
     drawBar(one);
     drawCover(one);
+    noteVisits();
     for (const place of ["web", "local"] as const) {
       const here = one.place === place && states[place] === "ready";
       pages[place]?.element.classList.toggle("shown", here);
@@ -431,16 +528,34 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   });
   address.addEventListener("blur", () => {
     typing = false;
+    offer([]);
     draw();
   });
+  address.addEventListener("input", lookUp);
   address.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape") return;
-    event.stopPropagation();
-    address.blur();
+    if ((event.key === "ArrowDown" || event.key === "ArrowUp") && offered.length > 0) {
+      // Past the last one is what was typed.
+      const places = offered.length + 1;
+      pick(((picked + 1 + (event.key === "ArrowDown" ? 1 : -1) + places) % places) - 1);
+      event.preventDefault();
+    } else if (event.key === "Delete" && event.shiftKey && offered[picked]?.kind === "visited") {
+      visits.forget(offered[picked]!.url);
+      address.value = typed;
+      lookUp();
+      event.preventDefault();
+    } else if (event.key === "Escape") {
+      event.stopPropagation();
+      if (offered.length > 0) {
+        address.value = typed;
+        offer([]);
+      } else address.blur();
+    }
   });
   bar.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (address.value.trim()) lead(destination(address.value, settings.search));
+    const one = offered[picked];
+    if (one) choose(one);
+    else if (address.value.trim()) lead(destination(address.value, settings.search));
   });
   root.addEventListener(
     "keydown",
@@ -449,6 +564,8 @@ export function mountBrowser(ctx: AppContext): AppInstance {
       const key = event.key.toLowerCase();
       if (main && !event.altKey && !event.shiftKey && (key === "l" || key === "t" || key === "w")) {
         act(key === "l" ? "address" : key === "t" ? "new" : "close");
+      } else if (main && !event.altKey && event.shiftKey && key === "t") {
+        reopen();
       } else if (main && !event.altKey && key === "r") {
         if (tabs.front) tabs.reload(tabs.front);
       } else if (event.ctrlKey && key === "tab") {
@@ -459,6 +576,12 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     },
     true,
   );
+
+  const reopen = (): void => tabs.reopen();
+  const reopenItem = (): ContextMenuItem => {
+    const last = tabs.closed.at(-1);
+    return { label: "Reopen closed tab", icon: "restore", disabled: !last, hint: last ? (last.title || shown(last.url)).slice(0, 60) : undefined, onClick: reopen };
+  };
 
   const keep = async (next: api.Settings): Promise<void> => {
     const before = settings;
@@ -492,6 +615,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
     const { url } = tabs.view(tab);
     contextMenu(event.clientX, event.clientY, [
       { label: "New tab", icon: "plus", onClick: newTab },
+      reopenItem(),
       { label: "Reload", icon: "refresh", disabled: !url, onClick: () => tabs.reload(tab) },
       { label: "Duplicate", icon: "copy", disabled: !url, onClick: () => tabs.open(url, tab) },
       { label: OUTSIDE, icon: "external", disabled: !goesOutside(url), onClick: () => openOutside(url) },
@@ -528,6 +652,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
       0,
       [
         { label: "New tab", icon: "plus", onClick: newTab },
+        reopenItem(),
         { label: "Full screen", icon: "fullscreen", disabled: !url, onClick: () => void view.requestFullscreen?.() },
         {
           label: "Copy address",
@@ -562,7 +687,7 @@ export function mountBrowser(ctx: AppContext): AppInstance {
         line("Search with", "For words typed in the address bar", search),
         line(
           "Browsing data",
-          "Sign-ins, cookies and files that websites keep in this browser",
+          "Sign-ins, cookies and files that websites keep in this browser, and the pages you visited",
           h("button", { class: "btn btn-danger", type: "button", onClick: () => void forget() }, "Forget"),
         ),
         admin
@@ -585,12 +710,14 @@ export function mountBrowser(ctx: AppContext): AppInstance {
   const forget = async (): Promise<void> => {
     const sure = await confirmDialog({
       title: "Forget browsing data?",
-      message: "Websites sign you out in this browser, and open tabs load again. Favorites stay.",
+      message: "Websites sign you out in this browser, and open tabs load again. The pages you visited are no longer suggested. Favorites stay.",
       confirmLabel: "Forget",
       danger: true,
       within: ctx.root,
     });
     if (!sure) return;
+    visits.forget();
+    tabs.closed = [];
     for (const place of admin ? (["web", "local"] as const) : (["web"] as const)) page(place)?.tell({ do: "forget" });
   };
 

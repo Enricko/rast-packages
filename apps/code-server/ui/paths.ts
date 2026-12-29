@@ -120,3 +120,12 @@ export function askText(home: string, about: AskAbout, shared: readonly string[]
   const lines = chosen.from === chosen.to ? `line ${chosen.from}` : `lines ${chosen.from}–${chosen.to}`;
   return `About ${first ? `${lines} of ${what}` : what}:\n${fence}${tag}\n${text.replace(/\n+$/, "")}\n${fence}\n\n`;
 }
+
+/** How soon after one new start the window waits for the person before it
+ * starts VS Code again. */
+export const AGAIN_AFTER_MS = 20_000;
+
+/** The frame shows RAST's own page: VS Code ended behind it. */
+export function isGone(title: string | null | undefined): boolean {
+  return /^VS Code (is not running|did not answer)$/.test(title ?? "");
+}

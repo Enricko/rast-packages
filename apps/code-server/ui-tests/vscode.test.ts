@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { readAsk, readPick } from "../src/apps/vscode/bridge";
-import { askText, editorUrl, folderOf, lineOf, placeOf, rastPath, targetOf, workspacePath, workspaceUrl } from "../src/apps/vscode/paths";
+import { askText, editorUrl, folderOf, isGone, lineOf, placeOf, rastPath, targetOf, workspacePath, workspaceUrl } from "../src/apps/vscode/paths";
 import { decide, fit, MARKER, readMarker, writeMarker, type BrowserState, type Saved } from "../src/apps/vscode/state";
 
 test("the folder to open comes from the window's params", () => {
@@ -158,4 +158,11 @@ test("the browser remembers whose VS Code state it holds", () => {
   assert.equal(readMarker(storage), null);
   items.set(MARKER, JSON.stringify({ account: "3" }));
   assert.equal(readMarker(storage), null);
+});
+
+test("RAST's page in place of VS Code is known", () => {
+  assert.equal(isGone("VS Code is not running"), true);
+  assert.equal(isGone("VS Code did not answer"), true);
+  assert.equal(isGone("is not running.md - admin - VS Code"), false);
+  assert.equal(isGone(null), false);
 });

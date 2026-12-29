@@ -12,6 +12,7 @@
 import type { AppContext, AppInstance } from "../../core/app";
 import { h } from "../../core/dom";
 import { confirmDialog, errorMessage, pickFiles } from "../../core/ui";
+import { isApk, mayBringApps, pathsOf, putApk, RAST_FILES } from "./apks";
 import { createCommands } from "./commands";
 import { createControls } from "./controls";
 import { toolIcon } from "./icons";
@@ -59,6 +60,8 @@ export function mountPhone(ctx: AppContext): AppInstance {
   const note = h("div", { class: "phone-note", hidden: true });
   const device = h("div", { class: "phone-device" }, h("div", { class: "phone-camera", ariaHidden: true }), canvas, note);
   const badge = h("div", { class: "phone-zoom-badge", hidden: true, ariaLive: "polite" });
+  const busy = h("div", { class: "phone-busy", hidden: true, role: "status" });
+  const drop = h("div", { class: "phone-drop", hidden: true }, "Drop an .apk to install it");
   const view = h("div", { class: "phone-view" }, device);
 
   // ---------------------------------------------------------- the toolbar
@@ -112,7 +115,7 @@ export function mountPhone(ctx: AppContext): AppInstance {
     closed: () => canvas.focus({ preventScroll: true }),
     mac: MAC,
   });
-  const stage = h("div", { class: "phone-stage", hidden: true }, h("div", { class: "phone-port" }, view, badge), toolbar);
+  const stage = h("div", { class: "phone-stage", hidden: true }, h("div", { class: "phone-port" }, view, badge, busy, drop), toolbar);
   const page = h("div", { class: "phone-page" });
   ctx.root.append(stage, controls.el, page);
 
@@ -360,19 +363,94 @@ export function mountPhone(ctx: AppContext): AppInstance {
     }
   }
 
+  /** What goes on, until the last of it is done. */
+  const works: string[] = [];
+  function work(text: string): { say(next: string): void; end(): void } {
+    let mine = text;
+    const draw = (): void => {
+      busy.hidden = works.length === 0;
+      busy.replaceChildren(h("div", { class: "phone-spinner" }), h("span", {}, works.at(-1) ?? ""));
+    };
+    works.push(mine);
+    draw();
+    return {
+      say(next) {
+        works[works.indexOf(mine)] = next;
+        mine = next;
+        draw();
+      },
+      end() {
+        works.splice(works.indexOf(mine), 1);
+        draw();
+      },
+    };
+  }
+
   async function install(path: string): Promise<void> {
-    ctx.toast.info("Installing the app…");
+    const going = work(`Installing ${path.split("/").pop()}…`);
     try {
       const name = await (link as PhoneLink).ask<string>("install", { path });
       ctx.toast.success(`${name} is installed. Find it among the phone's apps.`);
     } catch (error) {
       failed(error);
+    } finally {
+      going.end();
     }
   }
 
+  /** The computer's file, by way of the person's files. */
+  async function bring(file: File): Promise<void> {
+    const going = work(`Uploading ${file.name}…`);
+    let path: string;
+    try {
+      path = await putApk(ctx.api, file, (part) => going.say(`Uploading ${file.name}… ${Math.round(part * 100)}%`));
+    } catch (error) {
+      return failed(error);
+    } finally {
+      going.end();
+    }
+    if (!disposed) await install(path);
+  }
+
+  let over = 0;
+  const landing = (event: DragEvent): boolean => state.state === "ready" && mayBringApps(event.dataTransfer?.types ?? []);
+  stage.addEventListener("dragenter", (event) => {
+    if (!landing(event)) return;
+    event.preventDefault();
+    over += 1;
+    drop.hidden = false;
+  });
+  stage.addEventListener("dragover", (event) => {
+    if (!landing(event)) return;
+    event.preventDefault();
+    event.dataTransfer!.dropEffect = "copy";
+  });
+  stage.addEventListener("dragleave", () => {
+    over = Math.max(0, over - 1);
+    if (over === 0) drop.hidden = true;
+  });
+  stage.addEventListener("drop", (event) => {
+    over = 0;
+    drop.hidden = true;
+    if (!landing(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const paths = pathsOf(event.dataTransfer!.getData(RAST_FILES)).filter(isApk);
+    // Files dragged inside RAST may come as files of the computer, too.
+    const files = paths.length ? [] : [...event.dataTransfer!.files].filter((file) => isApk(file.name));
+    if (paths.length + files.length === 0) {
+      ctx.toast.info("Drop an .apk file to install it on the phone.");
+      return;
+    }
+    void (async () => {
+      for (const path of paths) await install(path);
+      for (const file of files) await bring(file);
+    })();
+  });
+
   async function choose(): Promise<void> {
-    const [file] = await pickFiles(ctx, { accept: ".apk", title: "Choose an app to install" });
-    if (file && !disposed) await install(file.path);
+    const chosen = await pickFiles(ctx, { accept: ".apk", title: "Choose apps to install", multiple: true });
+    for (const file of chosen) if (!disposed) await install(file.path);
   }
 
   // ------------------------------------------------------- touches and keys
