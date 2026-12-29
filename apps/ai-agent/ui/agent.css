@@ -1168,6 +1168,40 @@
   font-size: var(--font-size-sm);
 }
 
+.ai-error > svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.ai-error-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ai-error-detail {
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
+/* A reply that failed or was stopped goes on; only the latest one does. */
+.ai-go-on {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ai-stopped .ai-go-on {
+  margin-top: 2px;
+}
+
+.ai-msg:has(~ .ai-msg) .ai-go-on {
+  display: none;
+}
+
 /* A reply waiting to try again: the try, its countdown, what failed. */
 .ai-retry {
   display: flex;

@@ -563,6 +563,36 @@ fn error_text(error: &Value) -> String {
     }
 }
 
+/// Words out of what was said: a gateway passes on the answer of the
+/// provider behind it inside its message (`[429]: {"error":{"message":…}}`),
+/// a proxy sends a whole page.
+fn plain(said: &str) -> String {
+    let said = said.trim();
+    if said.starts_with('<') {
+        let lower = said.to_ascii_lowercase();
+        return lower
+            .find("<title>")
+            .and_then(|at| {
+                let from = at + "<title>".len();
+                let to = from + lower[from..].find("</title>")?;
+                said.get(from..to)
+            })
+            .map(|title| title.trim().to_string())
+            .unwrap_or_default();
+    }
+    said.find('{')
+        .and_then(|at| serde_json::from_str::<Value>(&said[at..]).ok())
+        .and_then(|inner| {
+            inner
+                .pointer("/error/message")
+                .or_else(|| inner.get("message"))
+                .or_else(|| inner.get("error"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| said.to_string())
+}
+
 /// What a provider said when it refused (status and its message).
 pub fn refusal(status: u16, body: &str) -> String {
     let said = serde_json::from_str::<Value>(body)
@@ -572,8 +602,12 @@ pub fn refusal(status: u16, body: &str) -> String {
                 .map(error_text)
                 .or_else(|| v.get("message").and_then(Value::as_str).map(str::to_string))
         })
-        .unwrap_or_else(|| body.trim().chars().take(300).collect());
+        .unwrap_or_else(|| body.to_string());
+    let said: String = plain(&said).chars().take(600).collect();
+    let limited = (500..=599).contains(&status)
+        && limits::limit(status, &Vec::new(), body, now_ms()).is_some();
     let what = match status {
+        _ if limited => "the provider's limit is used up",
         401 | 403 => "the provider refused the API key",
         404 => "the provider does not know this model or address",
         429 => "the provider's rate limit or credit is used up",

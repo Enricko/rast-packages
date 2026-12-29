@@ -79,6 +79,7 @@ pub fn routes() -> Router<Agent> {
         .route("/api/ai/live/{id}/{app}", get(live_stream))
         .route("/api/ai/live/{id}/{app}/input", post(live_input))
         .route("/api/ai/conversations/{id}/retry", post(retry_now))
+        .route("/api/ai/conversations/{id}/continue", post(continue_reply))
         .route(
             "/api/ai/conversations/{id}/artifacts/{call_id}",
             get(get_artifact),
@@ -3001,6 +3002,80 @@ async fn retry_now(
     let conversation = owned(&state, &user, &id, true).await?;
     Ok(Json(
         json!({ "retrying": state.ai.retry_now(&conversation.id) }),
+    ))
+}
+
+/// POST /api/ai/conversations/{id}/continue — the chat's last reply, which
+/// failed or was stopped, goes on with the model the chat has now. What it
+/// did stays (see [`crate::run::finished_steps`]).
+async fn continue_reply(
+    State(state): State<Agent>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let _deciding = state.ai.decide.lock().await;
+    let mut conversation = owned(&state, &user, &id, true).await?;
+    if state.ai.running(&conversation.id) {
+        return Err(AppError::conflict("a reply is still being written"));
+    }
+    let mut message = last_message(&state, &conversation.id)
+        .await?
+        .filter(|m| m.role == "assistant" && matches!(m.status.as_str(), "error" | "stopped"))
+        .ok_or_else(|| AppError::conflict("the last reply is complete; send a message to go on"))?;
+    // In a group's chat a reply runs as the member who asked for it.
+    if ai::asker(&state.db, &conversation).await != user.id {
+        return Err(AppError::Forbidden(
+            "the member who asked for this reply goes on with it",
+        ));
+    }
+    let prepared = prepare(&state, &user, &conversation).await?;
+    let reservation = state
+        .ai
+        .reserve(&conversation.id)
+        .ok_or_else(|| AppError::conflict("a reply is still being written"))?;
+    let blocks =
+        crate::run::finished_steps(message.content.as_array().cloned().unwrap_or_default());
+    let now = now_ms();
+    message.content = Value::Array(blocks.clone());
+    message.provider_id = Some(prepared.resolved.provider.id.clone());
+    message.model = prepared.resolved.model.clone();
+    message.status = "streaming".into();
+    message.error.clear();
+    // The time it lay still is not time it worked.
+    message.created_at += now - message.finished_at.unwrap_or(now).min(now);
+    message.finished_at = None;
+    conversation.waiting = false;
+    conversation.updated_at = now;
+    let job = reply_job(
+        &state,
+        &user,
+        &conversation,
+        prepared,
+        message.id,
+        blocks,
+        Tally::of(&message),
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE ai_messages SET content = ?, provider_id = ?, model = ?, status = 'streaming',
+         error = '', created_at = ?, finished_at = NULL WHERE id = ?",
+    )
+    .bind(message.content.to_string())
+    .bind(&message.provider_id)
+    .bind(&message.model)
+    .bind(message.created_at)
+    .bind(message.id)
+    .execute(&state.db)
+    .await?;
+    publish_whole(&state, user.id, &message, true);
+    reservation.start(state.clone(), job);
+    state.host.publish_user_and_admin(
+        "ai.conversation",
+        user.id,
+        json!({ "conversation": conversation.json(Some(&user.username), true) }),
+    );
+    Ok(Json(
+        json!({ "message": message.json(), "conversation": conversation.json(None, true) }),
     ))
 }
 

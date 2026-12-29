@@ -582,6 +582,41 @@ fn refusals_and_model_lists_are_read() {
         refusal(401, r#"{"error":{"message":"Invalid API key"}}"#),
         "the provider refused the API key (HTTP 401): Invalid API key"
     );
+    // The words, out of an answer a gateway passed on …
+    assert_eq!(
+        refusal(
+            429,
+            r#"{"error":{"message":"[429]: {\"type\":\"error\",\"error\":{\"type\":\"FreeUsageLimitError\",\"message\":\"Free usage limit reached\"}}"}}"#
+        ),
+        "the provider's rate limit or credit is used up (HTTP 429): Free usage limit reached"
+    );
+    assert_eq!(
+        refusal(
+            503,
+            r#"{"error":{"message":"[codex/x] [429]: The usage limit has been reached (reset after 10m 30s)"}}"#
+        ),
+        "the provider's limit is used up (HTTP 503): [codex/x] [429]: The usage limit has been reached (reset after 10m 30s)"
+    );
+    // … or out of a proxy's page.
+    assert_eq!(
+        refusal(
+            502,
+            "<!DOCTYPE html><html><head><title>502: Bad gateway</title></head><body>…"
+        ),
+        "the provider had an error (HTTP 502): 502: Bad gateway"
+    );
+    assert_eq!(
+        refusal(502, "<html></html>"),
+        "the provider had an error (HTTP 502)"
+    );
+    assert_eq!(
+        refusal(502, "error code: 502"),
+        "the provider had an error (HTTP 502): error code: 502"
+    );
+    assert_eq!(
+        refusal(400, "{oops"),
+        "the provider refused the request (HTTP 400): {oops"
+    );
     assert_eq!(
         parse_models(r#"{"data":[{"id":"b"},{"id":"a"},{"id":"a"}]}"#).unwrap(),
         vec!["a", "b"]

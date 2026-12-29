@@ -76,6 +76,7 @@ import {
   formatElapsed,
   chatTotals,
   replyActivity,
+  replyError,
   retryLabel,
   groupByDay,
   maySkipAsking,
@@ -2297,6 +2298,55 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     }
   }
 
+  /** The last reply, which failed or was stopped, goes on with the model
+   * the chat has now. */
+  async function goOn(button: HTMLButtonElement): Promise<void> {
+    if (!current || current.readOnly) return;
+    const id = current.conversation.id;
+    const before = heardCount(current.messages[current.messages.length - 1]?.id ?? 0);
+    button.disabled = true;
+    markStarted(id);
+    try {
+      const body = await ctx.api.post<{ message: Message; conversation: Conversation }>(`/api/ai/conversations/${encodeURIComponent(id)}/continue`);
+      if (current?.conversation.id !== id) return;
+      // Its first words may have come before this answer.
+      if (heardCount(body.message.id) === before) {
+        upsertMessage(current.messages, body.message);
+        current.conversation = { ...current.conversation, ...body.conversation };
+        current.seq = 0;
+        upsertConversation(body.conversation);
+        refreshMessage(body.message);
+      }
+      // The one that answers from here on, above the reply.
+      const who = describe(choiceOf(current.conversation));
+      const line = bodies.get(body.message.id)?.el.parentElement?.querySelector(".ai-who");
+      if (who && line) line.replaceChildren(who.picture(22), h("span", { class: "ai-who-name" }, who.name));
+      followLatest();
+      updateComposer();
+    } catch (error) {
+      button.disabled = false;
+      ctx.toast.error(errorMessage(error));
+      if (error instanceof ApiError && error.isConflict) void openConversation(id, { quiet: true });
+    }
+  }
+
+  /** What a reply that failed or was stopped offers: to go on, also with
+   * another model. */
+  function goOnActions(message: Message, failed: boolean): HTMLElement | null {
+    if (!current || current.readOnly || askerOf(current) !== me) return null;
+    const chat = current.conversation;
+    const who = describe(choiceOf(chat));
+    // Another model than the one that wrote it: say which.
+    const name = who && failed && message.model && !chat.agentId && chat.model !== message.model ? ` with ${who.name}` : "";
+    const label = message.content.some((b) => b.type === "tool") ? "Continue" : "Try again";
+    return h(
+      "div",
+      { class: "ai-go-on" },
+      h("button", { class: failed ? "btn btn-sm btn-primary" : "btn btn-sm", type: "button", onClick: (ev) => void goOn(ev.currentTarget as HTMLButtonElement) }, iconSvg("refresh", 13), `${label}${name}`),
+      failed ? h("button", { class: "btn btn-sm", type: "button", onClick: () => modelMenu.openModel() }, "Choose another model") : null,
+    );
+  }
+
   /** The owner's answer to a tool request. */
   async function decide(call: ToolBlock, decision: "allow" | "deny" | "answer", always = false, answers?: Array<string | string[]>): Promise<void> {
     if (!current || current.readOnly) return;
@@ -2388,6 +2438,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
       );
       current.conversation = updated.conversation;
       upsertConversation(updated.conversation);
+      // A failed reply offers to go on with this one.
+      refreshCurrent();
     } catch (error) {
       ctx.toast.error(errorMessage(error));
       renderPicker();
@@ -3720,9 +3772,22 @@ function mountAgentApp(ctx: AppContext): AppInstance {
         ),
       );
     }
-    if (message.status === "error") {
-      const error = message.error || "The reply failed.";
-      parts.push(reuse(-2, error, () => h("div", { class: "ai-error", role: "alert" }, iconSvg("warning", 14), h("span", {}, error))));
+    if (message.status === "error" || message.status === "stopped") {
+      const failed = message.status === "error";
+      const error = failed ? replyError(message.error) : null;
+      const chat = current?.conversation;
+      parts.push(
+        reuse(-2, `end|${message.status}|${message.error ?? ""}|${chat ? choiceOf(chat) : ""}`, () => {
+          const actions = goOnActions(message, failed);
+          if (!error) return h("div", { class: "ai-stopped" }, actions);
+          return h(
+            "div",
+            { class: "ai-error", role: "alert" },
+            iconSvg("warning", 14),
+            h("div", { class: "ai-error-text" }, h("strong", {}, error.title), error.detail ? h("span", { class: "ai-error-detail" }, error.detail) : null, actions),
+          );
+        }),
+      );
     }
     if (!streaming && message.status !== "waiting") {
       const meta: string[] = [];

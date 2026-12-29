@@ -1239,6 +1239,18 @@ pub fn interrupted(blocks: &mut [Value], goes_on: bool, keeps_runs: bool) -> Int
     Interrupted::GoesOn { commands, waits }
 }
 
+/// What stays of a reply that failed or was stopped when it goes on: its
+/// steps up to the last tool call. The words of the step that was cut short
+/// go; the model writes them anew, as a try after a passing failure does.
+pub fn finished_steps(mut blocks: Vec<Value>) -> Vec<Value> {
+    let keep = blocks
+        .iter()
+        .rposition(super::is_tool_block)
+        .map_or(0, |at| at + 1);
+    blocks.truncate(keep);
+    blocks
+}
+
 /// Replies that were being written when RAST AI stopped (RAST restarting,
 /// an update, the server starting again) go on by themselves from where
 /// they were stored: a command that ran meanwhile gives its answer by its
@@ -1473,6 +1485,20 @@ mod tests {
 
     fn tool(name: &str, status: &str) -> Value {
         json!({"type": "tool", "id": "c", "name": name, "input": {}, "status": status})
+    }
+
+    #[test]
+    fn a_reply_goes_on_after_its_last_step() {
+        let words = |text: &str| json!({"type": "text", "text": text});
+        let kept = vec![words("Looking."), tool(tools::READ_FILE, "done")];
+        let mut cut = kept.clone();
+        cut.push(json!({"type": "reasoning", "text": "So"}));
+        cut.push(words("The file sa"));
+        assert_eq!(finished_steps(cut), kept);
+        assert_eq!(finished_steps(kept.clone()), kept);
+        // Nothing but words: written anew.
+        assert!(finished_steps(vec![words("Once upon")]).is_empty());
+        assert!(finished_steps(Vec::new()).is_empty());
     }
 
     #[test]
