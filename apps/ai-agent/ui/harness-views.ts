@@ -321,6 +321,7 @@ export function createTrajectoryView(cb: HarnessViewCallbacks): LiveHarnessView 
             {
               class: `ai-filter-pill${filter === p.id ? " is-active" : ""}`,
               type: "button",
+              ariaPressed: filter === p.id,
               onClick: () => {
                 filter = p.id;
                 renderNow();
