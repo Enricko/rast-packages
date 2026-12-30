@@ -548,7 +548,8 @@ fn decode_entities(text: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let Some(end) = rest[..rest.len().min(12)].find(';') else {
+        // By bytes: the twelfth may be in the middle of a letter.
+        let Some(end) = rest.bytes().take(12).position(|b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -600,6 +601,13 @@ pub const BODY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn letters_of_several_bytes_after_an_ampersand_are_kept() {
+        for text in ["Bed & Bà Nà lớp", "&éééééé", "&😀😀😀", "R&D and then’s"] {
+            assert_eq!(decode_entities(text), text);
+        }
+    }
 
     #[test]
     fn the_viewer_takes_images_videos_and_pdfs_only() {

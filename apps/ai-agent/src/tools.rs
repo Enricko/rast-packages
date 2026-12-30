@@ -2290,8 +2290,10 @@ impl WebUrl {
 }
 
 fn strip_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
-    (value.len() >= prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix))
-        .then(|| &value[prefix.len()..])
+    value
+        .get(..prefix.len())
+        .filter(|start| start.eq_ignore_ascii_case(prefix))
+        .map(|_| &value[prefix.len()..])
 }
 
 /// Addresses on the public internet (not this server, private networks,
@@ -2532,7 +2534,8 @@ fn decode_entities(text: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let Some(semi) = rest[..rest.len().min(12)].find(';') else {
+        // By bytes: the twelfth may be in the middle of a letter.
+        let Some(semi) = rest.bytes().take(12).position(|b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -2570,6 +2573,22 @@ fn decode_entities(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn letters_of_several_bytes_after_an_ampersand_are_kept() {
+        for text in [
+            "R&D and then’s",
+            "Bed & Bà Nà lớp",
+            "a & 日本語日本語",
+            "&éééééé",
+            "&😀😀😀",
+        ] {
+            assert_eq!(decode_entities(text), text);
+        }
+        assert_eq!(decode_entities("caf&#233; & l&amp;’"), "café & l&’");
+        assert_eq!(strip_prefix_ignore_case("httpé://x", "https"), None);
+        assert_eq!(strip_prefix_ignore_case("HTTPS://é", "https://"), Some("é"));
+    }
 
     #[test]
     fn allowing_commands_allows_background_commands_too() {

@@ -213,7 +213,7 @@ pub fn clean(raw: &str) -> Option<String> {
     let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
     let mut line = line.trim_start_matches(['#', '*', '-', '>', ' ']).trim();
     for label in ["title:", "chat title:", "judul:"] {
-        if line.len() >= label.len() && line[..label.len()].eq_ignore_ascii_case(label) {
+        if (line.get(..label.len())).is_some_and(|start| start.eq_ignore_ascii_case(label)) {
             line = line[label.len()..].trim();
         }
     }
@@ -265,6 +265,11 @@ mod tests {
         assert_eq!(
             clean("Title: **Backup  script for /srv**").as_deref(),
             Some("Backup script for /srv")
+        );
+        assert_eq!(
+            clean("Đường đi").as_deref(),
+            Some("Đường đi"),
+            "a letter of several bytes where a label could end"
         );
         assert_eq!(
             clean("# Memperbaiki konfigurasi nginx").as_deref(),

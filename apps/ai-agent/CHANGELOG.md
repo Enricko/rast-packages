@@ -17,6 +17,7 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 - **A subagent's live panel** (`ui/activity.ts`) works the same way, and a step's output or reasoning that you opened there stays open while the subagent goes on.
 
 ### Fixed
+- **A web page can no longer stop RAST AI** (`src/tools.rs`, `src/view.rs`, `src/naming.rs`): an `&` shortly before an accented letter, a curly quote or an emoji in a page that RAST AI read ended its whole program, and with it every running reply on the server. RAST AI started again and went on, only to stop at the same page.
 - **A closed window ends its side panel's tabs** (`ui/index.ts`): the tabs that were open, such as Agents or a subagent, went on counting seconds in the background until the page was loaded again.
 
 ## [1.24.0] - 2026-12-25
