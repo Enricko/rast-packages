@@ -295,12 +295,12 @@ function mountAgentApp(ctx: AppContext): AppInstance {
 
   const sideTabChats = h(
     "button",
-    { class: "ai-side-tab is-active", type: "button", title: "Chats", ariaLabel: "Chats", onClick: () => setSideMode("chats") },
+    { class: "ai-side-tab is-active", type: "button", role: "tab", ariaSelected: true, title: "Chats", ariaLabel: "Chats", onClick: () => setSideMode("chats") },
     iconSvg("compose", 13),
   );
   const sideTabArtifacts = h(
     "button",
-    { class: "ai-side-tab", type: "button", title: "Artifacts", ariaLabel: "Artifacts", onClick: () => setSideMode("artifacts") },
+    { class: "ai-side-tab", type: "button", role: "tab", ariaSelected: false, title: "Artifacts", ariaLabel: "Artifacts", onClick: () => setSideMode("artifacts") },
     iconSvg("layers", 13),
   );
   const sideTabs = h("div", { class: "ai-side-tabs", role: "tablist", ariaLabel: "Sidebar view" }, sideTabChats, sideTabArtifacts);
@@ -329,6 +329,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
           {
             class: `ai-filter-pill${chatFilter === f.id ? " is-active" : ""}`,
             type: "button",
+            ariaPressed: chatFilter === f.id,
             onClick: () => {
               chatFilter = f.id;
               renderChatFilters();
@@ -347,6 +348,8 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     sideMode = mode;
     sideTabChats.classList.toggle("is-active", mode === "chats");
     sideTabArtifacts.classList.toggle("is-active", mode === "artifacts");
+    sideTabChats.setAttribute("aria-selected", String(mode === "chats"));
+    sideTabArtifacts.setAttribute("aria-selected", String(mode === "artifacts"));
     search.placeholder = mode === "chats" ? "Search chats & history" : "Search artifacts";
     filterRow.classList.toggle("hidden", mode !== "chats");
     list.classList.toggle("hidden", mode !== "chats");
@@ -464,7 +467,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
   // Toggles the live side panel (Agent Team, Subagent Inspectors, Artifacts, Files).
   const panelButton = h(
     "button",
-    { class: "btn btn-ghost btn-sm ai-panel-show", type: "button", title: "Toggle live side panel", ariaLabel: "Toggle side panel" },
+    { class: "btn btn-ghost btn-sm ai-panel-show", type: "button", ariaPressed: false, title: "Toggle live side panel", ariaLabel: "Toggle side panel" },
     iconSvg("layers", 15),
     h("span", { class: "ai-panel-count hidden" }),
   );
@@ -1086,6 +1089,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     countEl.textContent = String(tabs);
     countEl.classList.toggle("hidden", tabs === 0);
     panelButton.classList.toggle("is-active", shown);
+    panelButton.setAttribute("aria-pressed", String(shown));
     panelButton.title = shown ? "Hide the side panel" : tabs ? `Show the side panel (${tabs} tabs)` : "Open live Agent Team panel";
   }
 

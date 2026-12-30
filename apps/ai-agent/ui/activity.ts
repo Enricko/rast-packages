@@ -634,6 +634,7 @@ export function createHarnessHeader(
     jobPart,
     dot,
   );
+  agentsBtn.setAttribute("aria-haspopup", "dialog");
   const pills = h("div", { class: "ai-harness-pills" }, agentsBtn);
 
   // Sub-navigation tab bar: Chat | Trajectory | Statistics
@@ -922,6 +923,7 @@ export function createActivityPanelView(cb: ActivityCallbacks): ActivityPanelVie
           {
             class: `ai-filter-pill${filter === t.id ? " is-active" : ""}`,
             type: "button",
+            ariaPressed: filter === t.id,
             onClick: () => {
               filter = t.id;
               render();
@@ -1376,6 +1378,7 @@ export function createArtifactsHub(
           {
             class: `ai-filter-pill${kindFilter === k.id ? " is-active" : ""}`,
             type: "button",
+            ariaPressed: kindFilter === k.id,
             onClick: () => {
               kindFilter = k.id;
               renderFilters();
