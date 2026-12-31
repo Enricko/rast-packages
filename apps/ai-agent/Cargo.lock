@@ -1936,7 +1936,7 @@ dependencies = [
 
 [[package]]
 name = "rast-ai-agent"
-version = "1.24.0"
+version = "1.25.0"
 dependencies = [
  "aes-gcm",
  "argon2",

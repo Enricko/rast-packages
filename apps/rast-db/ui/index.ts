@@ -109,7 +109,7 @@ const MAX_TREE_TABLES = 400;
 const MAX_RECENT = 10;
 /** Databases "Go to a table" reads the tables of, per part. */
 const MAX_JUMP_DATABASES = 40;
-const UI_VERSION = "0.5.0";
+const UI_VERSION = "0.6.0";
 
 export function mountDb(ctx: AppContext): AppInstance {
   let disposed = false;

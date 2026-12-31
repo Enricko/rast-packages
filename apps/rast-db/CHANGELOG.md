@@ -1,6 +1,6 @@
 # RAST DB Studio changelog
 
-## Unreleased
+## 0.6.0
 
 - **On a phone** the explorer lies over the page while it is needed and goes
   once a table is open; before, it left the table a narrow strip. The search

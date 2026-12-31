@@ -11,6 +11,17 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.25.0",
+    date: "2026-12-31",
+    items: [
+      "A reply that failed or was stopped goes on where it was, with Continue, or with another model you choose beside it. What it read, ran and wrote stays.",
+      "A failed reply says what happened in plain words. When a plan reached its limit, the next account takes over at once, or the reply says until when the limit lasts.",
+      "Long replies stay smooth while they are written, and text you selected stays selected.",
+      "The window is the same on all your screens: the chat, filters and panels follow (with RAST 0.16.0).",
+      "RAST AI keeps running whatever a web page holds: some pages ended it, and every running reply with it.",
+    ],
+  },
+  {
     version: "1.24.0",
     date: "2026-12-25",
     items: [
