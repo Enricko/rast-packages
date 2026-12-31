@@ -1155,6 +1155,110 @@
           "status": "stable"
         }
       ]
+    },
+    "rast-code": {
+      "name": "RAST Code",
+      "description": "RAST's own code editor, with the look and keys of VS Code and room for its extensions: files, tabs, search, Git, terminals, tasks and a debugger in one window. Extensions come from Open VSX or from a file. Requires RAST Pro; terminals, extensions, search in files and Git need Docker on Linux x86-64.",
+      "homepage": "https://runrast.com/#pro",
+      "license": "LicenseRef-RAST-Pro",
+      "icon": "icons/rast-code.svg",
+      "keepPatches": 2,
+      "githubAttestations": false,
+      "releaseRepos": [
+        "Enricko/rast-pro-releases"
+      ],
+      "minRastVersion": "0.16.0",
+      "app": {
+        "id": "rast-code",
+        "window": {
+          "entry": "ui/app.js",
+          "styles": [
+            "ui/app.css"
+          ],
+          "sdk": 1,
+          "defaultSize": {
+            "w": 1180,
+            "h": 760
+          },
+          "minSize": {
+            "w": 420,
+            "h": 320
+          },
+          "opens": [
+            "text",
+            ".circuit",
+            ".ino",
+            ".pde",
+            ".ipynb",
+            ".code-profile",
+            ".mts",
+            ".cts",
+            ".jsonc",
+            ".json5",
+            ".xhtml",
+            ".vue",
+            ".svelte",
+            ".astro",
+            ".mdx",
+            ".scss",
+            ".sass",
+            ".less",
+            ".svg",
+            ".php",
+            ".pyi",
+            ".rb",
+            ".rake",
+            ".gemspec",
+            ".kt",
+            ".kts",
+            ".cs",
+            ".fs",
+            ".vb",
+            ".scala",
+            ".sbt",
+            ".dart",
+            ".swift",
+            ".lua",
+            ".ex",
+            ".exs",
+            ".r",
+            ".rmd",
+            ".pl",
+            ".pm",
+            ".hs",
+            ".jl",
+            ".clj",
+            ".groovy",
+            ".gradle",
+            ".cc",
+            ".cxx",
+            ".hh",
+            ".glsl",
+            ".vert",
+            ".frag",
+            ".wgsl",
+            ".hlsl",
+            ".sol",
+            ".proto",
+            ".graphql",
+            ".tf",
+            ".cmake",
+            ".ps1",
+            ".bat",
+            ".dockerfile",
+            ".properties",
+            ".diff",
+            ".patch"
+          ]
+        }
+      },
+      "channels": [
+        {
+          "id": "stable",
+          "label": "RAST Code",
+          "status": "stable"
+        }
+      ]
     }
   }
 }
