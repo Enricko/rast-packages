@@ -6,3 +6,4 @@ __pycache__/
 *.pem
 !keys/*.pub.pem
 !apps/craft-web/*.pub.pem
+ui-build/

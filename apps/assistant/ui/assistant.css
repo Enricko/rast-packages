@@ -1,0 +1,93 @@
+.asst {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+}
+
+.asst-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 42px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.asst-tab {
+  padding: 5px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.asst-tab:hover {
+  background: var(--surface-2);
+}
+
+.asst-tab[aria-selected="true"] {
+  background: var(--surface-2);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.asst-room {
+  flex: 1;
+}
+
+.asst-folder {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.asst-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.asst-frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+
+.asst-frame[hidden],
+.asst-say[hidden] {
+  display: none;
+}
+
+.asst-say {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  background: var(--surface);
+  color: var(--text-dim);
+  text-align: center;
+}
+
+.asst-say p {
+  max-width: 420px;
+  margin: 0;
+}
+
+@container win (max-width: 620px) {
+  .asst-folder {
+    max-width: 110px;
+  }
+}

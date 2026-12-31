@@ -22,7 +22,109 @@ const ADD_FOLDER = ["addRootFolder", "workbench.action.addRootFolder"];
 const RAST_WORKSPACE = "/rast/RAST.code-workspace";
 const SAVE_AS = ["workbench.action.files.saveAs"];
 
+/**
+ * The coding agents of RAST AI's window: VS Code shows nothing but one of
+ * them, their own extension from Open VSX as its maker published it. RAST
+ * opens it and stays outside: it reads and changes nothing in it, and the
+ * person signs in on the extension's own page.
+ */
+const CHAT_CHANNEL = "rast-chat-1";
+const CHATS = {
+  claude: { extension: "Anthropic.claude-code", open: "claude-vscode.primaryEditor.open", fresh: "claude-vscode.editor.open" },
+  codex: { extension: "openai.chatgpt", open: "chatgpt.newCodexPanel", fresh: "chatgpt.newCodexPanel" },
+};
+/** How long an installed extension may take to offer its commands. */
+const CHAT_WAIT_MS = 12_000;
+
+function showChat(context, name, chat) {
+  const channel = new BroadcastChannel(CHAT_CHANNEL);
+  const place = vscode.workspace.workspaceFile?.path ?? "";
+  const post = (state, data = {}) => channel.postMessage({ to: "window", place, chat: name, state, ...data });
+  const run = (command, ...args) => Promise.resolve(vscode.commands.executeCommand(command, ...args));
+  const has = async (command) => (await vscode.commands.getCommands(true)).includes(command);
+  let state = "starting";
+  const say = (next, data) => {
+    state = next;
+    post(state, data);
+  };
+
+  async function appears(command, wait) {
+    for (const until = Date.now() + wait; Date.now() < until; ) {
+      if (await has(command)) return true;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    return has(command);
+  }
+
+  /** Nothing but the chat: VS Code's other parts are one key away as ever. */
+  async function alone() {
+    for (const command of ["workbench.action.closeSidebar", "workbench.action.closeAuxiliaryBar", "workbench.action.closePanel"]) {
+      await run(command).catch(() => undefined);
+    }
+  }
+
+  const empty = () => vscode.window.tabGroups.all.every((group) => group.tabs.length === 0);
+  let opening = null;
+  function open(command = chat.open) {
+    opening ??= (async () => {
+      try {
+        await run(command);
+        await alone();
+        say("open");
+      } catch (error) {
+        say("failed", { error: error instanceof Error ? error.message : String(error) });
+      } finally {
+        opening = null;
+      }
+    })();
+    return opening;
+  }
+
+  async function begin(wait) {
+    await alone();
+    // The agents stay off until the person trusts the folder: that answer is
+    // theirs, on VS Code's own page about it.
+    if (!vscode.workspace.isTrusted) {
+      await run("workbench.trust.manage").catch(() => undefined);
+      return say("trust");
+    }
+    if (!(await appears(chat.open, wait))) return say("missing");
+    // A chat of last time comes back by itself.
+    return empty() ? open() : say("open");
+  }
+
+  async function install() {
+    if (state === "installing") return;
+    say("installing");
+    try {
+      await run("workbench.extensions.installExtension", chat.extension);
+      await begin(30_000);
+    } catch (error) {
+      say("failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  channel.onmessage = ({ data }) => {
+    if (!data || data.to !== "chat" || data.place !== place) return;
+    if (data.type === "hello") post(state);
+    else if (data.type === "install") void install();
+    else if (data.type === "new" && state === "open") void open(chat.fresh);
+  };
+  // The last chat was closed: a new one, not an empty VS Code.
+  const tabs = vscode.window.tabGroups.onDidChangeTabs(() => {
+    if (state === "open" && empty()) setTimeout(() => empty() && void open(), 300);
+  });
+  const trusted = vscode.workspace.onDidGrantWorkspaceTrust(() => {
+    say("starting");
+    void run("workbench.action.closeAllEditors").then(() => begin(CHAT_WAIT_MS));
+  });
+  context.subscriptions.push({ dispose: () => channel.close() }, tabs, trusted);
+  void begin(CHAT_WAIT_MS);
+}
+
 exports.activate = (context) => {
+  const chat = vscode.workspace.getConfiguration("rast").get("chat");
+  if (Object.hasOwn(CHATS, chat)) showChat(context, chat, CHATS[chat]);
   const channel = new BroadcastChannel(CHANNEL);
   const post = (type, data = {}) => channel.postMessage({ to: "window", type, ...data });
   /** Requests already done (the window asks again until it hears). */
