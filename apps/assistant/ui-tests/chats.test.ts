@@ -46,7 +46,7 @@ test("VS Code's own question about the folder is seen", () => {
 });
 
 test("the skill is short, and a person's own is left alone", () => {
-  assert.ok(SKILL.length < 1500, `${SKILL.length}`);
+  assert.ok(SKILL.length < 1700, `${SKILL.length}`);
   assert.match(SKILL, /^---\nname: rast\ndescription: .+\n---\n/);
   assert.equal(maySaveSkill(null), true);
   assert.equal(maySaveSkill(SKILL), false);
