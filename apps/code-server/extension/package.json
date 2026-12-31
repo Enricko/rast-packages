@@ -3,7 +3,7 @@
   "publisher": "rast",
   "displayName": "RAST AI",
   "description": "Ask RAST AI about the file, the selection or a folder, show the files RAST AI opens, and choose files and folders in File Station.",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "license": "AGPL-3.0-only",
   "repository": { "type": "git", "url": "https://github.com/Enricko/rast-packages.git" },
   "engines": { "vscode": "^1.90.0" },
@@ -12,6 +12,12 @@
   "browser": "./extension.js",
   "capabilities": { "virtualWorkspaces": true, "untrustedWorkspaces": { "supported": true } },
   "contributes": {
+    "configuration": {
+      "title": "RAST",
+      "properties": {
+        "rast.chat": { "type": "string", "enum": ["", "claude", "codex"], "default": "", "scope": "window", "description": "Set by RAST AI in a workspace of its own: show this coding agent and nothing else." }
+      }
+    },
     "commands": [
       { "command": "rast.askAi", "title": "Ask RAST AI", "icon": "$(sparkle)", "enablement": "rast.canAskAi" },
       { "command": "rast.askAiPath", "title": "Ask RAST AI", "enablement": "rast.canAskAi" },
