@@ -1100,6 +1100,61 @@
           "status": "stable"
         }
       ]
+    },
+    "rast-remote": {
+      "name": "RAST Remote",
+      "description": "Let a colleague onto your desktop, or help them on theirs: you see the same screen, live, in a RAST window. You choose who comes in: people of this server or, by a link, somebody without an account, each with a password, straight in or after you accept. It works while your browser is closed, and you end it at any time. An app of RAST Pro.",
+      "homepage": "https://runrast.com/#pro",
+      "license": "LicenseRef-RAST-Pro",
+      "icon": "icons/rast-remote.svg",
+      "keepPatches": 2,
+      "githubAttestations": false,
+      "releaseRepos": [
+        "Enricko/rast-pro-releases"
+      ],
+      "minRastVersion": "0.16.0",
+      "app": {
+        "id": "remote",
+        "window": {
+          "entry": "ui/app.js",
+          "styles": [
+            "ui/app.css"
+          ],
+          "sdk": 1,
+          "singleton": true,
+          "defaultSize": {
+            "w": 1100,
+            "h": 720
+          },
+          "minSize": {
+            "w": 360,
+            "h": 320
+          }
+        },
+        "server": {
+          "executable": "bin/rast-remote",
+          "hostApi": 1,
+          "apiPrefix": "/api/remote",
+          "eventPrefix": "remote.",
+          "webSockets": [
+            "/api/remote/live"
+          ]
+        },
+        "guests": {
+          "entry": "guest/page.js",
+          "styles": [
+            "guest/page.css"
+          ],
+          "webSocket": "/api/remote/guest"
+        }
+      },
+      "channels": [
+        {
+          "id": "stable",
+          "label": "RAST Remote",
+          "status": "stable"
+        }
+      ]
     }
   }
 }
