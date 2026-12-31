@@ -1,6 +1,6 @@
 # RAST Browser changelog
 
-## Unreleased
+## 0.2.0
 
 - **The address bar suggests** open tabs, favorites, programs on this server
   and pages you visited, while you type. The arrow keys choose, Shift+Delete

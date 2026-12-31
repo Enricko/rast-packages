@@ -7,6 +7,10 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.25.0] - 2026-12-31
+
+Needs RAST 0.13.2 or later.
+
 ### Added
 - **Continue after a failed reply** (`POST /api/ai/conversations/{id}/continue`): a reply that failed or was stopped goes on where it was. The files it read, the commands it ran and what it wrote before that stay, so the work goes on without a new message. **Choose another model** beside it opens the model list, and the reply goes on with the model you pick.
 
@@ -15,8 +19,7 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 - **A limit behind a gateway is noticed at once** (`provider/limits.rs`): 9router answers 503 when the plan behind it has reached its limit. RAST AI used to try again for five minutes; now the next account takes over, or the reply says until when the limit lasts. Reset times written as "10m 30s" or "2 hours" are read in full.
 - **Long replies stay smooth while they are written** (`ui/index.ts`, `growMarkdown` in `ui/markdown.ts`): each piece of text draws the paragraph it belongs to and leaves the rest of the reply in place. Before, every piece turned all steps of the reply into JSON and drew its whole text again. After 60 steps a piece takes 4 ms instead of 15; on a computer four times slower that is 60 pictures a second instead of 17. Text selected in an earlier paragraph stays selected.
 - **A subagent's live panel** (`ui/activity.ts`) works the same way, and a step's output or reasoning that you opened there stays open while the subagent goes on.
-
-- **The window is the same on all your screens** (`ui/index.ts`, `ui/activity.ts`, `ui/harness-views.ts`): Chats or Artifacts, the filters, the workspace and Agents panels and the side panel say what they show (`aria-selected`, `aria-pressed`, `aria-haspopup`), so RAST shows the same on the account's other devices (RAST newer than 0.15.2).
+- **The window is the same on all your screens** (`ui/index.ts`, `ui/activity.ts`, `ui/harness-views.ts`): Chats or Artifacts, the filters, the workspace and Agents panels and the side panel say what they show (`aria-selected`, `aria-pressed`, `aria-haspopup`), so RAST shows the same on the account's other devices (RAST 0.16.0 or later).
 
 ### Fixed
 - **A web page can no longer stop RAST AI** (`src/tools.rs`, `src/view.rs`, `src/naming.rs`): an `&` shortly before an accented letter, a curly quote or an emoji in a page that RAST AI read ended its whole program, and with it every running reply on the server. RAST AI started again and went on, only to stop at the same page.
