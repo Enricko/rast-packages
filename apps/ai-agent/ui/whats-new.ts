@@ -11,6 +11,14 @@ export interface Release {
 
 export const WHATS_NEW: Release[] = [
   {
+    version: "1.26.0",
+    date: "2027-01-01",
+    items: [
+      "A picture or file in the message box is there on all your devices: paste a screenshot on your phone and send it from your computer (with RAST 0.16.0).",
+      "On a phone or tablet, Paste beside the message box brings pictures as well as text.",
+    ],
+  },
+  {
     version: "1.25.0",
     date: "2026-12-31",
     items: [
