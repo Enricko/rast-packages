@@ -6,6 +6,10 @@
 // file, and larger ones up to the administrators' limit, goes to the
 // person's RAST files (/AI Agent/Uploads) in File Station's chunks, and the
 // message names its path.
+//
+// The files are the same on every page that shows this window: a picture
+// pasted on the phone is in the message box on the computer as well, and
+// either of them sends it (`share`, RAST's `ctx.look`).
 
 import type { AppContext } from "../../core/app";
 import { h } from "../../core/dom";
@@ -42,6 +46,8 @@ export interface Attachments {
   sent(): void;
   /** Restore already-uploaded files (e.g. when editing a queued message). */
   restoreReady(files: FileBlock[]): void;
+  /** From now on the person's other pages have the same files. */
+  share(): void;
   /** Leaving: take every unsent file out. */
   clear(): void;
 }
@@ -54,6 +60,44 @@ const READ_NAMES = /\.(png|jpe?g|gif|webp|pdf|txt|md|markdown|csv|tsv|json|jsonl
 
 function modelReads(file: File): boolean {
   return file.size <= MAX_FILE_BYTES && (READ_TYPES.test(file.type) || READ_NAMES.test(file.name));
+}
+
+/** What tells two stored files apart. */
+const keyOf = (file: FileBlock): string => (file.source === "rast" ? `rast:${file.path}` : `ai:${file.id}`);
+
+/** The files another page says it has: only what has the shape of one. */
+export function theirFiles(value: unknown): FileBlock[] {
+  if (!Array.isArray(value)) return [];
+  const text = (part: unknown): part is string => typeof part === "string";
+  return value
+    .filter((one): one is FileBlock => {
+      const file = one as Partial<FileBlock> | null;
+      if (!file || typeof file !== "object" || !text(file.name) || !text(file.mime) || typeof file.size !== "number") return false;
+      if (!file.kind || !Object.hasOwn(KIND_LABEL, file.kind)) return false;
+      return file.source === "rast" ? text(file.path) && file.path.startsWith("/") : text(file.id) && /^[\w-]+$/.test(file.id);
+    })
+    .slice(0, MAX_FILES);
+}
+
+/**
+ * What the clipboard holds, for a button: pictures, or else text (a page or a
+ * table is copied with a picture of itself). Null: the browser kept it
+ * closed. It is asked once, as a phone allows one answer for a tap.
+ */
+export async function fromClipboard(clipboard: Partial<Pick<Clipboard, "read" | "readText">> | undefined): Promise<{ files: File[]; text: string } | null> {
+  try {
+    if (!clipboard?.read) return clipboard?.readText ? { files: [], text: await clipboard.readText() } : null;
+    const files: File[] = [];
+    let text = "";
+    for (const item of await clipboard.read()) {
+      const type = item.types.find((one) => one.startsWith("image/"));
+      if (item.types.includes("text/plain")) text += await (await item.getType("text/plain")).text();
+      else if (type) files.push(new File([await item.getType(type)], `image.${/^image\/(jpeg|gif|webp)$/.exec(type)?.[1]?.replace("jpeg", "jpg") ?? "png"}`, { type }));
+    }
+    return { files: text ? [] : files, text };
+  } catch {
+    return null;
+  }
 }
 
 /** A free name in the upload folder: `name (2).ext`, … */
@@ -86,10 +130,18 @@ export function picture(src: string, alt: string, className = ""): HTMLImageElem
   return img;
 }
 
+/** What RAST 0.16.0 and later keep the same on all pages of a person. */
+interface Looks {
+  look?(name: string, source: { read(): unknown; show(value: unknown): void }): () => void;
+}
+
 /** `limit`: the largest file a message takes (an administrator's setting). */
-export function createAttachments(ctx: AppContext, onChange: () => void, limit: () => number): Attachments {
+export function createAttachments(ctx: AppContext & Looks, onChange: () => void, limit: () => number): Attachments {
   const items: Pending[] = [];
   let nextKey = 1;
+  /** Tells the person's other pages what is ready here. */
+  let tell = (): void => {};
+  const ready = (): FileBlock[] => items.flatMap((item) => (item.status === "ready" && item.stored ? [item.stored] : []));
   const tray = h("div", { class: "ai-attachments hidden", role: "list", ariaLabel: "Files to send" });
   const button = h(
     "button",
@@ -234,6 +286,7 @@ export function createAttachments(ctx: AppContext, onChange: () => void, limit: 
       if (name) name.textContent = stored.name;
       item.el.classList.remove("is-uploading");
       setDetail(item, stored.source === "rast" ? `${formatBytes(stored.size)} · in ${UPLOAD_FOLDER}` : `${KIND_LABEL[stored.kind] ?? "File"} · ${formatBytes(stored.size)}`);
+      tell();
     } catch (error) {
       if (!items.includes(item)) return;
       item.status = "error";
@@ -255,6 +308,19 @@ export function createAttachments(ctx: AppContext, onChange: () => void, limit: 
     if (item.stored) forget(item.stored);
     if (item.preview) URL.revokeObjectURL(item.preview);
     render();
+    if (item.stored) tell();
+  }
+
+  /** Another page has other files in this message box: this one shows them too. What still uploads here stays. */
+  function follow(theirs: FileBlock[]): void {
+    const keys = new Set(theirs.map(keyOf));
+    for (const item of [...items]) {
+      if (!item.stored || keys.has(keyOf(item.stored))) continue;
+      items.splice(items.indexOf(item), 1);
+      if (item.preview) URL.revokeObjectURL(item.preview);
+    }
+    const here = new Set(ready().map(keyOf));
+    restoreReady(theirs.filter((file) => !here.has(keyOf(file))));
   }
 
   /** An unsent file goes: RAST AI's copy is removed, a RAST file goes to
@@ -308,15 +374,26 @@ export function createAttachments(ctx: AppContext, onChange: () => void, limit: 
     tray,
     button,
     add,
-    ready: () => items.flatMap((item) => (item.status === "ready" && item.stored ? [item.stored] : [])),
+    ready,
     busy: () => items.some((item) => item.status === "uploading"),
     sent: () => {
       for (const item of items.splice(0)) if (item.preview) URL.revokeObjectURL(item.preview);
       render();
+      tell();
     },
-    restoreReady,
+    restoreReady: (files) => {
+      restoreReady(files);
+      tell();
+    },
+    share: () => {
+      tell = ctx.look?.("files", { read: ready, show: (value) => follow(theirFiles(value)) }) ?? tell;
+    },
     clear: () => {
-      for (const item of [...items]) drop(item);
+      // On another page they may be waiting to be sent: RAST AI removes its
+      // copies of unsent files after a day by itself.
+      const shared = Boolean(ctx.look);
+      for (const item of [...items]) if (!shared || !item.stored) drop(item);
+      for (const item of items.splice(0)) if (item.preview) URL.revokeObjectURL(item.preview);
     },
   };
 }
