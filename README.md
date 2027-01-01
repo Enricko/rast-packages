@@ -107,12 +107,11 @@ browser draws the pages, and the server passes their connections on. It needs RA
 0.15.2, the first with web addresses of an app's own (`app.site`), and is
 released like RAST AI, by the `web-browser` workflow.
 
-**RAST Pro**, **RAST Deploy** and **RAST Remote** are paid apps under a
-commercial license, not this repository's AGPL. Their source is private; their packages are released
+**RAST Pro**, **RAST Deploy**, **RAST Remote** and **RAST Code** (x86_64 only)
+are paid apps under a commercial license, not this repository's AGPL. Their source is private; their packages are released
 in [Enricko/rast-pro-releases](https://github.com/Enricko/rast-pro-releases)
 and checked like RAST AI's, but without a build attestation. They open with a
-RAST Pro license. RAST Remote needs RAST 0.16.0, the first with a page for
-people without an account (`app.guests`).
+RAST Pro license. RAST Remote and RAST Code need RAST 0.16.0.
 
 Two browsers before it are paused since 2026-12-10 and have no catalog entry:
 **RAST Web** ([`apps/rast-web`](apps/rast-web)), and the first RAST Browser
