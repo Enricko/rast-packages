@@ -130,8 +130,13 @@ export function picture(src: string, alt: string, className = ""): HTMLImageElem
   return img;
 }
 
+/** What RAST 0.16.0 and later keep the same on all pages of a person. */
+interface Looks {
+  look?(name: string, source: { read(): unknown; show(value: unknown): void }): () => void;
+}
+
 /** `limit`: the largest file a message takes (an administrator's setting). */
-export function createAttachments(ctx: AppContext, onChange: () => void, limit: () => number): Attachments {
+export function createAttachments(ctx: AppContext & Looks, onChange: () => void, limit: () => number): Attachments {
   const items: Pending[] = [];
   let nextKey = 1;
   /** Tells the person's other pages what is ready here. */
