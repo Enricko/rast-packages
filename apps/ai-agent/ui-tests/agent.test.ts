@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { agentHues } from "../src/apps/agent/marks";
 import { askQuestions, parseAskOption } from "../src/apps/agent/ask";
+import { fromClipboard, theirFiles } from "../src/apps/agent/attachments";
 import { foundIn } from "../src/apps/agent/sources";
 import { documentsLine, inPlace, stationPath, workspaceFolder } from "../src/apps/agent/workspaces";
 import { activeMentionToken } from "../src/apps/agent/mentions";
@@ -1270,4 +1271,41 @@ test("a failed reply says what happened, then the provider's words", () => {
   });
   assert.deepEqual(replyError(""), { title: "The reply failed", detail: "" });
   assert.deepEqual(replyError(null), { title: "The reply failed", detail: "" });
+});
+
+test("files another page has in the message box are taken only when they look like files", () => {
+  const picture = { type: "file", id: "0f-a_1", name: "image.png", mime: "image/png", kind: "image", size: 12 };
+  const film = { type: "file", id: "", name: "a.mp4", mime: "video/mp4", kind: "file", size: 9, source: "rast", path: "/AI Agent/Uploads/a.mp4" };
+  assert.deepEqual(theirFiles([picture, film]), [picture, film]);
+  const odd = [
+    null,
+    "image.png",
+    { ...picture, id: "../../api/files" },
+    { ...picture, id: undefined },
+    { ...picture, kind: "toString" },
+    { ...picture, size: "12" },
+    { ...picture, name: 7 },
+    { ...film, path: "a.mp4" },
+  ];
+  assert.deepEqual(theirFiles(odd), []);
+  for (const value of [undefined, null, {}, "x", 3]) assert.deepEqual(theirFiles(value), []);
+  assert.equal(theirFiles(Array.from({ length: 50 }, () => picture)).length < 50, true);
+});
+
+test("a button pastes pictures, or the text they came with, and asks the browser once", async () => {
+  let asked = 0;
+  const item = (parts: Record<string, string>) => ({ types: Object.keys(parts), getType: async (type: string) => new Blob([parts[type] ?? ""], { type }) });
+  const clipboard = (...items: unknown[]) => ({ read: async () => ((asked += 1), items as ClipboardItems), readText: async () => ((asked += 1), "twice") });
+  const names = async (...items: unknown[]) => {
+    const found = await fromClipboard(clipboard(...items));
+    return found && [found.files.map((file) => `${file.name} ${file.type}`), found.text];
+  };
+  assert.deepEqual(await names(item({ "image/png": "x" })), [["image.png image/png"], ""]);
+  assert.deepEqual(await names(item({ "text/html": "<img>", "image/jpeg": "x" })), [["image.jpg image/jpeg"], ""]);
+  assert.deepEqual(await names(item({ "text/plain": "a\tb", "image/png": "x" })), [[], "a\tb"]);
+  assert.deepEqual(await names(item({ "text/plain": "words" })), [[], "words"]);
+  assert.equal(asked, 4);
+  assert.equal(await fromClipboard({ read: async () => Promise.reject(new DOMException("no", "NotAllowedError")), readText: async () => "never" }), null);
+  assert.deepEqual(await fromClipboard({ readText: async () => "old browser" }), { files: [], text: "old browser" });
+  assert.equal(await fromClipboard(undefined), null);
 });

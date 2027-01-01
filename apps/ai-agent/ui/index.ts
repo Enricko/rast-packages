@@ -28,7 +28,7 @@ import {
 } from "./activity";
 import { createStatisticsView, createTrajectoryView } from "./harness-views";
 import { artifactCard, artifactKey, createArtifactView, type ArtifactView } from "./artifact";
-import { createAttachments, picture, sentFiles } from "./attachments";
+import { createAttachments, fromClipboard, picture, sentFiles } from "./attachments";
 import { askCard } from "./ask";
 import {
   CHAT_MODES,
@@ -892,6 +892,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     },
   });
 
+  const pasteBtn = h("button", { class: "ai-bar-btn ai-paste", type: "button", title: "Paste", ariaLabel: "Paste" }, iconSvg("paste", 15));
   const inputWrap = h(
     "div",
     { class: "ai-input-wrap" },
@@ -903,7 +904,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     h(
       "div",
       { class: "ai-composer-bar" },
-      h("div", { class: "ai-bar-left" }, attachments.button, mentionBtn, slashBtn),
+      h("div", { class: "ai-bar-left" }, attachments.button, pasteBtn, mentionBtn, slashBtn),
       h("div", { class: "ai-bar-right" }, modelMenu.modelButton, modelMenu.effortButton, stopButton, sendButton),
     ),
   );
@@ -1727,12 +1728,29 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     }
     if (plain && shouldCollapsePaste(plain)) {
       event.preventDefault();
-      const chip = makePasteChip(plain, pasteSeq++);
-      activePastes = [...activePastes, chip];
-      renderContextStrip();
-      saveCurrentDraft();
-      updateComposer();
+      collapsePaste(plain);
     }
+  });
+  function collapsePaste(plain: string): void {
+    activePastes = [...activePastes, makePasteChip(plain, pasteSeq++)];
+    renderContextStrip();
+    saveCurrentDraft();
+    updateComposer();
+  }
+  // A phone's own Paste offers text only: this one brings pictures too.
+  pasteBtn.addEventListener("mousedown", (event) => event.preventDefault());
+  pasteBtn.addEventListener("click", () => {
+    void fromClipboard(navigator.clipboard).then((found) => {
+      if (!found) ctx.toast.info("The browser kept the clipboard closed: allow it for this page, then paste again.");
+      else if (found.files.length) attachments.add(found.files);
+      else if (shouldCollapsePaste(found.text)) collapsePaste(found.text);
+      else if (found.text && !input.disabled) {
+        // As the browser's own paste does it: Undo takes it back, and the
+        // person's other pages get it like anything typed.
+        input.focus();
+        document.execCommand("insertText", false, found.text);
+      }
+    });
   });
   // Files dropped anywhere on the chat.
   let dragDepth = 0;
@@ -4641,6 +4659,7 @@ function mountAgentApp(ctx: AppContext): AppInstance {
     }),
   );
 
+  attachments.share();
   ctx.onPlace((value) => {
     const params = asParams(value);
     if (params.settings) openSettings();
