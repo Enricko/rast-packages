@@ -7,6 +7,10 @@ to people is also in `ui/whats-new.ts`, shown once per version.
 
 ## [Unreleased]
 
+## [1.26.0] - 2027-01-01
+
+Needs RAST 0.13.2 or later.
+
 ### Added
 - **A picture pasted on one device is in the message box on all of them** (`ui/attachments.ts`, RAST's `ctx.look`): paste a screenshot on the phone and send it from the computer, or the other way round. Taken out or sent on one, it is gone on the others, and a reload keeps it. Closing the page on one device leaves the files for the others; RAST AI removes its copies of unsent ones after a day, as before. Needs RAST 0.16.0; with an older RAST each page keeps its own.
 - **A Paste button on touch screens** (`ui/index.ts`): a phone's own Paste offers text only, this one brings pictures too.
